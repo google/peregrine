@@ -161,7 +161,9 @@ void TcpChannelSession::abortInFlight() {
   if (tx_.post != nullptr) {
     const Handle handle = tx_.post->post.handle;
     work_queue_.Purge(handle);
-    outgoing_.Fail(handle, Status::kFailure, {}, &metrics_.write.errors);
+    if (!outgoing_.Fail(handle, Status::kFailure, {}, &metrics_.write.errors)) {
+      incoming_.Fail(handle, Status::kFailure, {}, &metrics_.read.errors);
+    }
     tx_.ResetFrame();
   }
 }
@@ -174,15 +176,33 @@ bool TcpChannelSession::prepareNextTx() {
     tx_.cursor.emplace(iovs);
     return true;
   }
-  // 2. Pull the next chunk from the peer's queue; prepend PostInfo once/post.
+  // 2. Pull the next work item from the peer's queue.
   std::optional<ChunkClaim> claim = work_queue_.TryPull();
   if (!claim.has_value()) return false;
 
+  if (ABSL_PREDICT_FALSE(claim->post->control_only)) {
+    prepareStandalonePostInfoTx(*claim);
+    return true;
+  }
+  // Prepend the post header once per channel unless this is a data-only reply
+  // whose handle is already registered on the peer.
   const Handle handle = claim->post->post.handle;
-  const bool need_post_info = handle != tx_.last_post_info_handle;
+  const bool need_post_info =
+      !claim->post->post_info.empty() && handle != tx_.last_post_info_handle;
   if (need_post_info) tx_.last_post_info_handle = handle;
   prepareChunkTx(*claim, need_post_info);
   return true;
+}
+
+void TcpChannelSession::prepareStandalonePostInfoTx(const ChunkClaim& claim) {
+  const QueuedPost& post = *claim.post;
+  DCHECK(!post.post_info.empty());
+  tx_.post = claim.post;
+  tx_.payload_len = 0;
+  const std::array<IoVec, 1> iovs = {
+      IoVec{const_cast<Byte*>(post.post_info.data()), post.post_info.size()},
+  };
+  tx_.cursor.emplace(iovs);
 }
 
 void TcpChannelSession::prepareChunkTx(const ChunkClaim& claim,
@@ -271,9 +291,11 @@ bool TcpChannelSession::onHeader(const RxState::ReadingHeader& hdr) {
   }
   if (FailureHeader failure; HeaderUtil::Deserialize(raw, failure)) {
     work_queue_.Purge(failure.handle);
-    if (!outgoing_.Fail(failure.handle, Status::kFailure, {},
+    // Try outgoing writes, then initiator reads or remote incoming posts.
+    if (!outgoing_.Fail(failure.handle, Status::kFailure, remote_peer_,
                         &metrics_.write.errors)) {
-      incoming_.Fail(failure.handle, Status::kFailure, remote_peer_);
+      incoming_.Fail(failure.handle, Status::kFailure, remote_peer_,
+                     &metrics_.read.errors);
     }
     return true;
   }
@@ -306,9 +328,11 @@ bool TcpChannelSession::onDataHeader(const DataHeader& chunk) {
   const uint64_t t_start_us = is_traced ? util::MonoNowUs() : 0;
 
   // Resolve destination buffer and tracker in one lookup; drain if unknown/OOB.
-  RequestTracker::ChunkTarget target = incoming_.FindChunk(
-      chunk.handle, chunk.reqid, chunk.byte_offset, chunk.len, remote_peer_);
-  if (ABSL_PREDICT_FALSE(target.dst == nullptr || target.tracker == nullptr)) {
+  std::shared_ptr<ChunkTracker> chunk_tracker;
+  Byte* const dst = incoming_.GetChunkAddr(chunk.handle, chunk.reqid,
+                                           chunk.byte_offset, chunk.len,
+                                           remote_peer_, &chunk_tracker);
+  if (ABSL_PREDICT_FALSE(dst == nullptr || chunk_tracker == nullptr)) {
     LOG(WARNING) << "worker #" << worker_id_ << " unknown chunk " << chunk;
     rx_.phase.emplace<RxState::Draining>(
         RxState::Draining{.header = chunk, .remaining = chunk.len});
@@ -316,7 +340,7 @@ bool TcpChannelSession::onDataHeader(const DataHeader& chunk) {
   }
 
   // Acquire exclusive write ownership of this chunk slot; drain duplicates.
-  ChunkTracker& tracker = *target.tracker;
+  ChunkTracker& tracker = *chunk_tracker;
   if (ABSL_PREDICT_FALSE(chunk.index.value() >= tracker.TotalNumChunks())) {
     LOG(WARNING) << "worker #" << worker_id_ << " out-of-range chunk index "
                  << chunk;
@@ -328,8 +352,8 @@ bool TcpChannelSession::onDataHeader(const DataHeader& chunk) {
   if (ABSL_PREDICT_TRUE(status == ChunkStatus::kEmpty)) {
     rx_.phase.emplace<RxState::ReadingData>(RxState::ReadingData{
         .header = chunk,
-        .dst = target.dst,
-        .tracker = std::move(target.tracker),
+        .dst = dst,
+        .tracker = std::move(chunk_tracker),
         .t_start_us = t_start_us,
         .t_acquired_us = t_acquired_us,
     });

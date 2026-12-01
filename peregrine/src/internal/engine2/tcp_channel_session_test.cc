@@ -162,9 +162,11 @@ class TcpChannelSessionTest : public ::testing::Test {
         .op = Op::kWrite,
         .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
     }};
+    const Endpoint& local_peer = &outgoing == &outgoing_a_ ? peer_a_ : peer_b_;
+    const Endpoint& remote_peer = &outgoing == &outgoing_a_ ? peer_b_ : peer_a_;
     EXPECT_TRUE(outgoing.Add(handle, /*start_mono_us=*/0,
                              std::move(on_complete), trace_ctx));
-    EXPECT_TRUE(outgoing.AddInitiatorReqs(handle, req_infos));
+    EXPECT_TRUE(outgoing.AddInitiatorReqs(handle, req_infos, remote_peer));
     auto qp = std::make_shared<QueuedPost>();
     qp->post.handle = handle;
     qp->post.trace_ctx = trace_ctx;
@@ -174,8 +176,8 @@ class TcpChannelSessionTest : public ::testing::Test {
     qp->post_info.resize(
         HeaderUtil::PostInfoFrameSize(qp->req_infos.size()).value());
     EXPECT_TRUE(HeaderUtil::SerializePostInfo(
-        qp->post.handle, &outgoing == &outgoing_a_ ? peer_a_ : peer_b_,
-        qp->post.metadata, qp->req_infos, absl::MakeSpan(qp->post_info)));
+        qp->post.handle, local_peer, qp->post.metadata, qp->req_infos,
+        absl::MakeSpan(qp->post_info)));
     return qp;
   }
 
@@ -733,6 +735,176 @@ TEST_F(TcpChannelSessionTest,
   EXPECT_EQ(callbacks, 1);
   EXPECT_EQ(final_status, Status::kFailure);
   EXPECT_EQ(metrics_a_.write.errors.Value(), 1);
+}
+
+TEST_F(TcpChannelSessionTest, ControlOnlyReadAndDataOnlyReplyCompleteRead) {
+  std::vector<Byte> src(1024, 0x6C);
+  std::vector<Byte> dst(src.size(), 0);
+  auto pipe = std::make_shared<Pipe>();
+
+  PeerWorkQueue queue_b;
+  RequestTracker incoming_b(
+      metrics_b_, tracer_b_, /*recv_post_callback=*/nullptr,
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return absl::MakeSpan(src);
+      },
+      [&](const Endpoint& peer, Handle handle,
+          absl::Span<const RequestInfo> reqs) {
+        ASSERT_EQ(peer, peer_a_);
+        ASSERT_EQ(reqs.size(), 1);
+        std::vector<RequestInfo> reply_infos = {reqs[0]};
+        reply_infos[0].op = Op::kWrite;
+        reply_infos[0].raddr = addr_t(0);
+        ASSERT_TRUE(outgoing_b_.Add(handle, /*start_mono_us=*/0, nullptr, {}));
+        ASSERT_TRUE(outgoing_b_.AddInitiatorReqs(handle, reply_infos, peer));
+        auto reply = std::make_shared<QueuedPost>();
+        reply->post.handle = handle;
+        reply->post.requests.push_back(Request{
+            .op = Op::kWrite,
+            .laddr = reinterpret_cast<Byte*>(reqs[0].raddr.value()),
+            .len = reqs[0].total_len,
+        });
+        reply->req_infos = std::move(reply_infos);
+        // Leave `post_info` empty to exercise data-only TX.
+        queue_b.Enqueue(std::move(reply));
+      });
+
+  TcpChannelSession session_a(std::make_unique<FakeStreamChannel>(pipe, true),
+                              peer_b_, queue_a_, outgoing_a_, incoming_a_,
+                              metrics_a_, tracer_a_, /*worker_id=*/0);
+  TcpChannelSession session_b(std::make_unique<FakeStreamChannel>(pipe, false),
+                              peer_a_, queue_b, outgoing_b_, incoming_b,
+                              metrics_b_, tracer_b_, /*worker_id=*/0);
+
+  Status read_status = Status::kInProgress;
+  const Handle kHandle(201);
+  std::vector<RequestInfo> local_infos = {RequestInfo{
+      .reqid = ReqId(1),
+      .nchunks = 1,
+      .raddr = addr_t(reinterpret_cast<uintptr_t>(dst.data())),
+      .total_len = dst.size(),
+      .op = Op::kRead,
+      .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+  }};
+  ASSERT_TRUE(incoming_a_.Add(
+      kHandle, /*start_mono_us=*/1, [&](Status s) { read_status = s; }, {}));
+  ASSERT_TRUE(incoming_a_.AddInitiatorReqs(kHandle, local_infos, peer_b_));
+
+  auto read_post = std::make_shared<QueuedPost>();
+  read_post->post.handle = kHandle;
+  read_post->post.requests.push_back(
+      Request{.op = Op::kRead, .laddr = dst.data(), .len = dst.size()});
+  read_post->req_infos = local_infos;
+  read_post->req_infos[0].raddr = addr_t(0);
+  read_post->control_only = true;
+  read_post->post_info.resize(
+      HeaderUtil::PostInfoFrameSize(read_post->req_infos.size()).value());
+  ASSERT_TRUE(HeaderUtil::SerializePostInfo(
+      kHandle, peer_a_, read_post->post.metadata, read_post->req_infos,
+      absl::MakeSpan(read_post->post_info)));
+  queue_a_.Enqueue(std::move(read_post));
+
+  Pump(session_a, session_b, *pipe);
+
+  EXPECT_EQ(read_status, Status::kSuccess);
+  EXPECT_EQ(dst, src);
+  EXPECT_EQ(outgoing_b_.Check(kHandle), Status::kSuccess);
+}
+
+TEST_F(TcpChannelSessionTest, FailureHeaderFailsInitiatorReadAndRecordsError) {
+  std::vector<Byte> dst(256, 0);
+  auto pipe = std::make_shared<Pipe>();
+  // Leave `resolve_dst_b_` empty so responder rejects the read and sends
+  // `FailureHeader`.
+  TcpChannelSession session_a(std::make_unique<FakeStreamChannel>(pipe, true),
+                              peer_b_, queue_a_, outgoing_a_, incoming_a_,
+                              metrics_a_, tracer_a_, /*worker_id=*/0);
+  TcpChannelSession session_b(std::make_unique<FakeStreamChannel>(pipe, false),
+                              peer_a_, queue_b_, outgoing_b_, incoming_b_,
+                              metrics_b_, tracer_b_, /*worker_id=*/0);
+
+  Status read_status = Status::kInProgress;
+  const Handle kHandle(202);
+  std::vector<RequestInfo> local_infos = {RequestInfo{
+      .reqid = ReqId(1),
+      .nchunks = 1,
+      .raddr = addr_t(reinterpret_cast<uintptr_t>(dst.data())),
+      .total_len = dst.size(),
+      .op = Op::kRead,
+      .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+  }};
+  ASSERT_TRUE(incoming_a_.Add(
+      kHandle, /*start_mono_us=*/1, [&](Status s) { read_status = s; }, {}));
+  ASSERT_TRUE(incoming_a_.AddInitiatorReqs(kHandle, local_infos, peer_b_));
+
+  auto read_post = std::make_shared<QueuedPost>();
+  read_post->post.handle = kHandle;
+  read_post->post.requests.push_back(
+      Request{.op = Op::kRead, .laddr = dst.data(), .len = dst.size()});
+  read_post->req_infos = local_infos;
+  read_post->req_infos[0].raddr = addr_t(0);
+  read_post->control_only = true;
+  read_post->post_info.resize(
+      HeaderUtil::PostInfoFrameSize(read_post->req_infos.size()).value());
+  ASSERT_TRUE(HeaderUtil::SerializePostInfo(
+      kHandle, peer_a_, read_post->post.metadata, read_post->req_infos,
+      absl::MakeSpan(read_post->post_info)));
+  queue_a_.Enqueue(std::move(read_post));
+
+  Pump(session_a, session_b, *pipe);
+
+  EXPECT_EQ(read_status, Status::kFailure);
+  EXPECT_EQ(metrics_a_.read.errors.Value(), 1);
+}
+
+TEST_F(TcpChannelSessionTest,
+       FailureHeaderFromUnrelatedPeerDoesNotFailWriteOrRead) {
+  std::vector<Byte> buf(256, 0);
+  Status write_status = Status::kInProgress;
+  Status read_status = Status::kInProgress;
+  const Handle kWriteHandle(210);
+  const Handle kReadHandle(211);
+
+  RegisterAndMakePost(outgoing_a_, kWriteHandle, buf.data(), buf.data(),
+                      buf.size(), [&](Status s) { write_status = s; });
+  const std::vector<RequestInfo> read_infos = {RequestInfo{
+      .reqid = ReqId(1),
+      .nchunks = 1,
+      .raddr = addr_t(reinterpret_cast<uintptr_t>(buf.data())),
+      .total_len = buf.size(),
+      .op = Op::kRead,
+      .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+  }};
+  ASSERT_TRUE(incoming_a_.Add(
+      kReadHandle, /*start_mono_us=*/1, [&](Status s) { read_status = s; },
+      {}));
+  ASSERT_TRUE(incoming_a_.AddInitiatorReqs(kReadHandle, read_infos, peer_b_));
+
+  // Connect a session for an unrelated peer and inject FailureHeaders targeting
+  // peer_b_'s write and read handles.
+  const PeerId peer_c = Endpoint::Create("127.0.0.1:10003");
+  auto pipe = std::make_shared<Pipe>();
+  PeerWorkQueue queue_c;
+  TcpChannelSession session_c(std::make_unique<FakeStreamChannel>(pipe, true),
+                              peer_c, queue_c, outgoing_a_, incoming_a_,
+                              metrics_a_, tracer_a_, /*worker_id=*/0);
+  for (Handle target : {kWriteHandle, kReadHandle}) {
+    FailureHeader failure = {};
+    failure.opcode = Opcode::kFailure;
+    failure.handle = target;
+    failure.len = 0;
+    const std::string wire = HeaderUtil::Serialize(failure);
+    pipe->b_to_a.insert(pipe->b_to_a.end(), wire.begin(), wire.end());
+  }
+
+  bool has_more = false;
+  ASSERT_TRUE(session_c.DriveRx(has_more));
+  EXPECT_EQ(write_status, Status::kInProgress);
+  EXPECT_EQ(read_status, Status::kInProgress);
+  EXPECT_EQ(outgoing_a_.Check(kWriteHandle), Status::kInProgress);
+  EXPECT_EQ(incoming_a_.Check(kReadHandle), Status::kInProgress);
+  EXPECT_EQ(metrics_a_.write.errors.Value(), 0);
+  EXPECT_EQ(metrics_a_.read.errors.Value(), 0);
 }
 
 }  // namespace

@@ -1108,5 +1108,47 @@ TEST_F(RequestTrackerTest, PinDefersCompletionUntilUnpin) {
   EXPECT_EQ(rt_.Check(kHandle), Status::kNotFound);
 }
 
+TEST_F(RequestTrackerTest, FailFallsBackToInitiatorOnlyForMatchingPeer) {
+  const Endpoint peer_a = Endpoint::Create("127.0.0.1:10001");
+  const Endpoint peer_b = Endpoint::Create("127.0.0.1:10002");
+  Status status = Status::kInProgress;
+  ASSERT_TRUE(rt_.Add(
+      kHandle, util::MonoNowUs(), [&](Status s) { status = s; },
+      TraceContext{}));
+
+  // Unbound entry (before AddInitiatorReqs) must not be failed via a peer key.
+  EXPECT_FALSE(
+      rt_.Fail(kHandle, Status::kFailure, peer_a, &metrics_.write.errors));
+
+  const RequestInfo reqs[] = {
+      {.reqid = kReqId,
+       .nchunks = 1,
+       .raddr = addr_t(0x1000),
+       .total_len = 64,
+       .op = Op::kWrite,
+       .recipe = {.type = RecipeType::kContiguous}},
+  };
+  ASSERT_TRUE(rt_.AddInitiatorReqs(kHandle, reqs, peer_a));
+
+  // Wrong peer must not fail the initiator entry.
+  EXPECT_FALSE(
+      rt_.Fail(kHandle, Status::kFailure, peer_b, &metrics_.write.errors));
+  EXPECT_EQ(status, Status::kInProgress);
+  EXPECT_EQ(metrics_.write.errors.Value(), 0);
+
+  // Matching peer fails the initiator entry and records the error once.
+  EXPECT_TRUE(
+      rt_.Fail(kHandle, Status::kFailure, peer_a, &metrics_.write.errors));
+  EXPECT_EQ(status, Status::kFailure);
+  EXPECT_EQ(metrics_.write.errors.Value(), 1);
+
+  // Remote peer-keyed entries do not increment initiator error counters.
+  const Handle remote_handle(kHandle.value() + 1);
+  ASSERT_TRUE(rt_.Add(remote_handle, reqs, /*start_us=*/0, {}, peer_a));
+  EXPECT_TRUE(
+      rt_.Fail(remote_handle, Status::kFailure, peer_a, &metrics_.read.errors));
+  EXPECT_EQ(metrics_.read.errors.Value(), 0);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::testing

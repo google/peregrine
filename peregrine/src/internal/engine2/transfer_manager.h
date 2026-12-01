@@ -56,9 +56,10 @@ class TransferManager final {
 
   // Queues an outgoing post (with pre-built request descriptors) for transfer
   // without blocking. Wakes active workers if channels are ready, and triggers
-  // asynchronous peer setup if needed.
-  void Submit(const PeerId& peer, Post post,
-              std::vector<RequestInfo> req_infos);
+  // asynchronous peer setup if needed. Set `send_post_info` to false for
+  // data-only replies whose handle is already registered on the peer.
+  void Submit(const PeerId& peer, Post post, std::vector<RequestInfo> req_infos,
+              bool send_post_info = true);
 
   // Cancels queued work for a handle to a peer.
   void Cancel(const PeerId& peer, Handle handle);

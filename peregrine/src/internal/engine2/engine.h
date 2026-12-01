@@ -18,6 +18,7 @@
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/base/types.h"
+#include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
 #include "peregrine/src/internal/engine2/transfer_manager.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
@@ -93,6 +94,11 @@ class Engine final {
   Engine(const Config& config, const HostInfo& self,
          RecvPostCallback recv_post_callback,
          ResolveAddrCallback resolve_addr_callback);
+
+  // Handles an incoming remote read request by submitting a data-only write
+  // reply back to the requesting peer.
+  void onRecvRead(const PeerId& peer, Handle handle,
+                  absl::Span<const RequestInfo> reqs);
 
  private:
   const Config config_;

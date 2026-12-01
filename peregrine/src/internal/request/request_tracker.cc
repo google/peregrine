@@ -212,12 +212,19 @@ bool RequestTracker::Fail(const Handle handle, const Status status,
   {
     absl::MutexLock _(trackers_mu_);
     auto it = trackers_.find({peer, handle});
+    if (it == trackers_.end() && peer.HasNonzeroIpPort()) {
+      auto init_it = trackers_.find({Endpoint{}, handle});
+      if (init_it != trackers_.end() && init_it->second.is_initiator &&
+          init_it->second.peer == peer) {
+        it = init_it;
+      }
+    }
     if (it == trackers_.end()) return false;
 
     PostTracker& pt = it->second;
     if (pt.failed || isComplete(pt)) return false;
     pt.failed = true;
-    if (error_counter != nullptr) {
+    if (error_counter != nullptr && pt.is_initiator) {
       error_counter->Add(1);
     }
     if (pt.pinned) return true;

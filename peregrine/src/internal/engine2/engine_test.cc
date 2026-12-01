@@ -1,5 +1,6 @@
 #include "peregrine/src/internal/engine2/engine.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <memory>
@@ -96,15 +97,17 @@ TEST_F(EngineTest, CreateRejectsInvalidConfigAndEncryption) {
             nullptr);
 }
 
-TEST_F(EngineTest, EnqueueRejectsReadsAndInvalidInputs) {
+TEST_F(EngineTest, EnqueueRejectsMixedOpsAndInvalidInputs) {
   const std::unique_ptr<Engine> engine = CreateEngine();
   ASSERT_THAT(engine, NotNull());
 
   const Endpoint peer = Endpoint::Create("127.0.0.1:20000");
-  const std::vector<Request> read_req = {
-      {.op = Op::kRead, .laddr = buf_.data(), .len = buf_.size()}};
-  EXPECT_THAT(engine->Enqueue(peer, Engine::Item{.requests = read_req}),
-              StatusIs(absl::StatusCode::kUnimplemented));
+  const std::vector<Request> mixed_reqs = {
+      {.op = Op::kWrite, .laddr = buf_.data(), .len = buf_.size()},
+      {.op = Op::kRead, .laddr = buf_.data(), .len = buf_.size()},
+  };
+  EXPECT_THAT(engine->Enqueue(peer, Engine::Item{.requests = mixed_reqs}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 
   const std::vector<Request> write_req = {
       {.op = Op::kWrite, .laddr = buf_.data(), .len = buf_.size()}};
@@ -116,6 +119,36 @@ TEST_F(EngineTest, EnqueueRejectsReadsAndInvalidInputs) {
                                             PostInfoHeader::kMaxRequests + 1);
   EXPECT_THAT(engine->Enqueue(peer, Engine::Item{.requests = oversized}),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(EngineTest, ReadSetupFailureRecordsReadError) {
+  auto engine = CreateEngine([](const PeerId&) -> absl::StatusOr<HostInfo> {
+    return absl::UnavailableError("unreachable");
+  });
+  ASSERT_THAT(engine, NotNull());
+
+  absl::Notification done;
+  Status final_status = Status::kInProgress;
+  const std::vector<Request> reqs = {
+      {.op = Op::kRead, .laddr = buf_.data(), .len = buf_.size()}};
+  ASSERT_THAT(engine->Enqueue(Endpoint::Create("127.0.0.1:20002"),
+                              Engine::Item{
+                                  .requests = reqs,
+                                  .on_complete =
+                                      [&](Status s) {
+                                        final_status = s;
+                                        done.Notify();
+                                      },
+                              }),
+              IsOk());
+  ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(final_status, Status::kFailure);
+
+  TransportMetrics metrics;
+  engine->GetMetrics(metrics);
+  EXPECT_EQ(metrics.read.request_size_bytes.Count(), 1);
+  EXPECT_EQ(metrics.read.errors, 1);
+  EXPECT_EQ(metrics.write.errors, 0);
 }
 
 TEST_F(EngineTest, EnqueueReturnsUniqueHandlesAndTracksStatus) {
@@ -610,6 +643,163 @@ TEST(EngineEndToEndTest, TracedTransfersExportChromeTraceAndUntracedIsEmpty) {
               IsOk());
   ASSERT_TRUE(done3.WaitForNotificationWithTimeout(absl::Seconds(10)));
   EXPECT_THAT(pair.engine_a->Tracer().Buffer().Snapshot(), IsEmpty());
+}
+
+TEST(EngineEndToEndTest, ReadMultiRequestMultiChunkCallbackAndPolled) {
+  std::vector<Byte> src1(2 * kChunkSize + 137);
+  std::vector<Byte> src2(kChunkSize + 53);
+  for (size_t i = 0; i < src1.size(); ++i) {
+    src1[i] = static_cast<Byte>((i * 31 + 7) & 0xFF);
+  }
+  for (size_t i = 0; i < src2.size(); ++i) {
+    src2[i] = static_cast<Byte>((i * 17 + 3) & 0xFF);
+  }
+  std::vector<Byte> dst1(src1.size(), 0);
+  std::vector<Byte> dst2(src2.size(), 0);
+
+  Metadata post_meta = {7, 8, 9};
+  Metadata req_meta1 = {1, 2, 3};
+  Metadata req_meta2 = {4, 5, 6};
+
+  absl::Notification recv1_done;
+  Status recv1_status = Status::kInProgress;
+  Metadata got_post_meta = {};
+  std::vector<Metadata> got_req_metas;
+  int recv_count = 0;
+  absl::Notification recv2_done;
+
+  LoopbackPair pair;
+  pair.Init(
+      /*num_conns=*/4,
+      [&](Status status, const Metadata& pm, absl::Span<const Metadata> rms) {
+        ++recv_count;
+        if (recv_count == 1) {
+          recv1_status = status;
+          got_post_meta = pm;
+          got_req_metas.assign(rms.begin(), rms.end());
+          recv1_done.Notify();
+        } else if (recv_count == 2) {
+          recv2_done.Notify();
+        }
+      },
+      [&](const Metadata&, const Metadata& rm) -> absl::Span<Byte> {
+        if (rm == req_meta1) return absl::MakeSpan(src1);
+        if (rm == req_meta2) return absl::MakeSpan(src2);
+        return {};
+      });
+
+  // 1. Callback-mode multi-request multi-chunk read.
+  absl::Notification read1_done;
+  Status read1_status = Status::kInProgress;
+  const std::vector<Request> reqs = {
+      {.op = Op::kRead,
+       .laddr = dst1.data(),
+       .raddr = nullptr,
+       .len = dst1.size(),
+       .metadata = req_meta1},
+      {.op = Op::kRead,
+       .laddr = dst2.data(),
+       .raddr = nullptr,
+       .len = dst2.size(),
+       .metadata = req_meta2},
+  };
+  ASSERT_THAT(pair.engine_a->Enqueue(pair.host_b.control_plane_listener,
+                                     Engine::Item{
+                                         .requests = reqs,
+                                         .on_complete =
+                                             [&](Status s) {
+                                               read1_status = s;
+                                               read1_done.Notify();
+                                             },
+                                         .metadata = post_meta,
+                                     }),
+              IsOk());
+
+  ASSERT_TRUE(read1_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  ASSERT_TRUE(recv1_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(read1_status, Status::kSuccess);
+  EXPECT_EQ(recv1_status, Status::kSuccess);
+  EXPECT_EQ(got_post_meta, post_meta);
+  EXPECT_THAT(got_req_metas,
+              ::testing::UnorderedElementsAre(req_meta1, req_meta2));
+  EXPECT_EQ(dst1, src1);
+  EXPECT_EQ(dst2, src2);
+
+  // 2. Polling-mode read reaped via QueryUpdate.
+  std::fill(dst1.begin(), dst1.end(), 0);
+  const std::vector<Request> polled_reqs = {
+      {.op = Op::kRead,
+       .laddr = dst1.data(),
+       .raddr = nullptr,
+       .len = dst1.size(),
+       .metadata = req_meta1},
+  };
+  const absl::StatusOr<Handle> h2 =
+      pair.engine_a->Enqueue(pair.host_b.control_plane_listener,
+                             Engine::Item{.requests = polled_reqs});
+  ASSERT_THAT(h2, IsOk());
+
+  absl::StatusOr<Status> polled = Status::kInProgress;
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  while (absl::Now() < deadline) {
+    polled = pair.engine_a->QueryUpdate(*h2);
+    if (!polled.ok() || *polled != Status::kInProgress) break;
+    absl::SleepFor(absl::Milliseconds(2));
+  }
+  EXPECT_THAT(polled, IsOkAndHolds(Status::kSuccess));
+  EXPECT_THAT(pair.engine_a->QueryUpdate(*h2),
+              StatusIs(absl::StatusCode::kNotFound));
+  ASSERT_TRUE(recv2_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(dst1, src1);
+
+  TransportMetrics metrics_a;
+  TransportMetrics metrics_b;
+  pair.engine_a->GetMetrics(metrics_a);
+  pair.engine_b->GetMetrics(metrics_b);
+  EXPECT_EQ(metrics_a.read.request_size_bytes.Count(), 3);
+  EXPECT_EQ(metrics_a.read.e2e_latency_us.Count(), 2);
+  EXPECT_EQ(metrics_a.read.errors, 0);
+  EXPECT_EQ(metrics_a.recv_post_latency_us.Count(), 0);
+  EXPECT_EQ(metrics_b.recv_post_latency_us.Count(), 0);
+}
+
+TEST(EngineEndToEndTest, ReadResolutionFailureNotifiesInitiatorAndResponder) {
+  std::vector<Byte> dst(1024, 0);
+  absl::Notification recv_done;
+  Status recv_status = Status::kInProgress;
+
+  LoopbackPair pair;
+  pair.Init(
+      /*num_conns=*/2,
+      [&](Status status, const Metadata&, absl::Span<const Metadata>) {
+        recv_status = status;
+        recv_done.Notify();
+      },
+      [](const Metadata&, const Metadata&) -> absl::Span<Byte> { return {}; });
+
+  absl::Notification read_done;
+  Status read_status = Status::kInProgress;
+  const std::vector<Request> reqs = {
+      {.op = Op::kRead, .laddr = dst.data(), .len = dst.size()}};
+  ASSERT_THAT(pair.engine_a->Enqueue(pair.host_b.control_plane_listener,
+                                     Engine::Item{
+                                         .requests = reqs,
+                                         .on_complete =
+                                             [&](Status s) {
+                                               read_status = s;
+                                               read_done.Notify();
+                                             },
+                                     }),
+              IsOk());
+
+  ASSERT_TRUE(read_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  ASSERT_TRUE(recv_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(read_status, Status::kFailure);
+  EXPECT_EQ(recv_status, Status::kFailure);
+
+  TransportMetrics metrics_a;
+  pair.engine_a->GetMetrics(metrics_a);
+  EXPECT_EQ(metrics_a.read.errors, 1);
 }
 
 }  // namespace

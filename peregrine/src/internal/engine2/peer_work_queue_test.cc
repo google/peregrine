@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -86,6 +87,19 @@ TEST(PeerWorkQueueTest, DrainHandlesClearsQueue) {
   queue.Enqueue(MakePost(Handle(2), {1}));
 
   EXPECT_THAT(queue.DrainHandles(), ElementsAre(Handle(1), Handle(2)));
+  EXPECT_EQ(queue.TryPull(), std::nullopt);
+}
+
+TEST(PeerWorkQueueTest, ControlOnlyPostYieldsSingleClaim) {
+  PeerWorkQueue queue;
+  auto qp = MakePost(Handle(7), {3, 2});
+  qp->control_only = true;
+  queue.Enqueue(std::move(qp));
+
+  auto c = queue.TryPull();
+  ASSERT_TRUE(c.has_value());
+  EXPECT_TRUE(c->post->control_only);
+  EXPECT_EQ(c->post->post.handle, Handle(7));
   EXPECT_EQ(queue.TryPull(), std::nullopt);
 }
 

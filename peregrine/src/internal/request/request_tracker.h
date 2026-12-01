@@ -89,11 +89,13 @@ class RequestTracker {
   void Remove(Handle handle, const Endpoint& peer = {})
       ABSL_LOCKS_EXCLUDED(trackers_mu_);
 
-  // Fails the tracker for the given peer and handle. If a completion callback
-  // is registered, invokes it with the failure status and removes the entry;
-  // otherwise marks it failed so polling callers observe failure until removed.
-  // When an error counter is provided, increments it atomically before making
-  // the failure visible to callbacks or polling callers.
+  // Fails the tracker for `(peer, handle)`, falling back to a locally
+  // initiated (`Endpoint{}`-keyed) entry only if its bound peer matches `peer`.
+  // If a completion callback is registered, invokes it with the failure status
+  // and removes the entry; otherwise marks it failed so polling callers observe
+  // failure until removed. When `error_counter` is provided and the entry is
+  // locally initiated, increments it atomically before making the failure
+  // visible to callbacks or polling callers.
   bool Fail(Handle handle, Status status = Status::kFailure,
             const Endpoint& peer = {},
             MetricCounter<uint64_t>* error_counter = nullptr)

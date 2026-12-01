@@ -140,35 +140,49 @@ TransferManager::~TransferManager() {
 }
 
 void TransferManager::Submit(const PeerId& peer, Post post,
-                             std::vector<RequestInfo> req_infos) {
+                             std::vector<RequestInfo> req_infos,
+                             const bool send_post_info) {
   const Handle handle = post.handle;
+  // Initiator reads send only the post header once; no local TX payload is
+  // read, so they skip outgoing pinning below.
+  const bool control_only =
+      !post.requests.empty() && post.requests[0].op == Op::kRead;
+  DCHECK(!control_only || send_post_info);
 
-  // 1. Serialize the post header into a queued post.
-  const std::optional<size_t> frame_size =
-      HeaderUtil::PostInfoFrameSize(req_infos.size());
-  if (ABSL_PREDICT_FALSE(!frame_size.has_value())) {
-    outgoing_.Fail(handle, Status::kFailure, {}, &metrics_.write.errors);
-    return;
-  }
+  // 1. Build the queued post and serialize the post header when needed.
   auto raw = std::make_unique<QueuedPost>(QueuedPost{
       .post = std::move(post),
       .req_infos = std::move(req_infos),
+      .control_only = control_only,
   });
-  raw->post_info.resize(*frame_size);
-  if (ABSL_PREDICT_FALSE(!HeaderUtil::SerializePostInfo(
-          raw->post.handle, self_.control_plane_listener, raw->post.metadata,
-          raw->req_infos, absl::MakeSpan(raw->post_info)))) {
-    outgoing_.Fail(handle, Status::kFailure, {}, &metrics_.write.errors);
-    return;
+  if (send_post_info) {
+    const std::optional<size_t> frame_size =
+        HeaderUtil::PostInfoFrameSize(raw->req_infos.size());
+    if (ABSL_PREDICT_FALSE(!frame_size.has_value())) {
+      failHandles({handle});
+      return;
+    }
+    raw->post_info.resize(*frame_size);
+    if (ABSL_PREDICT_FALSE(!HeaderUtil::SerializePostInfo(
+            raw->post.handle, self_.control_plane_listener, raw->post.metadata,
+            raw->req_infos, absl::MakeSpan(raw->post_info)))) {
+      failHandles({handle});
+      return;
+    }
   }
 
-  // 2. Pin the handle in the outgoing tracker until all references drop.
-  outgoing_.Pin(handle);
-  std::shared_ptr<QueuedPost> queued(
-      raw.release(), [&outgoing = outgoing_, handle](QueuedPost* p) {
-        delete p;
-        outgoing.Unpin(handle);
-      });
+  // 2. Pin outgoing payload posts until all worker references drop.
+  std::shared_ptr<QueuedPost> queued;
+  if (control_only) {
+    queued = std::move(raw);
+  } else {
+    outgoing_.Pin(handle);
+    queued = std::shared_ptr<QueuedPost>(
+        raw.release(), [&outgoing = outgoing_, handle](QueuedPost* p) {
+          delete p;
+          outgoing.Unpin(handle);
+        });
+  }
 
   // 3. Enqueue on the peer (wakes active workers or schedules cold setup).
   getOrCreatePeer(peer).Enqueue(std::move(queued), schedule_setup_);
@@ -285,8 +299,12 @@ void TransferManager::onConnectFailed(const PeerId& peer,
 }
 
 void TransferManager::failHandles(const std::vector<Handle>& handles) {
+  // Write posts live in the outgoing tracker; initiator reads live in the
+  // incoming tracker.
   for (const Handle handle : handles) {
-    outgoing_.Fail(handle, Status::kFailure, {}, &metrics_.write.errors);
+    if (!outgoing_.Fail(handle, Status::kFailure, {}, &metrics_.write.errors)) {
+      incoming_.Fail(handle, Status::kFailure, {}, &metrics_.read.errors);
+    }
   }
 }
 

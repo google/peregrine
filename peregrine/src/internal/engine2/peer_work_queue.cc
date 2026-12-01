@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/optimization.h"
 #include "absl/log/check.h"
 #include "absl/synchronization/mutex.h"
 #include "peregrine/src/api/transport_types.h"
@@ -26,6 +27,11 @@ std::optional<ChunkClaim> PeerWorkQueue::TryPull() {
   absl::MutexLock lock(mu_);
   if (queue_.empty()) return std::nullopt;
   Entry& front = queue_.front();
+  if (ABSL_PREDICT_FALSE(front.post->control_only)) {
+    ChunkClaim claim = {.post = std::move(front.post)};
+    queue_.pop_front();
+    return claim;
+  }
   const uint32_t nchunks = front.post->req_infos[front.next_request].nchunks;
   ChunkClaim claim = {
       .post = front.post,

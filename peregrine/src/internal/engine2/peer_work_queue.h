@@ -32,9 +32,13 @@ struct QueuedPost {
   static constexpr size_t kInlinePostInfoBytes =
       HeaderUtil::kSize + 4 * HeaderUtil::kRequestInfoSize;
   absl::InlinedVector<Byte, kInlinePostInfoBytes> post_info;
+  // When true, send only the pre-serialized post-info frame once (no data
+  // chunks), used for initiator read requests.
+  bool control_only = false;
 };
 
-// One chunk of one request, claimed by a worker to send.
+// One chunk of one request (or a control-only post-info frame), claimed by a
+// worker to send.
 struct ChunkClaim {
   std::shared_ptr<const QueuedPost> post;
   size_t request_index = 0;
