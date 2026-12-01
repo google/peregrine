@@ -7,8 +7,10 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/functional/function_ref.h"
 #include "absl/synchronization/mutex.h"
 #include "peregrine/src/api/transport_types.h"
+#include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/worker.h"
 #include "peregrine/src/internal/trace/trace_context.h"
@@ -16,92 +18,88 @@
 
 namespace peregrine::internal::engine2 {
 
-// Per-peer connection setup state, assigned workers, and work queue.
+// Per-peer connection setup state, assigned workers, and outgoing work queue.
 //
 // Thread-safety: This class is thread-safe.
 class PeerState final {
  public:
-  using WorkerList = absl::InlinedVector<Worker*, 16>;
-
   // Trace metadata of the post that triggered cold-start peer setup.
   struct SetupTrace {
     Handle handle = kInvalidHandle;
     TraceContext trace_ctx;
   };
 
-  PeerState() = default;
+  // Invoked outside the peer state lock when a queued post triggers cold-start
+  // peer setup.
+  using OnNeedSetupFn =
+      absl::FunctionRef<void(const PeerId&, Handle, const TraceContext&)>;
+
+  explicit PeerState(PeerId peer);
 
   DISALLOW_COPY(PeerState);
   DISALLOW_MOVE(PeerState);
 
   ~PeerState() = default;
 
-  // Returns the peer's outgoing work queue. Safe to pass to workers as long as
-  // this PeerState outlives them.
+  // Returns the peer's outgoing work queue. Safe to pass to channel sessions as
+  // long as this peer state outlives them.
   PeerWorkQueue& work_queue() { return work_queue_; }
 
-  // Queues `post` for transfer. Returns true iff the peer transitioned from
-  // idle to setting up (caller should start peer setup). If the peer is
-  // already ready, appends its assigned workers to `to_wake`.
-  bool Enqueue(std::shared_ptr<QueuedPost> post, WorkerList& to_wake)
+  // Queues an outgoing post, then (outside the lock) wakes active workers
+  // serving this peer or invokes the setup callback if no channels, setups, or
+  // connects are active.
+  void Enqueue(std::shared_ptr<QueuedPost> post, OnNeedSetupFn on_need_setup)
       ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Begins cold-start setup if the peer is still setting up (not yet ready),
-  // saving `trace` (when traced) so the first `OnChannelReady()` can finish it.
-  // Returns false if a channel is already ready or setup is not active.
-  bool TryBeginSetup(const SetupTrace& trace) ABSL_LOCKS_EXCLUDED(mu_);
-
-  // Records outbound connect attempts started for this peer while setup is in
-  // progress. Returns false if setup is no longer active.
+  // Finishes the in-flight setup phase and reserves outbound connects to start.
+  // Returns false without starting connects if an active channel arrived during
+  // setup.
   bool OnConnectsStarted(int count) ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Marks the peer ready (covers both outbound and inbound channels), updates
-  // pending outbound connect accounting, and records the worker as serving a
-  // channel to this peer. Returns the active setup trace once if a traced
-  // cold-start setup was in progress.
+  // Finishes a failed setup attempt. Drains queued posts and returns their
+  // handles to fail if no active or pending paths remain.
+  std::vector<Handle> AbortSetup() ABSL_LOCKS_EXCLUDED(mu_);
+
+  // Records a ready channel on a worker (outbound or inbound). Returns the
+  // active setup trace once if a traced cold-start setup was in progress.
   std::optional<SetupTrace> OnChannelReady(Worker* worker,
                                            bool is_outbound = false)
       ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Records a closed channel on the given worker. Removes the worker once it no
-  // longer serves any channel to this peer. When the last active channel closes
-  // and no outbound connects remain in flight, resets to idle, drops queued
-  // posts, and returns their handles to fail.
-  std::vector<Handle> OnChannelClosed(Worker* worker) ABSL_LOCKS_EXCLUDED(mu_);
-
-  // Records one failed outbound connect. If no connects remain in flight and
-  // the peer has no ready channels, resets to idle, drops queued posts, and
-  // returns their handles to fail.
+  // Records one failed outbound connect. Drains queued posts and returns their
+  // handles to fail if no active channels, setups, or connects remain.
   std::vector<Handle> OnConnectFailed() ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Aborts an in-flight setup (e.g., host info lookup failure). No-op if the
-  // peer is not actively setting up without pending connects; otherwise resets
-  // to idle, drops queued posts, and returns their handles to fail.
-  std::vector<Handle> AbortSetup() ABSL_LOCKS_EXCLUDED(mu_);
+  // Records a closed channel on a worker. Removes the worker once it no longer
+  // serves any channel to this peer, and drains queued posts if no active
+  // channels, setups, or connects remain.
+  std::vector<Handle> OnChannelClosed(Worker* worker) ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Drops all queued posts matching `handle`. Already-claimed chunks are not
+  // Drops all queued posts matching the handle. Already-claimed chunks are not
   // affected.
   void Purge(Handle handle);
 
-  // Returns true iff at least one channel is ready for this peer.
-  bool IsReady() const ABSL_LOCKS_EXCLUDED(mu_);
-
  private:
-  enum class SetupState { kIdle, kSettingUp, kReady };
-
   // Tracks how many active channels to this peer are assigned to a worker.
   struct WorkerEntry {
     Worker* worker = nullptr;
     int count = 0;
   };
 
-  // Resets setup state to idle and drains queued post handles.
-  std::vector<Handle> drainAndResetLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+ private:
+  // Clears setup trace and drains queued post handles iff no active channels,
+  // in-flight setups, or outbound connects remain.
+  std::vector<Handle> drainIfDeadLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
  private:
+  const PeerId peer_;
+
+  // Outgoing chunk queue (internally synchronized).
   PeerWorkQueue work_queue_;
+
+  // Per-peer connection accounting and active worker wake list.
   mutable absl::Mutex mu_;
-  SetupState state_ ABSL_GUARDED_BY(mu_) = SetupState::kIdle;
+  bool setup_in_flight_ ABSL_GUARDED_BY(mu_) = false;
   int pending_connects_ ABSL_GUARDED_BY(mu_) = 0;
   int active_channels_ ABSL_GUARDED_BY(mu_) = 0;
   std::optional<SetupTrace> setup_trace_ ABSL_GUARDED_BY(mu_);

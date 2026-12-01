@@ -22,15 +22,10 @@
 #include "absl/synchronization/mutex.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/types.h"
-#include "peregrine/src/internal/channel/channel.h"
 #include "peregrine/src/internal/engine2/assumptions.h"
-#include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/tcp_channel_session.h"
 #include "peregrine/src/internal/event/poller.h"
 #include "peregrine/src/internal/lib/numa.h"
-#include "peregrine/src/internal/metrics/engine_metrics.h"
-#include "peregrine/src/internal/request/request_tracker.h"
-#include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/thread.h"
 
 namespace peregrine::internal::engine2 {
@@ -41,19 +36,11 @@ constexpr uint32_t kChannelEvents = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
 
 }  // namespace
 
-Worker::Worker(const int id, const int32_t rail_id, RequestTracker& outgoing,
-               RequestTracker& incoming, EngineMetrics& metrics,
-               TraceRecorder& tracer, const int cpu_id,
-               OnChannelClosedFn on_channel_closed)
+Worker::Worker(const int id, const int32_t rail_id, const int cpu_id)
     : id_(id),
       rail_id_(rail_id),
       cpu_id_(cpu_id),
       wake_fd_(fd_t(::eventfd(/*initval=*/0, EFD_NONBLOCK | EFD_CLOEXEC))),
-      outgoing_(outgoing),
-      incoming_(incoming),
-      metrics_(metrics),
-      tracer_(tracer),
-      on_channel_closed_(std::move(on_channel_closed)),
       poller_(Poller::Create()) {
   CHECK(poller_ != nullptr);
   CHECK_GE(wake_fd_.value(), 0);
@@ -74,16 +61,18 @@ Worker::~Worker() {
   if (wake_fd_.value() >= 0) ::close(wake_fd_.value());
 }
 
-void Worker::AddChannel(const PeerId peer, std::unique_ptr<Channel> ch,
-                        PeerWorkQueue& work_queue) {
-  if (ABSL_PREDICT_FALSE(ch == nullptr)) return;
+void Worker::AddChannel(std::unique_ptr<TcpChannelSession> session,
+                        OnChannelClosedFn on_closed) {
+  if (ABSL_PREDICT_FALSE(session == nullptr)) {
+    if (on_closed != nullptr) std::move(on_closed)();
+    return;
+  }
   bool should_signal = false;
   {
     absl::MutexLock lock(inbox_mu_);
-    new_channels_.push_back(NewChannel{
-        .peer = peer,
-        .channel = std::move(ch),
-        .work_queue = &work_queue,
+    new_sessions_.push_back(NewSession{
+        .session = std::move(session),
+        .on_closed = std::move(on_closed),
     });
     has_inbox_work_.store(true, std::memory_order_release);
     should_signal = std::exchange(sleeping_, false);
@@ -130,7 +119,7 @@ void Worker::run() {
     int timeout_ms = 0;
     if (rx_ready_.empty() && tx_ready_.empty()) {
       absl::MutexLock lock(inbox_mu_);
-      if (!stop_.load(std::memory_order_relaxed) && new_channels_.empty() &&
+      if (!stop_.load(std::memory_order_relaxed) && new_sessions_.empty() &&
           woken_peers_.empty()) {
         sleeping_ = true;
         timeout_ms = -1;
@@ -183,7 +172,7 @@ void Worker::run() {
       }
     }
 
-    // 3. Clear sleeping_ (if we slept) and drain new channels / woken peers.
+    // 3. Clear sleep state and drain newly added sessions and woken peers.
     if (timeout_ms < 0 || has_inbox_work_.load(std::memory_order_acquire)) {
       drainInbox();
     }
@@ -198,50 +187,52 @@ void Worker::drainInbox() {
   static_assert(assumptions::kLocalIdentityIsReadOnlyAfterControlPlaneStarts);
 
   // 1. Swap inbox out under lock so epoll registration and lookups don't block
-  //    app threads calling Wake() or AddChannel().
-  std::vector<NewChannel> new_channels;
+  //    callers posting wakes or new sessions.
+  std::vector<NewSession> new_sessions;
   absl::flat_hash_set<PeerId> woken_peers;
   {
     absl::MutexLock lock(inbox_mu_);
     sleeping_ = false;
-    new_channels.swap(new_channels_);
+    new_sessions.swap(new_sessions_);
     woken_peers.swap(woken_peers_);
     has_inbox_work_.store(false, std::memory_order_relaxed);
   }
 
-  // 2. Register newly connected channels with epoll and schedule initial TX in
+  // 2. Register newly handed-off sessions with epoll and schedule initial TX in
   //    case work was already queued before the channel became ready.
-  for (NewChannel& item : new_channels) {
-    const fd_t fd = item.channel->GetFd();
+  for (NewSession& item : new_sessions) {
+    const fd_t fd = item.session->fd();
     if (ABSL_PREDICT_FALSE(fd.value() < 0)) {
       LOG(WARNING) << "worker #" << id_ << " rail " << rail_id_
-                   << " ignoring channel without fd: " << *item.channel;
-      item.channel.reset();
-      if (on_channel_closed_ != nullptr) on_channel_closed_(item.peer, this);
+                   << " ignoring session without fd for peer "
+                   << item.session->remote_peer();
+      item.session.reset();
+      if (item.on_closed != nullptr) std::move(item.on_closed)();
       continue;
     }
     if (ABSL_PREDICT_FALSE(poller_->Register(fd, kChannelEvents) < 0)) {
       LOG(WARNING) << "worker #" << id_ << " failed to register fd "
                    << fd.value();
-      item.channel.reset();
-      if (on_channel_closed_ != nullptr) on_channel_closed_(item.peer, this);
+      item.session.reset();
+      if (item.on_closed != nullptr) std::move(item.on_closed)();
       continue;
     }
-    auto [it, inserted] = sessions_.emplace(
-        fd, SessionEntry{
-                .session = std::make_unique<TcpChannelSession>(
-                    std::move(item.channel), item.peer, *item.work_queue,
-                    outgoing_, incoming_, metrics_, tracer_, id_),
-            });
+    const PeerId peer = item.session->remote_peer();
+    auto [it, inserted] =
+        sessions_.emplace(fd, SessionEntry{
+                                  .session = std::move(item.session),
+                                  .on_closed = std::move(item.on_closed),
+                              });
     if (inserted) {
-      peer_fds_[item.peer].push_back(fd);
+      peer_fds_[peer].push_back(fd);
       scheduleTx(fd, it->second);
-    } else if (on_channel_closed_ != nullptr) {
-      on_channel_closed_(item.peer, this);
+    } else if (item.on_closed != nullptr) {
+      item.session.reset();
+      std::move(item.on_closed)();
     }
   }
 
-  // 3. Schedule TX only on channels serving peers that received new work.
+  // 3. Schedule TX only on sessions serving peers that received new work.
   for (const PeerId& peer : woken_peers) {
     const auto pit = peer_fds_.find(peer);
     if (pit == peer_fds_.end()) continue;
@@ -327,9 +318,8 @@ void Worker::closeSession(const fd_t fd) {
   if (it == sessions_.end()) return;
 
   // Remove any queued entries so a closed fd cannot collide with a reused fd.
-  // TODO(b/503756862): Avoid linear removal from rx_ready_/tx_ready_ if
-  // mass-disconnect storms become a bottleneck (e.g., tag entries with a
-  // monotonic session ID or use an intrusive list).
+  // TODO(b/503756862): Avoid linear removal from ready queues if
+  // mass-disconnect storms become a bottleneck.
   if (it->second.in_rx_ready) {
     rx_ready_.erase(std::remove(rx_ready_.begin(), rx_ready_.end(), fd),
                     rx_ready_.end());
@@ -340,6 +330,7 @@ void Worker::closeSession(const fd_t fd) {
   }
 
   const PeerId peer = it->second.session->remote_peer();
+  OnChannelClosedFn on_closed = std::move(it->second.on_closed);
   const auto pit = peer_fds_.find(peer);
   if (pit != peer_fds_.end()) {
     auto& fds = pit->second;
@@ -347,7 +338,7 @@ void Worker::closeSession(const fd_t fd) {
     if (fds.empty()) peer_fds_.erase(pit);
   }
   sessions_.erase(it);
-  if (on_channel_closed_ != nullptr) on_channel_closed_(peer, this);
+  if (on_closed != nullptr) std::move(on_closed)();
 }
 
 }  // namespace peregrine::internal::engine2

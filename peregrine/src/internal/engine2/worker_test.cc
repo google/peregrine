@@ -30,6 +30,7 @@
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/post.h"
+#include "peregrine/src/internal/engine2/tcp_channel_session.h"
 #include "peregrine/src/internal/lib/iovec_cursor.h"
 #include "peregrine/src/internal/lib/numa.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
@@ -121,15 +122,17 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   PeerWorkQueue queue_a;
   PeerWorkQueue queue_b;
 
-  Worker worker_a(/*id=*/0, /*rail_id=*/0, outgoing_a, incoming_a, metrics_a,
-                  tracer_a);
-  Worker worker_b(/*id=*/1, /*rail_id=*/0, outgoing_b, incoming_b, metrics_b,
-                  tracer_b);
+  Worker worker_a(/*id=*/0, /*rail_id=*/0);
+  Worker worker_b(/*id=*/1, /*rail_id=*/0);
 
-  worker_a.AddChannel(host_b.control_plane_listener,
-                      std::make_unique<SocketPairChannel>(fds[0]), queue_a);
-  worker_b.AddChannel(host_a.control_plane_listener,
-                      std::make_unique<SocketPairChannel>(fds[1]), queue_b);
+  worker_a.AddChannel(std::make_unique<TcpChannelSession>(
+      std::make_unique<SocketPairChannel>(fds[0]),
+      host_b.control_plane_listener, queue_a, outgoing_a, incoming_a, metrics_a,
+      tracer_a, worker_a.id()));
+  worker_b.AddChannel(std::make_unique<TcpChannelSession>(
+      std::make_unique<SocketPairChannel>(fds[1]),
+      host_a.control_plane_listener, queue_b, outgoing_b, incoming_b, metrics_b,
+      tracer_b, worker_b.id()));
 
   const Handle handle(123);
   const uint32_t nchunks = static_cast<uint32_t>((len - 1) / kChunkSize + 1);
@@ -179,7 +182,7 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   EXPECT_EQ(dst, src);
 
   // Second targeted wake after the worker has gone idle exercises waking an
-  // already-registered channel by its peer ID.
+  // already-registered session by its peer ID.
   const Handle handle2(124);
   Metadata meta2 = {};
   meta2[0] = 2;
@@ -269,15 +272,17 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpu) {
 
   // Sender worker pins to the chosen CPU; receiver worker exercises graceful
   // fallback on an out-of-range CPU ID.
-  Worker worker_a(/*id=*/0, /*rail_id=*/0, outgoing_a, incoming_a, metrics_a,
-                  tracer_a, target_cpu);
-  Worker worker_b(/*id=*/1, /*rail_id=*/0, outgoing_b, incoming_b, metrics_b,
-                  tracer_b, /*cpu_id=*/65535);
+  Worker worker_a(/*id=*/0, /*rail_id=*/0, target_cpu);
+  Worker worker_b(/*id=*/1, /*rail_id=*/0, /*cpu_id=*/65535);
 
-  worker_a.AddChannel(host_b.control_plane_listener,
-                      std::make_unique<SocketPairChannel>(fds[0]), queue_a);
-  worker_b.AddChannel(host_a.control_plane_listener,
-                      std::make_unique<SocketPairChannel>(fds[1]), queue_b);
+  worker_a.AddChannel(std::make_unique<TcpChannelSession>(
+      std::make_unique<SocketPairChannel>(fds[0]),
+      host_b.control_plane_listener, queue_a, outgoing_a, incoming_a, metrics_a,
+      tracer_a, worker_a.id()));
+  worker_b.AddChannel(std::make_unique<TcpChannelSession>(
+      std::make_unique<SocketPairChannel>(fds[1]),
+      host_a.control_plane_listener, queue_b, outgoing_b, incoming_b, metrics_b,
+      tracer_b, worker_b.id()));
 
   const Handle handle(200);
   std::vector<RequestInfo> req_infos = {RequestInfo{
@@ -332,7 +337,7 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpu) {
   EXPECT_EQ(worker_cpus, std::vector<int>{target_cpu});
 }
 
-TEST(WorkerTest, NotifiesOnChannelClosedWhenPeerDisconnects) {
+TEST(WorkerTest, InvokesOnChannelClosedWhenPeerDisconnects) {
   int fds[2] = {-1, -1};
   ASSERT_EQ(
       ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds),
@@ -346,21 +351,15 @@ TEST(WorkerTest, NotifiesOnChannelClosedWhenPeerDisconnects) {
   PeerWorkQueue queue;
 
   absl::Notification closed;
-  PeerId closed_peer;
-  Worker* closed_worker = nullptr;
-  Worker worker(/*id=*/0, /*rail_id=*/0, outgoing, incoming, metrics, tracer,
-                kUnpinnedCpu, [&](const PeerId& p, Worker* w) {
-                  closed_peer = p;
-                  closed_worker = w;
-                  closed.Notify();
-                });
-
-  worker.AddChannel(peer, std::make_unique<SocketPairChannel>(fds[0]), queue);
+  Worker worker(/*id=*/0, /*rail_id=*/0);
+  worker.AddChannel(
+      std::make_unique<TcpChannelSession>(
+          std::make_unique<SocketPairChannel>(fds[0]), peer, queue, outgoing,
+          incoming, metrics, tracer, worker.id()),
+      [&]() { closed.Notify(); });
   ASSERT_EQ(::close(fds[1]), 0);
 
   ASSERT_TRUE(closed.WaitForNotificationWithTimeout(absl::Seconds(10)));
-  EXPECT_EQ(closed_peer, peer);
-  EXPECT_EQ(closed_worker, &worker);
 }
 
 TEST(WorkerTest, DestructorDoesNotInvokeOnChannelClosed) {
@@ -378,15 +377,23 @@ TEST(WorkerTest, DestructorDoesNotInvokeOnChannelClosed) {
 
   std::atomic<int> close_count{0};
   {
-    Worker worker(/*id=*/0, /*rail_id=*/0, outgoing, incoming, metrics, tracer,
-                  kUnpinnedCpu, [&](const PeerId&, Worker*) {
-                    close_count.fetch_add(1, std::memory_order_relaxed);
-                  });
-    worker.AddChannel(peer, std::make_unique<SocketPairChannel>(fds[0]), queue);
+    Worker worker(/*id=*/0, /*rail_id=*/0);
+    worker.AddChannel(
+        std::make_unique<TcpChannelSession>(
+            std::make_unique<SocketPairChannel>(fds[0]), peer, queue, outgoing,
+            incoming, metrics, tracer, worker.id()),
+        [&]() { close_count.fetch_add(1, std::memory_order_relaxed); });
     worker.Wake(peer);
   }
   ASSERT_EQ(::close(fds[1]), 0);
   EXPECT_EQ(close_count.load(std::memory_order_relaxed), 0);
+}
+
+TEST(WorkerTest, NullChannelInvokesOnChannelClosedImmediately) {
+  Worker worker(/*id=*/0, /*rail_id=*/0);
+  bool closed = false;
+  worker.AddChannel(nullptr, [&]() { closed = true; });
+  EXPECT_TRUE(closed);
 }
 
 }  // namespace

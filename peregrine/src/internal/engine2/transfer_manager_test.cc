@@ -466,5 +466,85 @@ TEST_F(TransferManagerTest, ReconnectsAfterAllChannelsClose) {
   EXPECT_EQ(lookup_count, 2);
 }
 
+TEST_F(TransferManagerTest,
+       InboundOpenAndCloseDuringBlockedLookupDoesNotFailWork) {
+  Config cfg;
+  cfg.num_conns_per_peer = 1;
+  cfg.allowed_devices = {"lo"};
+
+  absl::Mutex peer_mu;
+  std::vector<std::unique_ptr<Channel>> peer_channels;
+  int peer_ready_count = 0;
+  HostInfo peer_info;
+  peer_info.control_plane_listener = Endpoint::Create("127.0.0.1:20014");
+  peer_info.tcp_nics = {{.rail_id = 0, .if_name = "lo"}};
+  auto peer_cm = ChannelManager::Create(cfg, peer_info, peer_metrics_);
+  ASSERT_THAT(peer_cm, NotNull());
+  peer_cm->Start(
+      [&](const PeerId&, int32_t, int32_t, bool, std::unique_ptr<Channel> ch) {
+        absl::MutexLock lock(peer_mu);
+        peer_channels.push_back(std::move(ch));
+        ++peer_ready_count;
+      },
+      [](const PeerId&, int32_t, int32_t, absl::Status) {});
+
+  absl::Notification in_lookup;
+  absl::Notification release_lookup;
+  absl::Mutex lookup_mu;
+  int lookup_count = 0;
+  auto tm = TransferManager::Create(
+      cfg, self_, outgoing_, incoming_, metrics_, tracer_,
+      [&](const PeerId&) -> absl::StatusOr<HostInfo> {
+        {
+          absl::MutexLock lock(lookup_mu);
+          ++lookup_count;
+        }
+        in_lookup.Notify();
+        release_lookup.WaitForNotification();
+        return peer_info;
+      },
+      ChannelManager::Create(cfg, self_, metrics_));
+  ASSERT_THAT(tm, NotNull());
+
+  SubmitWrite(*tm, peer_info.control_plane_listener, Handle(1));
+  ASSERT_TRUE(in_lookup.WaitForNotificationWithTimeout(kWaitTimeout));
+
+  // Remote peer opens an inbound channel and immediately closes it while the
+  // lookup is still blocked. Queued work must stay pending and the in-flight
+  // lookup must complete outbound setup once unblocked.
+  const std::vector<ConnectionSpec> specs =
+      PlanConnections(cfg, peer_info, self_);
+  ASSERT_FALSE(specs.empty());
+  peer_cm->Connect(specs[0]);
+  {
+    absl::MutexLock lock(peer_mu);
+    const auto has_inbound = [&]() {
+      peer_mu.AssertHeld();
+      return peer_ready_count >= 1;
+    };
+    ASSERT_TRUE(
+        peer_mu.AwaitWithTimeout(absl::Condition(&has_inbound), kWaitTimeout));
+    peer_channels.clear();
+  }
+  absl::SleepFor(absl::Milliseconds(20));
+  EXPECT_EQ(metrics_.write.errors.Value(), 0);
+
+  release_lookup.Notify();
+  {
+    absl::MutexLock lock(peer_mu);
+    const auto has_outbound = [&]() {
+      peer_mu.AssertHeld();
+      return peer_ready_count >= 2;
+    };
+    ASSERT_TRUE(
+        peer_mu.AwaitWithTimeout(absl::Condition(&has_outbound), kWaitTimeout));
+  }
+
+  tm.reset();
+  absl::MutexLock lock(lookup_mu);
+  EXPECT_EQ(lookup_count, 1);
+  EXPECT_EQ(metrics_.write.errors.Value(), 0);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::engine2

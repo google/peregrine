@@ -32,6 +32,7 @@
 #include "peregrine/src/internal/engine2/peer_state.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/post.h"
+#include "peregrine/src/internal/engine2/tcp_channel_session.h"
 #include "peregrine/src/internal/engine2/worker.h"
 #include "peregrine/src/internal/lib/numa.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
@@ -81,7 +82,18 @@ TransferManager::TransferManager(
       metrics_(metrics),
       tracer_(tracer),
       get_peer_host_info_fn_(std::move(get_peer_host_info_fn)),
-      channel_manager_(std::move(channel_manager)) {
+      channel_manager_(std::move(channel_manager)),
+      schedule_setup_([this](const PeerId& peer, const Handle handle,
+                             const TraceContext& trace_ctx) {
+        absl::MutexLock lock(setup_mu_);
+        if (!setup_stop_) {
+          setup_queue_.push_back(SetupRequest{
+              .peer = peer,
+              .handle = handle,
+              .trace_ctx = trace_ctx,
+          });
+        }
+      }) {
   NumaCpuAssigner cpu_assigner;
   const std::vector<int32_t> rails = ActiveRailIds(self_);
   const size_t total_workers = std::max<size_t>(
@@ -90,11 +102,8 @@ TransferManager::TransferManager(
   for (size_t i = 0; i < total_workers; ++i) {
     const int32_t rail_id = rails[i % rails.size()];
     const int cpu_id = cpu_assigner.NextCpu(NumaNodeForRail(self_, rail_id));
-    workers_.push_back(std::make_unique<Worker>(
-        static_cast<int>(i), rail_id, outgoing_, incoming_, metrics_, tracer_,
-        cpu_id, [this](const PeerId& peer, Worker* worker) {
-          onChannelClosed(peer, worker);
-        }));
+    workers_.push_back(
+        std::make_unique<Worker>(static_cast<int>(i), rail_id, cpu_id));
     std::unique_ptr<RailWorkers>& pool = rail_workers_[rail_id];
     if (pool == nullptr) pool = std::make_unique<RailWorkers>();
     pool->workers.push_back(workers_.back().get());
@@ -115,7 +124,7 @@ TransferManager::TransferManager(
 }
 
 TransferManager::~TransferManager() {
-  // 1. Stop setup thread first while `channel_manager_` is still alive.
+  // 1. Stop setup thread first while the channel manager is still alive.
   {
     absl::MutexLock lock(setup_mu_);
     setup_stop_ = true;
@@ -133,43 +142,36 @@ TransferManager::~TransferManager() {
 void TransferManager::Submit(const PeerId& peer, Post post,
                              std::vector<RequestInfo> req_infos) {
   const Handle handle = post.handle;
-  const TraceContext trace_ctx = post.trace_ctx;
+
+  // 1. Serialize the post header into a queued post.
   const std::optional<size_t> frame_size =
       HeaderUtil::PostInfoFrameSize(req_infos.size());
   if (ABSL_PREDICT_FALSE(!frame_size.has_value())) {
     outgoing_.Fail(handle, Status::kFailure, {}, &metrics_.write.errors);
     return;
   }
-  outgoing_.Pin(handle);
-  std::shared_ptr<QueuedPost> queued(
-      new QueuedPost{.post = std::move(post),
-                     .req_infos = std::move(req_infos)},
-      [&outgoing = outgoing_, handle](QueuedPost* p) {
-        delete p;
-        outgoing.Unpin(handle);
-      });
-  queued->post_info.resize(*frame_size);
+  auto raw = std::make_unique<QueuedPost>(QueuedPost{
+      .post = std::move(post),
+      .req_infos = std::move(req_infos),
+  });
+  raw->post_info.resize(*frame_size);
   if (ABSL_PREDICT_FALSE(!HeaderUtil::SerializePostInfo(
-          queued->post.handle, self_.control_plane_listener,
-          queued->post.metadata, queued->req_infos,
-          absl::MakeSpan(queued->post_info)))) {
+          raw->post.handle, self_.control_plane_listener, raw->post.metadata,
+          raw->req_infos, absl::MakeSpan(raw->post_info)))) {
     outgoing_.Fail(handle, Status::kFailure, {}, &metrics_.write.errors);
     return;
   }
-  PeerState& peer_state = getOrCreatePeer(peer);
 
-  PeerState::WorkerList to_wake;
-  if (peer_state.Enqueue(std::move(queued), to_wake)) {
-    absl::MutexLock lock(setup_mu_);
-    if (!setup_stop_) {
-      setup_queue_.push_back(SetupRequest{
-          .peer = peer,
-          .handle = handle,
-          .trace_ctx = trace_ctx,
+  // 2. Pin the handle in the outgoing tracker until all references drop.
+  outgoing_.Pin(handle);
+  std::shared_ptr<QueuedPost> queued(
+      raw.release(), [&outgoing = outgoing_, handle](QueuedPost* p) {
+        delete p;
+        outgoing.Unpin(handle);
       });
-    }
-  }
-  for (Worker* worker : to_wake) worker->Wake(peer);
+
+  // 3. Enqueue on the peer (wakes active workers or schedules cold setup).
+  getOrCreatePeer(peer).Enqueue(std::move(queued), schedule_setup_);
 }
 
 void TransferManager::Cancel(const PeerId& peer, const Handle handle) {
@@ -181,7 +183,7 @@ void TransferManager::Cancel(const PeerId& peer, const Handle handle) {
 PeerState& TransferManager::getOrCreatePeer(const PeerId& peer) {
   absl::MutexLock lock(peers_mu_);
   std::unique_ptr<PeerState>& peer_state = peers_[peer];
-  if (peer_state == nullptr) peer_state = std::make_unique<PeerState>();
+  if (peer_state == nullptr) peer_state = std::make_unique<PeerState>(peer);
   return *peer_state;
 }
 
@@ -212,10 +214,6 @@ void TransferManager::setupLoop() {
 void TransferManager::setupPeer(const SetupRequest& req) {
   PeerState* peer_state = findPeer(req.peer);
   if (ABSL_PREDICT_FALSE(peer_state == nullptr)) return;
-  if (!peer_state->TryBeginSetup(PeerState::SetupTrace{
-          .handle = req.handle, .trace_ctx = req.trace_ctx})) {
-    return;  // an inbound channel arrived first
-  }
   tracer_.RecordConnSetupStart(req.trace_ctx, req.handle,
                                config_.num_conns_per_peer);
 
@@ -232,10 +230,6 @@ void TransferManager::setupPeer(const SetupRequest& req) {
     failHandles(peer_state->AbortSetup());
     return;
   }
-  if (peer_state->IsReady()) {
-    return;  // an inbound channel arrived during lookup
-  }
-  tracer_.RecordGetPeerHostInfoDone(req.trace_ctx, req.handle);
 
   const std::vector<ConnectionSpec> specs =
       PlanConnections(config_, self_, *host_info);
@@ -245,8 +239,9 @@ void TransferManager::setupPeer(const SetupRequest& req) {
     return;
   }
   if (!peer_state->OnConnectsStarted(static_cast<int>(specs.size()))) {
-    return;  // setup was superseded before connects began
+    return;  // an inbound channel arrived during lookup
   }
+  tracer_.RecordGetPeerHostInfoDone(req.trace_ctx, req.handle);
   static_assert(assumptions::kChannelManagerCallbacksMayRunOnAnyThread);
   for (const ConnectionSpec& spec : specs) {
     channel_manager_->Connect(spec);
@@ -260,10 +255,7 @@ void TransferManager::onChannelReady(const PeerId& peer,
   static_assert(assumptions::kDuplicateChannelsAllowedOnSimultaneousConnect);
   if (ABSL_PREDICT_FALSE(ch == nullptr)) return;
   Worker* worker = pickWorker(local_rail_id);
-  if (ABSL_PREDICT_FALSE(worker == nullptr)) {
-    LOG(ERROR) << "dropping channel to peer " << peer << ": no workers";
-    return;
-  }
+  DCHECK(worker != nullptr);
   PeerState& peer_state = getOrCreatePeer(peer);
   if (std::optional<PeerState::SetupTrace> setup =
           peer_state.OnChannelReady(worker, is_outbound);
@@ -271,15 +263,14 @@ void TransferManager::onChannelReady(const PeerId& peer,
     tracer_.RecordConnSetupDone(setup->trace_ctx, setup->handle,
                                 /*num_workers=*/1);
   }
-  worker->AddChannel(peer, std::move(ch), peer_state.work_queue());
-}
-
-void TransferManager::onChannelClosed(const PeerId& peer, Worker* worker) {
-  if (PeerState* peer_state = findPeer(peer); peer_state != nullptr) {
-    // TODO(b/503756862): Also fail already-sent, unacked outgoing posts for
-    // this peer when its last channel closes and no connects remain in flight.
-    failHandles(peer_state->OnChannelClosed(worker));
-  }
+  auto session = std::make_unique<TcpChannelSession>(
+      std::move(ch), peer, peer_state.work_queue(), outgoing_, incoming_,
+      metrics_, tracer_, worker->id());
+  worker->AddChannel(std::move(session), [this, &peer_state, worker]() {
+    // TODO(b/503756862): Also fail already-sent, unacked outgoing posts when
+    // channels close before ACKs arrive.
+    failHandles(peer_state.OnChannelClosed(worker));
+  });
 }
 
 void TransferManager::onConnectFailed(const PeerId& peer,

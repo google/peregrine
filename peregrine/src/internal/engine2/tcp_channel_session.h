@@ -49,6 +49,9 @@ class TcpChannelSession final {
   // Returns the remote peer served by this session.
   const PeerId& remote_peer() const { return remote_peer_; }
 
+  // Returns the underlying file descriptor of this session's channel.
+  fd_t fd() const { return channel_->GetFd(); }
+
   // Returns true iff sending is currently paused due to backpressure.
   bool IsTxBlocked() const { return tx_.blocked; }
 
