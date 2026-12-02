@@ -231,6 +231,45 @@ cc_test(
         "//peregrine/src/api:transport_types",
         "//peregrine/src/util:nic",
         "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/time",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "p2p_mode",
+    srcs = ["p2p_mode.cc"],
+    hdrs = ["p2p_mode.h"],
+    deps = [
+        ":cluster_node",
+        ":config",
+        ":control_channel",
+        ":metrics",
+        ":topology",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+cc_test(
+    name = "p2p_mode_test",
+    srcs = ["p2p_mode_test.cc"],
+    deps = [
+        ":config",
+        ":control_channel",
+        ":metrics",
+        ":p2p_mode",
+        "//peregrine/src/util",
+        "//peregrine/src/util:thread",
+        "//peregrine/test/workloads:serial_fixed_write",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
         "@googletest//:gtest_main",
     ],
 )
@@ -240,9 +279,11 @@ cc_binary(
     srcs = ["node_main.cc"],
     deps = [
         ":cluster_node",
+        ":config",
         ":control_channel",
         ":flags",
         ":instance",
+        ":p2p_mode",
         "@abseil-cpp//absl/flags:parse",
         "@abseil-cpp//absl/log:initialize",
         "@abseil-cpp//absl/log",

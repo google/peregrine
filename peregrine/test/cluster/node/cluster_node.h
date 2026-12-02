@@ -56,6 +56,9 @@ class ClusterNode {
 
   std::vector<InstanceTrace> CollectTraces() const;
 
+  // Writes collected traces to `config_.trace_dir` when `trace_every_n > 0`.
+  absl::Status WriteTraces() const;
+
   static absl::Status Run(const NodeConfig& config, ControlChannel& channel);
 
  private:

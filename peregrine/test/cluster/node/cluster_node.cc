@@ -270,6 +270,11 @@ std::vector<InstanceTrace> ClusterNode::CollectTraces() const {
   return traces;
 }
 
+absl::Status ClusterNode::WriteTraces() const {
+  if (config_.trace_every_n == 0) return absl::OkStatus();
+  return WriteTracesToDir(config_.trace_dir, CollectTraces());
+}
+
 absl::Status ClusterNode::Run(const NodeConfig& config,
                               ControlChannel& channel) {
   auto node_or = Create(config);
@@ -305,12 +310,8 @@ absl::Status ClusterNode::Run(const NodeConfig& config,
   channel.WaitForCommand(kStopCommand);
   sampler.Stop();
   const NodeMetricsSnapshot final_snapshot = node->CaptureMetrics();
-  if (config.trace_every_n > 0) {
-    if (absl::Status s =
-            WriteTracesToDir(config.trace_dir, node->CollectTraces());
-        !s.ok()) {
-      return s;
-    }
+  if (absl::Status s = node->WriteTraces(); !s.ok()) {
+    return s;
   }
   channel.EmitNodeDone(final_snapshot);
   return absl::OkStatus();

@@ -4,6 +4,7 @@
 
 #include "gtest/gtest.h"
 #include "absl/flags/flag.h"
+#include "absl/time/time.h"
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/util/nic.h"
 #include "peregrine/test/cluster/node/config.h"
@@ -100,6 +101,63 @@ TEST(FlagsTest, ReadNodeConfigParsesAndValidatesTraceFlags) {
 
   absl::SetFlag(&FLAGS_trace_dir, "   ");
   EXPECT_FALSE(ReadNodeConfig().ok());
+}
+
+TEST(FlagsTest, ParseRoleFlag) {
+  auto empty = ParseRoleFlag("");
+  ASSERT_TRUE(empty.ok()) << empty.status();
+  EXPECT_EQ(*empty, NodeRole::kOrchestrated);
+
+  auto server = ParseRoleFlag("  Server ");
+  ASSERT_TRUE(server.ok()) << server.status();
+  EXPECT_EQ(*server, NodeRole::kServer);
+
+  auto client = ParseRoleFlag("CLIENT");
+  ASSERT_TRUE(client.ok()) << client.status();
+  EXPECT_EQ(*client, NodeRole::kClient);
+
+  EXPECT_FALSE(ParseRoleFlag("worker").ok());
+}
+
+TEST(FlagsTest, ReadNodeConfigP2PValidation) {
+  absl::SetFlag(&FLAGS_ip, "127.0.0.1");
+  absl::SetFlag(&FLAGS_trace_every_n, 0);
+  absl::SetFlag(&FLAGS_trace_dir, "/tmp");
+  absl::SetFlag(&FLAGS_targets, "");
+  absl::SetFlag(&FLAGS_role, "client");
+  absl::SetFlag(&FLAGS_peer, "127.0.0.1");
+  absl::SetFlag(&FLAGS_app_control_port, 19000);
+  absl::SetFlag(&FLAGS_p2p_connect_timeout, absl::Seconds(30));
+
+  auto ok_client = ReadNodeConfig();
+  ASSERT_TRUE(ok_client.ok()) << ok_client.status();
+  EXPECT_EQ(ok_client->role, NodeRole::kClient);
+  EXPECT_EQ(ok_client->p2p.peer, "127.0.0.1");
+  EXPECT_EQ(ok_client->p2p.app_control_port, 19000);
+  EXPECT_EQ(ok_client->p2p.connect_timeout, absl::Seconds(30));
+
+  absl::SetFlag(&FLAGS_peer, "");
+  EXPECT_FALSE(ReadNodeConfig().ok());
+  absl::SetFlag(&FLAGS_peer, "127.0.0.1");
+
+  absl::SetFlag(&FLAGS_app_control_port, 0);
+  EXPECT_FALSE(ReadNodeConfig().ok());
+  absl::SetFlag(&FLAGS_app_control_port, 19000);
+
+  absl::SetFlag(&FLAGS_p2p_connect_timeout, absl::ZeroDuration());
+  EXPECT_FALSE(ReadNodeConfig().ok());
+  absl::SetFlag(&FLAGS_p2p_connect_timeout, absl::Seconds(60));
+
+  absl::SetFlag(&FLAGS_targets, "127.0.0.1:10000@123456");
+  EXPECT_FALSE(ReadNodeConfig().ok());
+  absl::SetFlag(&FLAGS_targets, "");
+
+  absl::SetFlag(&FLAGS_role, "server");
+  EXPECT_FALSE(ReadNodeConfig().ok());  // --peer set on server role.
+  absl::SetFlag(&FLAGS_peer, "");
+  EXPECT_TRUE(ReadNodeConfig().ok());
+
+  absl::SetFlag(&FLAGS_role, "");
 }
 
 }  // namespace

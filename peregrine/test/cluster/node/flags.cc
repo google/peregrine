@@ -83,6 +83,21 @@ ABSL_FLAG(std::string, trace_dir, "/tmp",
           "Directory where per-instance Chrome trace JSON files are written "
           "when --trace_every_n > 0.");
 
+ABSL_FLAG(std::string, role, "",
+          "Standalone P2P role: '' (default stdio orchestrated mode), "
+          "'server', or 'client'.");
+
+ABSL_FLAG(std::string, peer, "",
+          "Remote P2P server IP or hostname (required when --role=client).");
+
+ABSL_FLAG(uint16_t, app_control_port, 19000,
+          "TCP port used for standalone P2P target exchange and completion "
+          "handshake (--role=server|client).");
+
+ABSL_FLAG(absl::Duration, p2p_connect_timeout, absl::Seconds(60),
+          "Maximum time --role=client retries connecting to --peer on "
+          "--app_control_port.");
+
 namespace peregrine::cluster {
 namespace {
 
@@ -164,6 +179,21 @@ absl::StatusOr<std::string> ValidateIp(std::string_view ip) {
       absl::StrJoin(available, "\n  ")));
 }
 
+absl::StatusOr<NodeRole> ParseRoleFlag(std::string_view raw) {
+  std::string_view s = absl::StripAsciiWhitespace(raw);
+  if (s.empty()) {
+    return NodeRole::kOrchestrated;
+  }
+  if (absl::EqualsIgnoreCase(s, "server")) {
+    return NodeRole::kServer;
+  }
+  if (absl::EqualsIgnoreCase(s, "client")) {
+    return NodeRole::kClient;
+  }
+  return absl::InvalidArgumentError(absl::StrCat(
+      "Invalid --role '", raw, "': expected '', 'server', or 'client'"));
+}
+
 absl::StatusOr<NodeConfig> ReadNodeConfig() {
   NodeConfig cfg;
 
@@ -211,6 +241,38 @@ absl::StatusOr<NodeConfig> ReadNodeConfig() {
   if (cfg.trace_every_n > 0 && cfg.trace_dir.empty()) {
     return absl::InvalidArgumentError(
         "--trace_dir must not be empty when --trace_every_n > 0");
+  }
+
+  auto role = ParseRoleFlag(absl::GetFlag(FLAGS_role));
+  if (!role.ok()) return role.status();
+  cfg.role = *role;
+
+  cfg.p2p.peer =
+      std::string(absl::StripAsciiWhitespace(absl::GetFlag(FLAGS_peer)));
+  cfg.p2p.app_control_port = absl::GetFlag(FLAGS_app_control_port);
+  cfg.p2p.connect_timeout = absl::GetFlag(FLAGS_p2p_connect_timeout);
+
+  if (cfg.role != NodeRole::kOrchestrated && !cfg.targets.empty()) {
+    return absl::InvalidArgumentError(
+        "--targets is only supported in orchestrated mode (--role='')");
+  }
+  if (cfg.role != NodeRole::kClient && !cfg.p2p.peer.empty()) {
+    return absl::InvalidArgumentError(
+        "--peer is only supported when --role=client");
+  }
+  if (cfg.role == NodeRole::kClient) {
+    if (cfg.p2p.peer.empty()) {
+      return absl::InvalidArgumentError(
+          "--peer must be specified when --role=client");
+    }
+    if (cfg.p2p.app_control_port == 0) {
+      return absl::InvalidArgumentError(
+          "--app_control_port must be > 0 when --role=client");
+    }
+    if (cfg.p2p.connect_timeout <= absl::ZeroDuration()) {
+      return absl::InvalidArgumentError(
+          "--p2p_connect_timeout must be > 0 when --role=client");
+    }
   }
   return cfg;
 }

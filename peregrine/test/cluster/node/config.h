@@ -18,6 +18,26 @@ enum class TrafficPattern {
   kRoundRobin,
 };
 
+// Execution mode for the cluster `:node` binary.
+enum class NodeRole {
+  // Default stdin/stdout orchestrated mode (used by bipartite_runner).
+  kOrchestrated,
+  // Standalone P2P server: advertises targets over TCP and waits for DONE.
+  kServer,
+  // Standalone P2P client: fetches targets over TCP and runs the workload.
+  kClient,
+};
+
+// Standalone P2P settings for non-SSH/orchestrator setups (e.g., GKE pods).
+struct P2PConfig {
+  // Remote server IP or hostname (required when NodeConfig::role == kClient).
+  std::string peer;
+  // TCP port for P2P handshake (0 binds an ephemeral port on the server).
+  uint16_t app_control_port = 19000;
+  // Maximum time a P2P client retries connecting to the server's control port.
+  absl::Duration connect_timeout = absl::Seconds(60);
+};
+
 // Remote Peregrine instance target endpoint and registered buffer address.
 struct PeerTarget {
   std::string endpoint;
@@ -51,6 +71,8 @@ struct NodeConfig {
   absl::Duration metrics_interval = absl::Seconds(1);
   uint32_t trace_every_n = 0;
   std::string trace_dir = "/tmp";
+  NodeRole role = NodeRole::kOrchestrated;
+  P2PConfig p2p;
 };
 
 }  // namespace peregrine::cluster

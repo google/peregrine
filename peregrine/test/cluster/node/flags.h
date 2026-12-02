@@ -27,10 +27,17 @@ ABSL_DECLARE_FLAG(std::string, cpu_affinity);
 ABSL_DECLARE_FLAG(absl::Duration, metrics_interval);
 ABSL_DECLARE_FLAG(uint32_t, trace_every_n);
 ABSL_DECLARE_FLAG(std::string, trace_dir);
+ABSL_DECLARE_FLAG(std::string, role);
+ABSL_DECLARE_FLAG(std::string, peer);
+ABSL_DECLARE_FLAG(uint16_t, app_control_port);
+ABSL_DECLARE_FLAG(absl::Duration, p2p_connect_timeout);
 
 namespace peregrine::cluster {
 
 absl::StatusOr<TransportType> ParseTransportFlag(std::string_view raw);
+
+// Parses `--role` ("", "server", "client", case-insensitive).
+absl::StatusOr<NodeRole> ParseRoleFlag(std::string_view raw);
 
 // Resolves ip ("auto" or an explicit local numeric IP) for transport.
 absl::StatusOr<std::string> ResolveBindIp(std::string_view ip,
