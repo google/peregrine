@@ -46,6 +46,16 @@ inline int GetTcpOption(fd_t fd, int opt, void* val, socklen_t* len) {
   return ::getsockopt(fd.value(), IPPROTO_TCP, opt, val, len);
 }
 
+// Sets ip option. Returns 0 on success, -1 otherwise.
+inline int SetIpOption(fd_t fd, int opt, const void* val, socklen_t len) {
+  return ::setsockopt(fd.value(), IPPROTO_IP, opt, val, len);
+}
+
+// Gets ip option. Returns 0 on success, -1 otherwise.
+inline int GetIpOption(fd_t fd, int opt, void* val, socklen_t* len) {
+  return ::getsockopt(fd.value(), IPPROTO_IP, opt, val, len);
+}
+
 // Returns true iff the socket `fd` is in blocking mode.
 // Returning false does not mean the socket is in non-blocking mode.
 // Use `IsNonBlockingMode()` to check.

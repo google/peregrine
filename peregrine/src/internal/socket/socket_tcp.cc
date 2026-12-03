@@ -100,6 +100,17 @@ int TcpSocket::setNoDelay() const {
 
 int TcpSocket::Bind(const Endpoint& local) const {
   DCHECK(invariant());
+
+  if (local.HasZeroPort()) {
+    int on = 1;
+    if ABSL_PREDICT_FALSE (SetIpOption(fd_, IP_BIND_ADDRESS_NO_PORT, &on,
+                                       sizeof(on))) {
+      const Errno err(errno);
+      LOG(WARNING) << errMsg("set IP_BIND_ADDRESS_NO_PORT", err);
+      return -1;
+    }
+  }
+
   if ABSL_PREDICT_FALSE (SocketBase::Bind(fd_, local) < 0) {
     const Errno err(errno);
     LOG(WARNING) << errMsg("bind", err);

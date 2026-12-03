@@ -72,6 +72,9 @@ TEST_P(SocketUtilTest, Basic) {
       EXPECT_TRUE(!SetTcpOption(fd, TCP_NODELAY, &off, sizeof(off)));
     }
 
+    EXPECT_TRUE(!SetIpOption(fd, IP_BIND_ADDRESS_NO_PORT, &on, sizeof(on)));
+    EXPECT_TRUE(!SetIpOption(fd, IP_BIND_ADDRESS_NO_PORT, &off, sizeof(off)));
+
     for (bool send : {true, false}) {
       EXPECT_EQ(GetTimeout(fd, send), absl::ZeroDuration());
       EXPECT_EQ(SetTimeout(fd, send, absl::Seconds(1)), 0);
