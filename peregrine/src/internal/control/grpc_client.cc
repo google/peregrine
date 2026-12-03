@@ -7,6 +7,7 @@
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "grpcpp/client_context.h"
 #include "grpcpp/create_channel.h"
@@ -28,8 +29,9 @@ absl::Status ToAbslStatus(const grpc::Status& s) {
 
 GrpcClient::GrpcClient(const Endpoint& peer,
                        std::shared_ptr<grpc::ChannelCredentials> creds)
-    : stub_(control::PeregrineService::NewStub(
-          grpc::CreateChannel(peer.ToString(), std::move(creds)))) {
+    : stub_(control::PeregrineService::NewStub(grpc::CreateChannel(
+          absl::StrCat(peer.IsIPv6() ? "ipv6:" : "ipv4:", peer.ToString()),
+          std::move(creds)))) {
   DCHECK(invariant());
 }
 
