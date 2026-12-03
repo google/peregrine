@@ -20,9 +20,6 @@
 
 namespace peregrine::internal::engine2 {
 
-// Fixed chunk size used to slice requests into work items.
-inline constexpr size_t kChunkSize = 512 * 1024;
-
 // A post queued for transfer along with its request descriptors.
 struct QueuedPost {
   Post post;

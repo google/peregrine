@@ -21,6 +21,61 @@ cc_library(
 )
 
 cc_library(
+    name = "post_tracker",
+    srcs = ["post_tracker.cc"],
+    hdrs = ["post_tracker.h"],
+    deps = [
+        ":post",
+        "//peregrine/src/api:transport_types",
+        "//peregrine/src/internal/base:endpoint",
+        "//peregrine/src/internal/base:types",
+        "//peregrine/src/internal/chunk:header",
+        "//peregrine/src/internal/metrics:engine_metrics",
+        "//peregrine/src/internal/trace:trace_context",
+        "//peregrine/src/internal/trace:trace_recorder",
+        "//peregrine/src/util",
+        "//peregrine/src/util:clock",
+        "//peregrine/src/util:macro",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "post_tracker_test",
+    srcs = ["post_tracker_test.cc"],
+    deps = [
+        ":post",
+        ":post_tracker",
+        "//peregrine/src/api:transport_metrics",
+        "//peregrine/src/api:transport_trace",
+        "//peregrine/src/api:transport_types",
+        "//peregrine/src/internal/base:endpoint",
+        "//peregrine/src/internal/base:types",
+        "//peregrine/src/internal/chunk:header",
+        "//peregrine/src/internal/metrics:engine_metrics",
+        "//peregrine/src/internal/trace:trace_context",
+        "//peregrine/src/internal/trace:trace_event",
+        "//peregrine/src/internal/trace:trace_recorder",
+        "//peregrine/src/util:clock",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/types:span",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "engine",
     srcs = ["engine.cc"],
     hdrs = ["engine.h"],

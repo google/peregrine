@@ -1,12 +1,16 @@
 #ifndef PEREGRINE_SRC_INTERNAL_ENGINE2_POST_H_
 #define PEREGRINE_SRC_INTERNAL_ENGINE2_POST_H_
 
+#include <cstddef>
 #include <vector>
 
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/internal/trace/trace_context.h"
 
 namespace peregrine::internal::engine2 {
+
+// Fixed chunk size used to slice requests into work items.
+inline constexpr size_t kChunkSize = 512 * 1024;
 
 // A batch of requests to one peer, identified by `handle`.
 struct Post {
