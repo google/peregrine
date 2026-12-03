@@ -1,5 +1,7 @@
 #include "peregrine/test/cluster/node/metrics.h"
 
+#include <unistd.h>
+
 #include <atomic>
 #include <cstdint>
 
@@ -47,6 +49,24 @@ TEST(MetricsTest, CpuTimerMeasuresElapsedTime) {
   EXPECT_GE(snap.wall_ms, 5.0);
   EXPECT_GE(snap.user_cpu_ms, 0.0);
   EXPECT_GE(snap.sys_cpu_ms, 0.0);
+}
+
+TEST(MetricsTest, CaptureProcessResourcesReportsRssFdsAndThreads) {
+  const ProcessResources before = CaptureProcessResources();
+  EXPECT_GT(before.rss_bytes, 0);
+  EXPECT_GT(before.peak_rss_bytes, 0);
+  EXPECT_GT(before.open_fds, 0);
+  EXPECT_GE(before.num_threads, 1);
+
+  int pipe_fds[2] = {-1, -1};
+  ASSERT_EQ(::pipe(pipe_fds), 0);
+  const ProcessResources during = CaptureProcessResources();
+  ::close(pipe_fds[0]);
+  ::close(pipe_fds[1]);
+  const ProcessResources after = CaptureProcessResources();
+
+  EXPECT_GE(during.open_fds, before.open_fds + 2);
+  EXPECT_LT(after.open_fds, during.open_fds);
 }
 
 TEST(MetricsTest, ScopedMetricsSamplerEmitsUntilStopped) {

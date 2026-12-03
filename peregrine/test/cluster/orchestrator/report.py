@@ -204,6 +204,26 @@ def aggregate_cluster_results(
       for s in receiver_final_snapshots
   )
 
+  sender_res_snaps = sender_final_snapshots or active_snaps
+  def _max_res(snaps: Sequence[Mapping[str, Any]], key: str) -> int:
+    return max((int(s.get("resources", {}).get(key, 0)) for s in snaps),
+               default=0)
+
+  resources = {
+      "sender_max_rss_bytes": _max_res(sender_res_snaps, "rss_bytes"),
+      "receiver_max_rss_bytes": _max_res(receiver_final_snapshots, "rss_bytes"),
+      "sender_peak_rss_bytes": _max_res(sender_res_snaps, "peak_rss_bytes"),
+      "receiver_peak_rss_bytes": _max_res(
+          receiver_final_snapshots, "peak_rss_bytes"
+      ),
+      "sender_max_open_fds": _max_res(sender_res_snaps, "open_fds"),
+      "receiver_max_open_fds": _max_res(receiver_final_snapshots, "open_fds"),
+      "sender_max_num_threads": _max_res(sender_res_snaps, "num_threads"),
+      "receiver_max_num_threads": _max_res(
+          receiver_final_snapshots, "num_threads"
+      ),
+  }
+
   return {
       "config": dict(config_summary),
       "latency": _aggregate_latency(active_snaps, sender_transport),
@@ -211,6 +231,7 @@ def aggregate_cluster_results(
           "sender_total_avg_cores": sender_cpu_cores,
           "receiver_total_avg_cores": receiver_cpu_cores,
       },
+      "resources": resources,
       "sender_transport": sender_transport,
       "receiver_transport": merge_transport_dicts(receiver_final_snapshots),
   }
@@ -297,6 +318,22 @@ def format_summary_table(aggregated: Mapping[str, Any]) -> str:
           f" clients={cpu.get('sender_total_avg_cores', 0.0):.2f} cores,"
           f" servers={cpu.get('receiver_total_avg_cores', 0.0):.2f} cores"
       ),
-      "=" * 76,
   ])
+  res = aggregated.get("resources", {})
+  if any(int(v) > 0 for v in res.values()):
+    mib = 1024 * 1024
+    s_rss = int(res.get("sender_max_rss_bytes", 0)) / mib
+    s_peak = int(res.get("sender_peak_rss_bytes", 0)) / mib
+    r_rss = int(res.get("receiver_max_rss_bytes", 0)) / mib
+    r_peak = int(res.get("receiver_peak_rss_bytes", 0)) / mib
+    lines.append(
+        "  Final Resources :"
+        f" clients={s_rss:.1f} MiB (peak {s_peak:.1f} MiB,"
+        f" {int(res.get('sender_max_open_fds', 0))} fds,"
+        f" {int(res.get('sender_max_num_threads', 0))} threads),"
+        f" servers={r_rss:.1f} MiB (peak {r_peak:.1f} MiB,"
+        f" {int(res.get('receiver_max_open_fds', 0))} fds,"
+        f" {int(res.get('receiver_max_num_threads', 0))} threads)"
+    )
+  lines.append("=" * 76)
   return "\n".join(lines)

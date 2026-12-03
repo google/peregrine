@@ -1,8 +1,13 @@
 #include "peregrine/test/cluster/node/metrics.h"
 
+#include <dirent.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
 #include <utility>
 
 #include "absl/functional/any_invocable.h"
@@ -27,6 +32,20 @@ void MergeOpMetrics(OpMetrics& dst, const OpMetrics& src) {
   MergeHistogram(dst.request_size_bytes, src.request_size_bytes);
   dst.bytes += src.bytes;
   dst.errors += src.errors;
+}
+
+uint64_t CountDirEntries(const char* path) {
+  DIR* dir = ::opendir(path);
+  if (dir == nullptr) return 0;
+  uint64_t count = 0;
+  while (struct dirent* entry = ::readdir(dir)) {
+    if (std::strcmp(entry->d_name, ".") != 0 &&
+        std::strcmp(entry->d_name, "..") != 0) {
+      ++count;
+    }
+  }
+  ::closedir(dir);
+  return count;
 }
 
 }  // namespace
@@ -60,6 +79,31 @@ CpuStats CpuTimer::Snapshot() const {
     stats.avg_cores = (stats.user_cpu_ms + stats.sys_cpu_ms) / stats.wall_ms;
   }
   return stats;
+}
+
+ProcessResources CaptureProcessResources() {
+  ProcessResources res;
+  {
+    std::ifstream statm("/proc/self/statm");
+    uint64_t size_pages = 0;
+    uint64_t rss_pages = 0;
+    if (statm >> size_pages >> rss_pages) {
+      const int64_t page_size = ::sysconf(_SC_PAGESIZE);
+      if (page_size > 0) {
+        res.rss_bytes = rss_pages * static_cast<uint64_t>(page_size);
+      }
+    }
+  }
+
+  struct rusage ru{};  // NOLINT(misc-include-cleaner)
+  if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+    res.peak_rss_bytes = static_cast<uint64_t>(ru.ru_maxrss) * 1024;
+  }
+
+  const uint64_t fd_entries = CountDirEntries("/proc/self/fd");
+  res.open_fds = fd_entries > 0 ? fd_entries - 1 : 0;
+  res.num_threads = CountDirEntries("/proc/self/task");
+  return res;
 }
 
 void MergeTransportMetrics(TransportMetrics& dst, const TransportMetrics& src) {

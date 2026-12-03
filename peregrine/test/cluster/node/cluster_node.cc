@@ -232,6 +232,7 @@ NodeMetricsSnapshot ClusterNode::CaptureMetrics() const {
   snap.num_instances = static_cast<int>(instances_.size());
   snap.xfer_size_bytes = xfer_size_;
   snap.cpu = cpu_timer_.Snapshot();
+  snap.resources = CaptureProcessResources();
   for (const auto& inst : instances_) {
     MergeTransportMetrics(snap.transport, inst->GetTransportMetrics());
   }

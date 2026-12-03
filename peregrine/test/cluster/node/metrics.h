@@ -38,12 +38,24 @@ class CpuTimer {
 // buckets across local Transport instances).
 void MergeTransportMetrics(TransportMetrics& dst, const TransportMetrics& src);
 
+// Snapshot of current process memory, open FDs, and thread count.
+struct ProcessResources {
+  uint64_t rss_bytes = 0;       // Current resident set size in RAM.
+  uint64_t peak_rss_bytes = 0;  // Process-lifetime peak RSS (ru_maxrss).
+  uint64_t open_fds = 0;
+  uint64_t num_threads = 0;
+};
+
+// Samples resident memory, open FDs, and thread count from /proc/self.
+ProcessResources CaptureProcessResources();
+
 // Complete node-level metrics snapshot (pure data struct, decoupled from wire
 // formatting).
 struct NodeMetricsSnapshot {
   int num_instances = 0;
   uint64_t xfer_size_bytes = 0;
   CpuStats cpu{};
+  ProcessResources resources{};
   TransportMetrics transport{};
 };
 

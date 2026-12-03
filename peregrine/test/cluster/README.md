@@ -33,11 +33,11 @@ Each `bipartite_runner` session executes the following steps:
    and stream periodic `PEREGRINE_METRICS_SAMPLE` updates until emitting
    `PEREGRINE_WORKLOAD_DONE`.
 5. **Teardown & Reporting**: Broadcasts `STOP` to collect final
-   `PEREGRINE_NODE_DONE` snapshots (`TransportMetrics` and `CpuStats`) from all
-   nodes, optionally collects `results.json` and Chrome trace files into
-   `--output_dir`, cleans up remote staging artifacts, and prints the
-   cluster-wide throughput, latency percentile, CPU, and transport metrics
-   summary.
+   `PEREGRINE_NODE_DONE` snapshots (`TransportMetrics`, `CpuStats`, and
+   `ProcessResources`) from all nodes, optionally collects `results.json` and
+   Chrome trace files into `--output_dir`, cleans up remote staging artifacts,
+   and prints the cluster-wide throughput, latency percentile, CPU, process
+   resource, and transport metrics summary.
 
 ## Running the Fan-In TCP Accept Test ($N=1, N_p=1,000, M=1, M_p=1$)
 

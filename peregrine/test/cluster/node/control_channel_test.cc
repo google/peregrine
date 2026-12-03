@@ -53,6 +53,10 @@ TEST(ControlChannelTest, EmitMetricsAndDoneLines) {
   NodeMetricsSnapshot snap;
   snap.num_instances = 4;
   snap.xfer_size_bytes = 1;
+  snap.resources.rss_bytes = 4096;
+  snap.resources.peak_rss_bytes = 8192;
+  snap.resources.open_fds = 12;
+  snap.resources.num_threads = 8;
   snap.transport.write.bytes = 4;
   snap.transport.rpc_requests_received = 4;
 
@@ -64,6 +68,10 @@ TEST(ControlChannelTest, EmitMetricsAndDoneLines) {
   EXPECT_THAT(output, HasSubstr("PEREGRINE_METRICS_SAMPLE {"));
   EXPECT_THAT(output, HasSubstr("PEREGRINE_WORKLOAD_DONE {"));
   EXPECT_THAT(output, HasSubstr("PEREGRINE_NODE_DONE {"));
+  EXPECT_THAT(
+      output,
+      HasSubstr(
+          R"("rss_bytes":4096,"peak_rss_bytes":8192,"open_fds":12,"num_threads":8)"));
   EXPECT_THAT(output, HasSubstr(R"("rpc_requests_received":4)"));
 }
 

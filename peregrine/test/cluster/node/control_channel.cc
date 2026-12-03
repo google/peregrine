@@ -41,6 +41,12 @@ std::string FormatCpuStatsJson(const CpuStats& cpu) {
       cpu.wall_ms, cpu.user_cpu_ms, cpu.sys_cpu_ms, cpu.avg_cores);
 }
 
+std::string FormatProcessResourcesJson(const ProcessResources& r) {
+  return absl::StrFormat(
+      R"({"rss_bytes":%u,"peak_rss_bytes":%u,"open_fds":%u,"num_threads":%u})",
+      r.rss_bytes, r.peak_rss_bytes, r.open_fds, r.num_threads);
+}
+
 std::string FormatTransportMetricsJson(const TransportMetrics& t) {
   return absl::StrFormat(
       R"({"write":%s,"read":%s,"tcp_connect_failures":%u,"rpc_requests_received":%u})",
@@ -52,8 +58,9 @@ std::string FormatTransportMetricsJson(const TransportMetrics& t) {
 
 std::string FormatNodeMetricsJson(const NodeMetricsSnapshot& s) {
   return absl::StrFormat(
-      R"({"num_instances":%d,"xfer_size_bytes":%u,"cpu":%s,"transport":%s})",
+      R"({"num_instances":%d,"xfer_size_bytes":%u,"cpu":%s,"resources":%s,"transport":%s})",
       s.num_instances, s.xfer_size_bytes, FormatCpuStatsJson(s.cpu),
+      FormatProcessResourcesJson(s.resources),
       FormatTransportMetricsJson(s.transport));
 }
 

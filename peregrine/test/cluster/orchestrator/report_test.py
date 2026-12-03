@@ -27,6 +27,12 @@ class ReportTest(absltest.TestCase):
             "sys_cpu_ms": 40.0,
             "avg_cores": 3.0,
         },
+        "resources": {
+            "rss_bytes": 64 * 1024 * 1024,
+            "peak_rss_bytes": 80 * 1024 * 1024,
+            "open_fds": 120,
+            "num_threads": 16,
+        },
         "transport": {
             "write": {
                 "bytes": 1000,
@@ -65,6 +71,12 @@ class ReportTest(absltest.TestCase):
             "sys_cpu_ms": 20.0,
             "avg_cores": 0.67,
         },
+        "resources": {
+            "rss_bytes": 32 * 1024 * 1024,
+            "peak_rss_bytes": 48 * 1024 * 1024,
+            "open_fds": 45,
+            "num_threads": 8,
+        },
         "transport": {
             "write": {"bytes": 0, "errors": 0},
             "read": {"bytes": 0, "errors": 0},
@@ -91,6 +103,20 @@ class ReportTest(absltest.TestCase):
     self.assertAlmostEqual(agg["latency"]["mean_ms"], 16.5)
     self.assertAlmostEqual(agg["latency"]["p50_ms"], 12.288)
     self.assertEqual(agg["receiver_transport"]["rpc_requests_received"], 1000)
+    self.assertEqual(agg["resources"]["sender_max_rss_bytes"], 64 * 1024 * 1024)
+    self.assertEqual(
+        agg["resources"]["receiver_max_rss_bytes"], 32 * 1024 * 1024
+    )
+    self.assertEqual(
+        agg["resources"]["sender_peak_rss_bytes"], 80 * 1024 * 1024
+    )
+    self.assertEqual(
+        agg["resources"]["receiver_peak_rss_bytes"], 48 * 1024 * 1024
+    )
+    self.assertEqual(agg["resources"]["sender_max_open_fds"], 120)
+    self.assertEqual(agg["resources"]["receiver_max_open_fds"], 45)
+    self.assertEqual(agg["resources"]["sender_max_num_threads"], 16)
+    self.assertEqual(agg["resources"]["receiver_max_num_threads"], 8)
     table = report.format_summary_table(agg)
     self.assertIn("Completed Xfers   : 1000 (errors: 0)", table)
     self.assertIn("Elapsed Time      : 40.000 ms", table)
@@ -99,6 +125,22 @@ class ReportTest(absltest.TestCase):
     self.assertIn("  Read: Count 0, Mean 0.000 ms", table)
     self.assertIn("  p50/90/99/99.9 : 0.000/0.000/0.000/0.000 ms", table)
     self.assertIn("rpc_requests_received=1000", table)
+    self.assertIn(
+        "Final Resources : clients=64.0 MiB (peak 80.0 MiB, 120 fds, 16"
+        " threads), servers=32.0 MiB (peak 48.0 MiB, 45 fds, 8 threads)",
+        table,
+    )
+
+  def test_format_summary_table_omits_resources_when_absent(self):
+    agg = report.aggregate_cluster_results(
+        config_summary={"num_client_nodes": 1, "num_server_nodes": 1},
+        sender_workload_snapshots=[{"cpu": {"wall_ms": 10.0}}],
+        sender_final_snapshots=[{"cpu": {"wall_ms": 10.0}}],
+        receiver_final_snapshots=[{"cpu": {"wall_ms": 10.0}}],
+    )
+    self.assertEqual(agg["resources"]["sender_max_rss_bytes"], 0)
+    self.assertEqual(agg["resources"]["receiver_max_open_fds"], 0)
+    self.assertNotIn("Final Resources", report.format_summary_table(agg))
 
 
 if __name__ == "__main__":
