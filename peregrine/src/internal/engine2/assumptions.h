@@ -52,7 +52,7 @@ inline constexpr bool kChannelManagerCallbacksMayRunOnAnyThread = true;
 //
 // If host info lookup fails, returns a mismatched peer, or every connect for a
 // peer fails with no ready channels, the engine fails all posts queued for
-// that peer (via `RequestTracker::Fail`) without retrying, and resets the peer
+// that peer (via `PostTracker::Fail`) without retrying, and resets the peer
 // to idle so the next post triggers setup again.
 inline constexpr bool kSetupFailuresAbortQueuedPosts = true;
 
@@ -64,6 +64,17 @@ inline constexpr bool kSetupFailuresAbortQueuedPosts = true;
 // peers connect to each other at the same time, both sets of channels (up to
 // 2 * num_conns_per_peer) are kept and used rather than deduplicated.
 inline constexpr bool kDuplicateChannelsAllowedOnSimultaneousConnect = true;
+
+// Assumptions about wire FailureHeader direction.
+// ---------------------------------------------------------------------------
+//
+// In wire protocol v1, `FailureHeader` carries only a `Handle` (no direction
+// bit) and is sent strictly by the responder back to the initiator (e.g., on
+// `PostInfo` parse or address resolution failure). Receiving a `FailureHeader`
+// therefore always targets an initiator post. If initiator-to-responder
+// `FailureHeader` frames are added later, a direction bit must be added to
+// `FailureHeader` padding so same-peer handle collisions stay unambiguous.
+inline constexpr bool kFailureHeaderIsResponderToInitiatorOnly = true;
 
 }  // namespace peregrine::internal::engine2::assumptions
 

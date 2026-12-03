@@ -15,13 +15,12 @@
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/channel/channel.h"
-#include "peregrine/src/internal/chunk/chunk_tracker.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
+#include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/lib/iovec_cursor.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
-#include "peregrine/src/internal/request/request_tracker.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/macro.h"
 
@@ -34,11 +33,11 @@ namespace peregrine::internal::engine2 {
 class TcpChannelSession final {
  public:
   // Creates a session over the given channel to the remote peer. The work
-  // queue, trackers, metrics, and tracer must outlive the session.
+  // queue, tracker, metrics, and tracer must outlive the session.
   TcpChannelSession(std::unique_ptr<Channel> channel, PeerId remote_peer,
-                    PeerWorkQueue& work_queue, RequestTracker& outgoing,
-                    RequestTracker& incoming, EngineMetrics& metrics,
-                    TraceRecorder& tracer, int worker_id);
+                    PeerWorkQueue& work_queue, PostTracker& tracker,
+                    EngineMetrics& metrics, TraceRecorder& tracer,
+                    int worker_id);
 
   DISALLOW_COPY(TcpChannelSession);
   DISALLOW_MOVE(TcpChannelSession);
@@ -167,8 +166,8 @@ class TcpChannelSession final {
     struct ReadingData {
       DataHeader header = {};
       Byte* dst = nullptr;
-      // Acquired chunk slot; must be released on completion or abort.
-      std::shared_ptr<ChunkTracker> tracker;
+      // Acquired RX chunk owner; must be released on completion or abort.
+      std::shared_ptr<PostTracker::PostState> post;
       // Receiver timestamps (0 when untraced) piggybacked onto the ACK.
       uint64_t t_start_us = 0;
       uint64_t t_acquired_us = 0;
@@ -232,8 +231,7 @@ class TcpChannelSession final {
 
   // Non-owning, thread-safe references; all must outlive this session.
   PeerWorkQueue& work_queue_;
-  RequestTracker& outgoing_;
-  RequestTracker& incoming_;
+  PostTracker& tracker_;
   EngineMetrics& metrics_;
   TraceRecorder& tracer_;
 

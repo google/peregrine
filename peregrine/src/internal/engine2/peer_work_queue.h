@@ -6,16 +6,19 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/log/check.h"
 #include "absl/synchronization/mutex.h"
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
 #include "peregrine/src/internal/engine2/post.h"
+#include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/util/macro.h"
 
 namespace peregrine::internal::engine2 {
@@ -32,6 +35,35 @@ struct QueuedPost {
   // When true, send only the pre-serialized post-info frame once (no data
   // chunks), used for initiator read requests.
   bool control_only = false;
+
+  QueuedPost() = default;
+  DISALLOW_COPY(QueuedPost);
+  DISALLOW_MOVE(QueuedPost);
+  ~QueuedPost() {
+    if (state_ != nullptr) {
+      DCHECK(tracker_ != nullptr);
+      tracker_->Unpin(*state_);
+    }
+  }
+
+  // Adopts the pre-acquired TX pin on `state` from `tracker` for the lifetime
+  // of this queued post. `tracker` must outlive this `QueuedPost`.
+  void AdoptState(PostTracker& tracker,
+                  std::shared_ptr<PostTracker::PostState> state) {
+    DCHECK(state_ == nullptr);
+    DCHECK(state != nullptr);
+    if (state == nullptr) return;
+    tracker_ = &tracker;
+    state_ = std::move(state);
+  }
+
+  const std::shared_ptr<PostTracker::PostState>& state() const {
+    return state_;
+  }
+
+ private:
+  PostTracker* tracker_ = nullptr;
+  std::shared_ptr<PostTracker::PostState> state_;
 };
 
 // One chunk of one request (or a control-only post-info frame), claimed by a
@@ -61,12 +93,14 @@ class PeerWorkQueue final {
   // queue is empty.
   std::optional<ChunkClaim> TryPull() ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Drops all queued posts matching `handle`. Already-claimed chunks are not
-  // affected.
-  void Purge(Handle handle) ABSL_LOCKS_EXCLUDED(mu_);
+  // Drops queued posts matching `handle` (and `is_initiator` when specified).
+  // Already-claimed chunks are not affected.
+  void Purge(Handle handle, std::optional<bool> is_initiator = std::nullopt)
+      ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Removes all queued posts and returns their handles.
-  std::vector<Handle> DrainHandles() ABSL_LOCKS_EXCLUDED(mu_);
+  // Removes and returns all queued posts so callers can fail and release them
+  // outside queue locks.
+  std::vector<std::shared_ptr<QueuedPost>> Drain() ABSL_LOCKS_EXCLUDED(mu_);
 
  private:
   // Queued post paired with the cursor of the next unclaimed chunk.

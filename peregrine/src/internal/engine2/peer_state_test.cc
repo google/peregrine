@@ -55,6 +55,16 @@ bool EnqueuePost(PeerState& state, std::shared_ptr<QueuedPost> post) {
   return triggered;
 }
 
+std::vector<Handle> HandlesOf(
+    const std::vector<std::shared_ptr<QueuedPost>>& posts) {
+  std::vector<Handle> handles;
+  handles.reserve(posts.size());
+  for (const std::shared_ptr<QueuedPost>& qp : posts) {
+    handles.push_back(qp->post.handle);
+  }
+  return handles;
+}
+
 TEST(PeerStateTest, EnqueueTriggersSetupOnceAndWakesAssignedWorkers) {
   PeerState state(TestPeer());
   Worker w1(/*id=*/0, /*rail_id=*/0);
@@ -80,8 +90,9 @@ TEST(PeerStateTest, AllConnectsFailedDrainsQueueAndAllowsRetry) {
 
   ASSERT_TRUE(state.OnConnectsStarted(2));
 
-  EXPECT_THAT(state.OnConnectFailed(), IsEmpty());
-  EXPECT_THAT(state.OnConnectFailed(), ElementsAre(Handle(1), Handle(2)));
+  EXPECT_THAT(HandlesOf(state.OnConnectFailed()), IsEmpty());
+  EXPECT_THAT(HandlesOf(state.OnConnectFailed()),
+              ElementsAre(Handle(1), Handle(2)));
   EXPECT_EQ(state.work_queue().TryPull(), std::nullopt);
 
   // Next enqueue triggers setup again.
@@ -95,7 +106,7 @@ TEST(PeerStateTest, ReadyChannelPreventsFailureOnLookupOrConnectFailure) {
 
   // Inbound channel arrives during setup: aborting setup is a no-op.
   state.OnChannelReady(&w, /*is_outbound=*/false);
-  EXPECT_THAT(state.AbortSetup(), IsEmpty());
+  EXPECT_THAT(HandlesOf(state.AbortSetup()), IsEmpty());
   EXPECT_TRUE(state.work_queue().TryPull().has_value());
 }
 
@@ -107,13 +118,14 @@ TEST(PeerStateTest, InboundOpenAndCloseDuringLookupDoesNotPrematurelyDrain) {
 
   // Inbound channel opens and closes while setup is still in flight.
   state.OnChannelReady(&w, /*is_outbound=*/false);
-  EXPECT_THAT(state.OnChannelClosed(&w), IsEmpty());
+  EXPECT_THAT(HandlesOf(state.OnChannelClosed(&w)), IsEmpty());
   EXPECT_FALSE(EnqueuePost(state, MakePost(Handle(2), {1})));
 
   // Setup completes and proceeds with outbound connects.
   EXPECT_TRUE(state.OnConnectsStarted(2));
-  EXPECT_THAT(state.OnConnectFailed(), IsEmpty());
-  EXPECT_THAT(state.OnConnectFailed(), ElementsAre(Handle(1), Handle(2)));
+  EXPECT_THAT(HandlesOf(state.OnConnectFailed()), IsEmpty());
+  EXPECT_THAT(HandlesOf(state.OnConnectFailed()),
+              ElementsAre(Handle(1), Handle(2)));
 }
 
 TEST(PeerStateTest, InboundArrivalBeforeConnectsSkipsOutboundConnects) {
@@ -125,7 +137,7 @@ TEST(PeerStateTest, InboundArrivalBeforeConnectsSkipsOutboundConnects) {
   EXPECT_FALSE(state.OnConnectsStarted(2));
 
   // Closing the inbound channel now cleanly drains queued posts.
-  EXPECT_THAT(state.OnChannelClosed(&w), ElementsAre(Handle(1)));
+  EXPECT_THAT(HandlesOf(state.OnChannelClosed(&w)), ElementsAre(Handle(1)));
   EXPECT_TRUE(EnqueuePost(state, MakePost(Handle(2), {1})));
 }
 
@@ -137,7 +149,7 @@ TEST(PeerStateTest, SetupTraceDeliveredOnceAndClearedOnAbort) {
   // Aborted setup clears any saved setup trace and drains queued posts.
   ASSERT_TRUE(EnqueuePost(
       state, MakePost(Handle(1), {1}, TraceContext(/*is_traced=*/true))));
-  EXPECT_THAT(state.AbortSetup(), ElementsAre(Handle(1)));
+  EXPECT_THAT(HandlesOf(state.AbortSetup()), ElementsAre(Handle(1)));
 
   // Subsequent traced setup delivers its trace on the first ready channel only.
   ASSERT_TRUE(EnqueuePost(
@@ -164,16 +176,16 @@ TEST(PeerStateTest, ChannelCloseTracksPerWorkerCountsAndDrainsOnDead) {
   state.OnChannelReady(&w2, /*is_outbound=*/false);
 
   // Closing one of two channels on the second worker keeps channels active.
-  EXPECT_THAT(state.OnChannelClosed(&w2), IsEmpty());
+  EXPECT_THAT(HandlesOf(state.OnChannelClosed(&w2)), IsEmpty());
   EXPECT_FALSE(EnqueuePost(state, MakePost(Handle(2), {1})));
 
   // Closing the second worker's last channel still leaves the first active.
-  EXPECT_THAT(state.OnChannelClosed(&w2), IsEmpty());
+  EXPECT_THAT(HandlesOf(state.OnChannelClosed(&w2)), IsEmpty());
   EXPECT_FALSE(EnqueuePost(state, MakePost(Handle(3), {1})));
 
   // Closing the last active channel with no pending connects or setups drains
   // all queued handles.
-  EXPECT_THAT(state.OnChannelClosed(&w1),
+  EXPECT_THAT(HandlesOf(state.OnChannelClosed(&w1)),
               ElementsAre(Handle(1), Handle(2), Handle(3)));
   EXPECT_EQ(state.work_queue().TryPull(), std::nullopt);
 
@@ -189,10 +201,11 @@ TEST(PeerStateTest, ChannelCloseWaitsForPendingConnectsBeforeDraining) {
   ASSERT_TRUE(state.OnConnectsStarted(2));
   state.OnChannelReady(&w1, /*is_outbound=*/true);
 
-  EXPECT_THAT(state.OnChannelClosed(&w1), IsEmpty());
+  EXPECT_THAT(HandlesOf(state.OnChannelClosed(&w1)), IsEmpty());
   EXPECT_FALSE(EnqueuePost(state, MakePost(Handle(2), {1})));
 
-  EXPECT_THAT(state.OnConnectFailed(), ElementsAre(Handle(1), Handle(2)));
+  EXPECT_THAT(HandlesOf(state.OnConnectFailed()),
+              ElementsAre(Handle(1), Handle(2)));
   EXPECT_TRUE(EnqueuePost(state, MakePost(Handle(3), {1})));
 }
 

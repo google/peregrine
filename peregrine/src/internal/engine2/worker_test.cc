@@ -30,11 +30,11 @@
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/post.h"
+#include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/engine2/tcp_channel_session.h"
 #include "peregrine/src/internal/lib/iovec_cursor.h"
 #include "peregrine/src/internal/lib/numa.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
-#include "peregrine/src/internal/request/request_tracker.h"
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
 
@@ -109,11 +109,9 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   EngineMetrics metrics_b;
   TraceRecorder tracer_a(TraceConfig{.sample_every_n = 0});
   TraceRecorder tracer_b(TraceConfig{.sample_every_n = 0});
-  RequestTracker outgoing_a(metrics_a, tracer_a);
-  RequestTracker incoming_a(metrics_a, tracer_a);
-  RequestTracker outgoing_b(metrics_b, tracer_b);
-  RequestTracker incoming_b(
-      metrics_b, tracer_b, /*recv_post_callback=*/nullptr,
+  PostTracker tracker_a(metrics_a, tracer_a);
+  PostTracker tracker_b(
+      metrics_b, tracer_b, /*recv_cb=*/nullptr,
       [&](const Metadata&, const Metadata& req_meta) -> absl::Span<Byte> {
         if (req_meta[0] == 1) return absl::MakeSpan(dst);
         if (req_meta[0] == 2) return absl::MakeSpan(dst2);
@@ -127,21 +125,27 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
 
   worker_a.AddChannel(std::make_unique<TcpChannelSession>(
       std::make_unique<SocketPairChannel>(fds[0]),
-      host_b.control_plane_listener, queue_a, outgoing_a, incoming_a, metrics_a,
-      tracer_a, worker_a.id()));
+      host_b.control_plane_listener, queue_a, tracker_a, metrics_a, tracer_a,
+      worker_a.id()));
   worker_b.AddChannel(std::make_unique<TcpChannelSession>(
       std::make_unique<SocketPairChannel>(fds[1]),
-      host_a.control_plane_listener, queue_b, outgoing_b, incoming_b, metrics_b,
-      tracer_b, worker_b.id()));
+      host_a.control_plane_listener, queue_b, tracker_b, metrics_b, tracer_b,
+      worker_b.id()));
 
-  const Handle handle(123);
   const uint32_t nchunks = static_cast<uint32_t>((len - 1) / kChunkSize + 1);
   Metadata meta1 = {};
   meta1[0] = 1;
+  std::vector<Request> reqs = {{
+      .op = Op::kWrite,
+      .laddr = src.data(),
+      .raddr = dst.data(),
+      .len = len,
+      .metadata = meta1,
+  }};
   std::vector<RequestInfo> req_infos = {RequestInfo{
       .reqid = ReqId(1),
       .nchunks = nchunks,
-      .raddr = addr_t(reinterpret_cast<uintptr_t>(dst.data())),
+      .raddr = addr_t(0),
       .total_len = len,
       .op = Op::kWrite,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
@@ -150,30 +154,25 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
 
   absl::Notification done;
   Status final_status = Status::kInProgress;
-  ASSERT_TRUE(outgoing_a.Add(
-      handle, /*start_mono_us=*/0,
+  auto state1 = tracker_a.AddInitiator(
+      host_b.control_plane_listener, reqs, req_infos,
       [&](Status s) {
         final_status = s;
         done.Notify();
       },
-      TraceContext{}));
-  ASSERT_TRUE(outgoing_a.AddInitiatorReqs(handle, req_infos));
+      /*start_mono_us=*/0, TraceContext{});
+  ASSERT_TRUE(state1.ok());
 
   auto qp = std::make_shared<QueuedPost>();
-  qp->post.handle = handle;
-  qp->post.requests.push_back(Request{
-      .op = Op::kWrite,
-      .laddr = src.data(),
-      .raddr = dst.data(),
-      .len = len,
-      .metadata = meta1,
-  });
+  qp->post.handle = (*state1)->handle;
+  qp->post.requests = std::move(reqs);
   qp->req_infos = std::move(req_infos);
   qp->post_info.resize(
       HeaderUtil::PostInfoFrameSize(qp->req_infos.size()).value());
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
       qp->post.handle, host_a.control_plane_listener, qp->post.metadata,
       qp->req_infos, absl::MakeSpan(qp->post_info)));
+  qp->AdoptState(tracker_a, std::move(*state1));
   queue_a.Enqueue(std::move(qp));
   worker_a.Wake(host_b.control_plane_listener);
 
@@ -183,13 +182,19 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
 
   // Second targeted wake after the worker has gone idle exercises waking an
   // already-registered session by its peer ID.
-  const Handle handle2(124);
   Metadata meta2 = {};
   meta2[0] = 2;
+  std::vector<Request> reqs2 = {{
+      .op = Op::kWrite,
+      .laddr = src2.data(),
+      .raddr = dst2.data(),
+      .len = src2.size(),
+      .metadata = meta2,
+  }};
   std::vector<RequestInfo> req_infos2 = {RequestInfo{
       .reqid = ReqId(2),
       .nchunks = 1,
-      .raddr = addr_t(reinterpret_cast<uintptr_t>(dst2.data())),
+      .raddr = addr_t(0),
       .total_len = src2.size(),
       .op = Op::kWrite,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
@@ -197,30 +202,25 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   }};
   absl::Notification done2;
   Status final_status2 = Status::kInProgress;
-  ASSERT_TRUE(outgoing_a.Add(
-      handle2, /*start_mono_us=*/0,
+  auto state2 = tracker_a.AddInitiator(
+      host_b.control_plane_listener, reqs2, req_infos2,
       [&](Status s) {
         final_status2 = s;
         done2.Notify();
       },
-      TraceContext{}));
-  ASSERT_TRUE(outgoing_a.AddInitiatorReqs(handle2, req_infos2));
+      /*start_mono_us=*/0, TraceContext{});
+  ASSERT_TRUE(state2.ok());
 
   auto qp2 = std::make_shared<QueuedPost>();
-  qp2->post.handle = handle2;
-  qp2->post.requests.push_back(Request{
-      .op = Op::kWrite,
-      .laddr = src2.data(),
-      .raddr = dst2.data(),
-      .len = src2.size(),
-      .metadata = meta2,
-  });
+  qp2->post.handle = (*state2)->handle;
+  qp2->post.requests = std::move(reqs2);
   qp2->req_infos = std::move(req_infos2);
   qp2->post_info.resize(
       HeaderUtil::PostInfoFrameSize(qp2->req_infos.size()).value());
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
       qp2->post.handle, host_a.control_plane_listener, qp2->post.metadata,
       qp2->req_infos, absl::MakeSpan(qp2->post_info)));
+  qp2->AdoptState(tracker_a, std::move(*state2));
   queue_a.Enqueue(std::move(qp2));
   worker_a.Wake(host_b.control_plane_listener);
 
@@ -259,11 +259,9 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpu) {
   EngineMetrics metrics_b;
   TraceRecorder tracer_a(TraceConfig{.sample_every_n = 0});
   TraceRecorder tracer_b(TraceConfig{.sample_every_n = 0});
-  RequestTracker outgoing_a(metrics_a, tracer_a);
-  RequestTracker incoming_a(metrics_a, tracer_a);
-  RequestTracker outgoing_b(metrics_b, tracer_b);
-  RequestTracker incoming_b(
-      metrics_b, tracer_b, /*recv_post_callback=*/nullptr,
+  PostTracker tracker_a(metrics_a, tracer_a);
+  PostTracker tracker_b(
+      metrics_b, tracer_b, /*recv_cb=*/nullptr,
       [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
         return absl::MakeSpan(dst);
       });
@@ -277,18 +275,23 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpu) {
 
   worker_a.AddChannel(std::make_unique<TcpChannelSession>(
       std::make_unique<SocketPairChannel>(fds[0]),
-      host_b.control_plane_listener, queue_a, outgoing_a, incoming_a, metrics_a,
-      tracer_a, worker_a.id()));
+      host_b.control_plane_listener, queue_a, tracker_a, metrics_a, tracer_a,
+      worker_a.id()));
   worker_b.AddChannel(std::make_unique<TcpChannelSession>(
       std::make_unique<SocketPairChannel>(fds[1]),
-      host_a.control_plane_listener, queue_b, outgoing_b, incoming_b, metrics_b,
-      tracer_b, worker_b.id()));
+      host_a.control_plane_listener, queue_b, tracker_b, metrics_b, tracer_b,
+      worker_b.id()));
 
-  const Handle handle(200);
+  std::vector<Request> reqs = {{
+      .op = Op::kWrite,
+      .laddr = src.data(),
+      .raddr = dst.data(),
+      .len = src.size(),
+  }};
   std::vector<RequestInfo> req_infos = {RequestInfo{
       .reqid = ReqId(1),
       .nchunks = 1,
-      .raddr = addr_t(reinterpret_cast<uintptr_t>(dst.data())),
+      .raddr = addr_t(0),
       .total_len = src.size(),
       .op = Op::kWrite,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
@@ -297,8 +300,8 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpu) {
   absl::Notification done;
   int running_cpu = -1;
   std::vector<int> worker_cpus;
-  ASSERT_TRUE(outgoing_a.Add(
-      handle, /*start_mono_us=*/0,
+  auto state = tracker_a.AddInitiator(
+      host_b.control_plane_listener, reqs, req_infos,
       [&](Status) {
         // Completion callback runs on the sender worker's epoll thread on ACK.
         running_cpu = ::sched_getcpu();
@@ -311,23 +314,19 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpu) {
         }
         done.Notify();
       },
-      TraceContext{}));
-  ASSERT_TRUE(outgoing_a.AddInitiatorReqs(handle, req_infos));
+      /*start_mono_us=*/0, TraceContext{});
+  ASSERT_TRUE(state.ok());
 
   auto qp = std::make_shared<QueuedPost>();
-  qp->post.handle = handle;
-  qp->post.requests.push_back(Request{
-      .op = Op::kWrite,
-      .laddr = src.data(),
-      .raddr = dst.data(),
-      .len = src.size(),
-  });
+  qp->post.handle = (*state)->handle;
+  qp->post.requests = std::move(reqs);
   qp->req_infos = std::move(req_infos);
   qp->post_info.resize(
       HeaderUtil::PostInfoFrameSize(qp->req_infos.size()).value());
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
       qp->post.handle, host_a.control_plane_listener, qp->post.metadata,
       qp->req_infos, absl::MakeSpan(qp->post_info)));
+  qp->AdoptState(tracker_a, std::move(*state));
   queue_a.Enqueue(std::move(qp));
   worker_a.Wake(host_b.control_plane_listener);
 
@@ -346,16 +345,15 @@ TEST(WorkerTest, InvokesOnChannelClosedWhenPeerDisconnects) {
   const PeerId peer = Endpoint::Create("127.0.0.1:10021");
   EngineMetrics metrics;
   TraceRecorder tracer(TraceConfig{.sample_every_n = 0});
-  RequestTracker outgoing(metrics, tracer);
-  RequestTracker incoming(metrics, tracer);
+  PostTracker tracker(metrics, tracer);
   PeerWorkQueue queue;
 
   absl::Notification closed;
   Worker worker(/*id=*/0, /*rail_id=*/0);
   worker.AddChannel(
       std::make_unique<TcpChannelSession>(
-          std::make_unique<SocketPairChannel>(fds[0]), peer, queue, outgoing,
-          incoming, metrics, tracer, worker.id()),
+          std::make_unique<SocketPairChannel>(fds[0]), peer, queue, tracker,
+          metrics, tracer, worker.id()),
       [&]() { closed.Notify(); });
   ASSERT_EQ(::close(fds[1]), 0);
 
@@ -371,8 +369,7 @@ TEST(WorkerTest, DestructorDoesNotInvokeOnChannelClosed) {
   const PeerId peer = Endpoint::Create("127.0.0.1:10022");
   EngineMetrics metrics;
   TraceRecorder tracer(TraceConfig{.sample_every_n = 0});
-  RequestTracker outgoing(metrics, tracer);
-  RequestTracker incoming(metrics, tracer);
+  PostTracker tracker(metrics, tracer);
   PeerWorkQueue queue;
 
   std::atomic<int> close_count{0};
@@ -380,8 +377,8 @@ TEST(WorkerTest, DestructorDoesNotInvokeOnChannelClosed) {
     Worker worker(/*id=*/0, /*rail_id=*/0);
     worker.AddChannel(
         std::make_unique<TcpChannelSession>(
-            std::make_unique<SocketPairChannel>(fds[0]), peer, queue, outgoing,
-            incoming, metrics, tracer, worker.id()),
+            std::make_unique<SocketPairChannel>(fds[0]), peer, queue, tracker,
+            metrics, tracer, worker.id()),
         [&]() { close_count.fetch_add(1, std::memory_order_relaxed); });
     worker.Wake(peer);
   }

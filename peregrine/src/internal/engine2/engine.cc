@@ -16,7 +16,6 @@
 #include "absl/random/random.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "peregrine/src/api/transport_trace.h"
 #include "peregrine/src/api/transport_types.h"
@@ -29,8 +28,8 @@
 #include "peregrine/src/internal/engine2/assumptions.h"
 #include "peregrine/src/internal/engine2/channel_manager.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
-#include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/post.h"
+#include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/engine2/transfer_manager.h"
 #include "peregrine/src/internal/nic/nic_inventory.h"
 #include "peregrine/src/internal/trace/chrome_trace_exporter.h"
@@ -44,15 +43,6 @@ template <typename T>
 T RandomStart() {
   absl::BitGen bitgen;
   return util::Random<T>(bitgen);
-}
-
-// Returns the next handle, skipping `kInvalidHandle` on wrap-around.
-Handle GenNextHandle(std::atomic<Handle::ValueType>& next_handle) {
-  Handle::ValueType h = next_handle.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (h == kInvalidHandle.value()) {
-    h = next_handle.fetch_add(1, std::memory_order_relaxed) + 1;
-  }
-  return Handle(h);
 }
 
 // Returns the next request ID, skipping `kInvalidReqId` on wrap-around.
@@ -148,13 +138,13 @@ std::unique_ptr<Engine> Engine::Create(
   }
 
   engine->transfer_manager_ = TransferManager::Create(
-      config, self, engine->outgoing_, engine->incoming_, engine->metrics_,
-      engine->tracer_, std::move(get_peer_host_info_fn),
-      std::move(channel_manager));
+      config, self, engine->tracker_, engine->metrics_, engine->tracer_,
+      std::move(get_peer_host_info_fn), std::move(channel_manager));
   if (ABSL_PREDICT_FALSE(engine->transfer_manager_ == nullptr)) {
     LOG(ERROR) << "failed to create transfer manager";
     return nullptr;
   }
+  engine->transfer_manager_->Start();
   return engine;
 }
 
@@ -163,16 +153,24 @@ Engine::Engine(const Config& config, const HostInfo& self,
                ResolveAddrCallback resolve_addr_callback)
     : config_(config),
       self_(self),
-      next_handle_(RandomStart<Handle::ValueType>()),
       next_req_id_(RandomStart<ReqId::ValueType>()),
       tracer_(TraceConfig{.sample_every_n = 0}),
-      outgoing_(metrics_, tracer_),
-      incoming_(metrics_, tracer_, std::move(recv_post_callback),
-                std::move(resolve_addr_callback),
-                [this](const Endpoint& peer, Handle handle,
-                       absl::Span<const RequestInfo> reqs) {
-                  onRecvRead(peer, handle, reqs);
-                }) {}
+      tracker_(
+          metrics_, tracer_, std::move(recv_post_callback),
+          std::move(resolve_addr_callback),
+          [this](const PeerId& peer,
+                 std::shared_ptr<PostTracker::PostState> state,
+                 std::vector<Request> reply_reqs,
+                 std::vector<RequestInfo> reply_infos) {
+            const Handle handle = state->handle;
+            transfer_manager_->Submit(peer,
+                                      Post{
+                                          .handle = handle,
+                                          .requests = std::move(reply_reqs),
+                                      },
+                                      std::move(reply_infos), std::move(state),
+                                      /*send_post_info=*/false);
+          }) {}
 
 absl::StatusOr<Handle> Engine::Enqueue(const PeerId& peer, Item item) {
   if (ABSL_PREDICT_FALSE(!peer.HasNonzeroIpPort())) {
@@ -201,15 +199,10 @@ absl::StatusOr<Handle> Engine::Enqueue(const PeerId& peer, Item item) {
     if (ABSL_PREDICT_FALSE(nchunks > RequestInfo::kMaxChunksPerReq)) {
       return absl::InvalidArgumentError("request exceeds max chunk count");
     }
-    // For local reads, register the local destination buffer in the incoming
-    // tracker; cleared to 0 below so no memory addresses go on the wire.
-    const addr_t local_dst =
-        is_write ? addr_t(0)
-                 : addr_t(reinterpret_cast<uintptr_t>(req.laddr));
     req_infos.push_back(RequestInfo{
         .reqid = GenNextReqId(next_req_id_),
         .nchunks = static_cast<uint32_t>(nchunks),
-        .raddr = local_dst,
+        .raddr = addr_t(0),
         .total_len = req.len,
         .op = req.op,
         .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
@@ -219,33 +212,14 @@ absl::StatusOr<Handle> Engine::Enqueue(const PeerId& peer, Item item) {
 
   const uint64_t start_mono_us =
       item.start_mono_us != 0 ? item.start_mono_us : util::MonoNowUs();
-  RequestTracker& tracker = is_write ? outgoing_ : incoming_;
-
-  constexpr int kMaxHandleAttempts = 16;
-  Handle handle = kInvalidHandle;
-  bool added_handle = false;
-  for (int attempt = 0; attempt < kMaxHandleAttempts; ++attempt) {
-    handle = GenNextHandle(next_handle_);
-    if (tracker.Add(handle, start_mono_us, std::move(item.on_complete),
-                    item.trace_ctx)) {
-      added_handle = true;
-      break;
-    }
+  absl::StatusOr<std::shared_ptr<PostTracker::PostState>> state =
+      tracker_.AddInitiator(peer, item.requests, req_infos,
+                            std::move(item.on_complete), start_mono_us,
+                            item.trace_ctx);
+  if (ABSL_PREDICT_FALSE(!state.ok())) {
+    return state.status();
   }
-  if (ABSL_PREDICT_FALSE(!added_handle)) {
-    return absl::ResourceExhaustedError("failed to register handle");
-  }
-  if (ABSL_PREDICT_FALSE(
-          !tracker.AddInitiatorReqs(handle, req_infos, peer))) {
-    tracker.Remove(handle);
-    return absl::InternalError("failed to register requests for handle");
-  }
-
-  // Clear local destination addresses now that the incoming tracker has
-  // recorded them so raw memory addresses are not sent on the wire.
-  if (!is_write) {
-    for (RequestInfo& info : req_infos) info.raddr = addr_t(0);
-  }
+  const Handle handle = (*state)->handle;
 
   auto& op_metrics = is_write ? metrics_.write : metrics_.read;
   for (const Request& req : item.requests) {
@@ -262,89 +236,12 @@ absl::StatusOr<Handle> Engine::Enqueue(const PeerId& peer, Item item) {
                                 .metadata = item.metadata,
                                 .trace_ctx = item.trace_ctx,
                             },
-                            std::move(req_infos));
+                            std::move(req_infos), std::move(*state));
   return handle;
 }
 
-void Engine::onRecvRead(const PeerId& peer, const Handle handle,
-                        const absl::Span<const RequestInfo> reqs) {
-  for (const RequestInfo& req : reqs) {
-    const uint64_t expected_chunks = (req.total_len - 1) / kChunkSize + 1;
-    if (ABSL_PREDICT_FALSE(req.nchunks != expected_chunks)) {
-      LOG(WARNING) << "read request chunk count mismatch for " << handle
-                   << ": got " << req.nchunks << ", expected "
-                   << expected_chunks;
-      incoming_.Remove(handle, peer);
-      return;
-    }
-  }
-  // TODO: Key outgoing read replies by {peer, handle} so remote handles cannot
-  // collide with locally initiated handles.
-  if (ABSL_PREDICT_FALSE(
-          !outgoing_.Add(
-              handle, /*start_mono_us=*/0,
-              [this, peer, handle](const Status status) {
-                if (status == Status::kSuccess) {
-                  if (incoming_.OnReqComplete(handle, peer)) {
-                    incoming_.Remove(handle, peer);
-                  }
-                } else {
-                  incoming_.Remove(handle, peer);
-                }
-              },
-              TraceContext{}))) {
-    LOG(WARNING) << "read reply handle already exists in outgoing tracker: "
-                 << handle;
-    incoming_.Remove(handle, peer);
-    return;
-  }
-
-  // Convert resolved read descriptors into a data-only write reply; the
-  // initiator already registered its local destination buffers.
-  std::vector<Request> write_reqs;
-  std::vector<RequestInfo> req_infos;
-  write_reqs.reserve(reqs.size());
-  req_infos.reserve(reqs.size());
-  for (const RequestInfo& req : reqs) {
-    write_reqs.push_back(Request{
-        .op = Op::kWrite,
-        .laddr = reinterpret_cast<Byte*>(req.raddr.value()),
-        .raddr = nullptr,
-        .len = req.total_len,
-        .metadata = req.metadata,
-    });
-    RequestInfo info = req;
-    info.op = Op::kWrite;
-    info.raddr = addr_t(0);
-    req_infos.push_back(info);
-  }
-
-  if (ABSL_PREDICT_FALSE(
-          !outgoing_.AddInitiatorReqs(handle, req_infos, peer))) {
-    LOG(WARNING) << "failed to register read reply requests for " << handle;
-    outgoing_.Remove(handle);
-    incoming_.Remove(handle, peer);
-    return;
-  }
-
-  transfer_manager_->Submit(peer,
-                            Post{
-                                .handle = handle,
-                                .requests = std::move(write_reqs),
-                            },
-                            std::move(req_infos), /*send_post_info=*/false);
-}
-
 absl::StatusOr<Status> Engine::QueryUpdate(const Handle handle) {
-  for (RequestTracker* tracker : {&outgoing_, &incoming_}) {
-    const Status s = tracker->Check(handle);
-    if (IsInProgress(s)) return s;
-    if (IsCompleted(s)) {
-      tracker->Remove(handle);
-      return s;
-    }
-  }
-  return absl::NotFoundError(absl::StrCat("unknown handle ", handle.value()));
+  return tracker_.Poll(handle);
 }
 
 absl::Status Engine::RegisterMemory(void* addr, size_t length) {

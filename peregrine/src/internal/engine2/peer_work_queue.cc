@@ -48,22 +48,36 @@ std::optional<ChunkClaim> PeerWorkQueue::TryPull() {
   return claim;
 }
 
-void PeerWorkQueue::Purge(const Handle handle) {
-  absl::MutexLock lock(mu_);
-  std::erase_if(queue_, [handle](const Entry& entry) {
-    return entry.post->post.handle == handle;
-  });
+void PeerWorkQueue::Purge(const Handle handle,
+                          const std::optional<bool> is_initiator) {
+  // Drop removed posts after releasing `mu_` so deferred unpin callbacks never
+  // run under the queue lock.
+  std::vector<std::shared_ptr<QueuedPost>> removed;
+  {
+    absl::MutexLock lock(mu_);
+    std::erase_if(queue_, [handle, is_initiator, &removed](Entry& entry) {
+      if (entry.post->post.handle != handle) return false;
+      if (is_initiator.has_value()) {
+        const auto& state = entry.post->state();
+        if (state != nullptr && state->is_initiator != *is_initiator) {
+          return false;
+        }
+      }
+      removed.push_back(std::move(entry.post));
+      return true;
+    });
+  }
 }
 
-std::vector<Handle> PeerWorkQueue::DrainHandles() {
+std::vector<std::shared_ptr<QueuedPost>> PeerWorkQueue::Drain() {
   absl::MutexLock lock(mu_);
-  std::vector<Handle> handles;
-  handles.reserve(queue_.size());
-  for (const Entry& entry : queue_) {
-    handles.push_back(entry.post->post.handle);
+  std::vector<std::shared_ptr<QueuedPost>> posts;
+  posts.reserve(queue_.size());
+  for (Entry& entry : queue_) {
+    posts.push_back(std::move(entry.post));
   }
   queue_.clear();
-  return handles;
+  return posts;
 }
 
 }  // namespace peregrine::internal::engine2

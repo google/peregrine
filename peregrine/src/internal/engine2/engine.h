@@ -20,9 +20,9 @@
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
+#include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/engine2/transfer_manager.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
-#include "peregrine/src/internal/request/request_tracker.h"
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/macro.h"
@@ -59,7 +59,7 @@ class Engine final {
   DISALLOW_COPY(Engine);
   DISALLOW_MOVE(Engine);
 
-  // Destroys the transfer manager before the trackers, metrics, and tracer.
+  // Destroys the transfer manager before the tracker, metrics, and tracer.
   ~Engine() = default;
 
   // Submits `item` for transfer to `peer` and returns its handle without
@@ -95,24 +95,17 @@ class Engine final {
          RecvPostCallback recv_post_callback,
          ResolveAddrCallback resolve_addr_callback);
 
-  // Handles an incoming remote read request by submitting a data-only write
-  // reply back to the requesting peer.
-  void onRecvRead(const PeerId& peer, Handle handle,
-                  absl::Span<const RequestInfo> reqs);
-
  private:
   const Config config_;
   const HostInfo& self_;
 
-  std::atomic<Handle::ValueType> next_handle_;
   std::atomic<ReqId::ValueType> next_req_id_;
 
   EngineMetrics metrics_;
   TraceRecorder tracer_;
-  RequestTracker outgoing_;
-  RequestTracker incoming_;
+  PostTracker tracker_;
 
-  // Declared last so it is destroyed before `outgoing_`, `incoming_`, and
+  // Declared last so it is destroyed before `tracker_`, `tracer_`, and
   // `metrics_`.
   std::unique_ptr<TransferManager> transfer_manager_;
 };

@@ -62,7 +62,7 @@ bool PeerState::OnConnectsStarted(const int count) {
   return true;
 }
 
-std::vector<Handle> PeerState::AbortSetup() {
+std::vector<std::shared_ptr<QueuedPost>> PeerState::AbortSetup() {
   absl::MutexLock lock(mu_);
   DCHECK(setup_in_flight_);
   setup_in_flight_ = false;
@@ -86,13 +86,14 @@ std::optional<PeerState::SetupTrace> PeerState::OnChannelReady(
   return std::exchange(setup_trace_, std::nullopt);
 }
 
-std::vector<Handle> PeerState::OnConnectFailed() {
+std::vector<std::shared_ptr<QueuedPost>> PeerState::OnConnectFailed() {
   absl::MutexLock lock(mu_);
   if (pending_connects_ > 0) --pending_connects_;
   return drainIfDeadLocked();
 }
 
-std::vector<Handle> PeerState::OnChannelClosed(Worker* worker) {
+std::vector<std::shared_ptr<QueuedPost>> PeerState::OnChannelClosed(
+    Worker* worker) {
   DCHECK(worker != nullptr);
   absl::MutexLock lock(mu_);
   const auto it = std::find_if(
@@ -110,16 +111,19 @@ std::vector<Handle> PeerState::OnChannelClosed(Worker* worker) {
   return drainIfDeadLocked();
 }
 
-void PeerState::Purge(const Handle handle) { work_queue_.Purge(handle); }
+void PeerState::Purge(const Handle handle,
+                      const std::optional<bool> is_initiator) {
+  work_queue_.Purge(handle, is_initiator);
+}
 
-std::vector<Handle> PeerState::drainIfDeadLocked() {
+std::vector<std::shared_ptr<QueuedPost>> PeerState::drainIfDeadLocked() {
   static_assert(assumptions::kSetupFailuresAbortQueuedPosts);
   if (active_channels_ > 0 || setup_in_flight_ || pending_connects_ > 0) {
     return {};
   }
   DCHECK(workers_.empty());
   setup_trace_.reset();
-  return work_queue_.DrainHandles();
+  return work_queue_.Drain();
 }
 
 }  // namespace peregrine::internal::engine2

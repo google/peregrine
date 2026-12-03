@@ -56,9 +56,10 @@ class PeerState final {
   // setup.
   bool OnConnectsStarted(int count) ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Finishes a failed setup attempt. Drains queued posts and returns their
-  // handles to fail if no active or pending paths remain.
-  std::vector<Handle> AbortSetup() ABSL_LOCKS_EXCLUDED(mu_);
+  // Finishes a failed setup attempt. Drains and returns queued posts to fail if
+  // no active or pending paths remain.
+  std::vector<std::shared_ptr<QueuedPost>> AbortSetup()
+      ABSL_LOCKS_EXCLUDED(mu_);
 
   // Records a ready channel on a worker (outbound or inbound). Returns the
   // active setup trace once if a traced cold-start setup was in progress.
@@ -66,18 +67,20 @@ class PeerState final {
                                            bool is_outbound = false)
       ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Records one failed outbound connect. Drains queued posts and returns their
-  // handles to fail if no active channels, setups, or connects remain.
-  std::vector<Handle> OnConnectFailed() ABSL_LOCKS_EXCLUDED(mu_);
+  // Records one failed outbound connect. Drains and returns queued posts to
+  // fail if no active channels, setups, or connects remain.
+  std::vector<std::shared_ptr<QueuedPost>> OnConnectFailed()
+      ABSL_LOCKS_EXCLUDED(mu_);
 
   // Records a closed channel on a worker. Removes the worker once it no longer
   // serves any channel to this peer, and drains queued posts if no active
   // channels, setups, or connects remain.
-  std::vector<Handle> OnChannelClosed(Worker* worker) ABSL_LOCKS_EXCLUDED(mu_);
+  std::vector<std::shared_ptr<QueuedPost>> OnChannelClosed(Worker* worker)
+      ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Drops all queued posts matching the handle. Already-claimed chunks are not
-  // affected.
-  void Purge(Handle handle);
+  // Drops queued posts matching the handle (and role when specified).
+  // Already-claimed chunks are not affected.
+  void Purge(Handle handle, std::optional<bool> is_initiator = std::nullopt);
 
  private:
   // Tracks how many active channels to this peer are assigned to a worker.
@@ -87,9 +90,10 @@ class PeerState final {
   };
 
  private:
-  // Clears setup trace and drains queued post handles iff no active channels,
+  // Clears setup trace and drains queued posts iff no active channels,
   // in-flight setups, or outbound connects remain.
-  std::vector<Handle> drainIfDeadLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  std::vector<std::shared_ptr<QueuedPost>> drainIfDeadLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
  private:
   const PeerId peer_;

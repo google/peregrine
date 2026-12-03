@@ -7,17 +7,21 @@
 #include <utility>
 #include <vector>
 
-#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/types/span.h"
+#include "peregrine/src/api/transport_trace.h"
 #include "peregrine/src/api/transport_types.h"
+#include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/engine2/post.h"
+#include "peregrine/src/internal/engine2/post_tracker.h"
+#include "peregrine/src/internal/metrics/engine_metrics.h"
+#include "peregrine/src/internal/trace/trace_context.h"
+#include "peregrine/src/internal/trace/trace_recorder.h"
 
 namespace peregrine::internal::engine2 {
 namespace {
-
-using ::testing::ElementsAre;
 
 std::shared_ptr<QueuedPost> MakePost(Handle handle,
                                      std::vector<uint32_t> chunks_per_req) {
@@ -81,12 +85,73 @@ TEST(PeerWorkQueueTest, PurgeDropsMatchingHandle) {
   EXPECT_EQ(queue.TryPull(), std::nullopt);
 }
 
-TEST(PeerWorkQueueTest, DrainHandlesClearsQueue) {
+TEST(PeerWorkQueueTest, DrainClearsQueue) {
   PeerWorkQueue queue;
   queue.Enqueue(MakePost(Handle(1), {1}));
   queue.Enqueue(MakePost(Handle(2), {1}));
 
-  EXPECT_THAT(queue.DrainHandles(), ElementsAre(Handle(1), Handle(2)));
+  const std::vector<std::shared_ptr<QueuedPost>> drained = queue.Drain();
+  ASSERT_EQ(drained.size(), 2);
+  EXPECT_EQ(drained[0]->post.handle, Handle(1));
+  EXPECT_EQ(drained[1]->post.handle, Handle(2));
+  EXPECT_EQ(queue.TryPull(), std::nullopt);
+}
+
+TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
+  EngineMetrics metrics;
+  TraceRecorder tracer(TraceConfig{.sample_every_n = 0});
+  std::shared_ptr<PostTracker::PostState> resp_state;
+  std::vector<Byte> buf(64, 0x11);
+  PostTracker tracker(
+      metrics, tracer, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return absl::MakeSpan(buf);
+      },
+      [&](const PeerId&, std::shared_ptr<PostTracker::PostState> s,
+          std::vector<Request>, std::vector<RequestInfo>) {
+        resp_state = std::move(s);
+      });
+
+  const PeerId peer = Endpoint::Create("127.0.0.1:20001");
+  const std::vector<Request> reqs = {
+      {.op = Op::kWrite, .laddr = buf.data(), .len = buf.size()}};
+  const std::vector<RequestInfo> write_infos = {RequestInfo{
+      .reqid = ReqId(1),
+      .nchunks = 1,
+      .total_len = buf.size(),
+      .op = Op::kWrite,
+      .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+  }};
+  auto init_state = tracker.AddInitiator(peer, reqs, write_infos, nullptr, 0,
+                                         TraceContext{});
+  ASSERT_TRUE(init_state.ok());
+  const Handle h = (*init_state)->handle;
+
+  const std::vector<RequestInfo> read_infos = {RequestInfo{
+      .reqid = ReqId(1),
+      .nchunks = 1,
+      .total_len = buf.size(),
+      .op = Op::kRead,
+      .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+  }};
+  ASSERT_TRUE(tracker.AddResponder(peer, h, read_infos, {}, 0));
+  ASSERT_NE(resp_state, nullptr);
+
+  PeerWorkQueue queue;
+  auto init_qp = MakePost(h, {1});
+  init_qp->AdoptState(tracker, *init_state);
+  auto resp_qp = MakePost(h, {1});
+  resp_qp->AdoptState(tracker, resp_state);
+  queue.Enqueue(std::move(init_qp));
+  queue.Enqueue(std::move(resp_qp));
+
+  // Purging the initiator post must leave the responder post with the same
+  // handle intact.
+  queue.Purge(h, /*is_initiator=*/true);
+  auto c = queue.TryPull();
+  ASSERT_TRUE(c.has_value());
+  ASSERT_NE(c->post->state(), nullptr);
+  EXPECT_FALSE(c->post->state()->is_initiator);
   EXPECT_EQ(queue.TryPull(), std::nullopt);
 }
 

@@ -27,7 +27,7 @@
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
-#include "peregrine/src/internal/engine2/peer_work_queue.h"
+#include "peregrine/src/internal/engine2/post.h"
 
 namespace peregrine::internal::engine2 {
 namespace {
@@ -800,6 +800,96 @@ TEST(EngineEndToEndTest, ReadResolutionFailureNotifiesInitiatorAndResponder) {
   TransportMetrics metrics_a;
   pair.engine_a->GetMetrics(metrics_a);
   EXPECT_EQ(metrics_a.read.errors, 1);
+}
+
+TEST(EngineEndToEndTest, BidirectionalConcurrentReadsAndWrites) {
+  const size_t len = kChunkSize + 321;
+  std::vector<Byte> src_w_ab(len, 0x11);
+  std::vector<Byte> dst_w_ab(len, 0);
+  std::vector<Byte> src_r_b(len, 0x22);
+  std::vector<Byte> dst_r_a(len, 0);
+  std::vector<Byte> src_r_a(len, 0x33);
+  std::vector<Byte> dst_r_b(len, 0);
+
+  Metadata meta_w_ab = {1};
+  Metadata meta_r_b = {2};
+  Metadata meta_r_a = {3};
+
+  absl::Notification done_w_ab;
+  absl::Notification done_r_a;
+  absl::Notification done_r_b;
+  Status status_w_ab = Status::kInProgress;
+  Status status_r_a = Status::kInProgress;
+  Status status_r_b = Status::kInProgress;
+
+  LoopbackPair pair;
+  pair.Init(
+      /*num_conns=*/2, /*recv_b=*/nullptr,
+      /*resolve_b=*/
+      [&](const Metadata&, const Metadata& rm) -> absl::Span<Byte> {
+        if (rm == meta_w_ab) return absl::MakeSpan(dst_w_ab);
+        if (rm == meta_r_b) return absl::MakeSpan(src_r_b);
+        return {};
+      },
+      /*resolve_a=*/
+      [&](const Metadata&, const Metadata& rm) -> absl::Span<Byte> {
+        if (rm == meta_r_a) return absl::MakeSpan(src_r_a);
+        return {};
+      });
+
+  const std::vector<Request> req_w_ab = {{.op = Op::kWrite,
+                                          .laddr = src_w_ab.data(),
+                                          .len = len,
+                                          .metadata = meta_w_ab}};
+  const std::vector<Request> req_r_a = {{.op = Op::kRead,
+                                         .laddr = dst_r_a.data(),
+                                         .len = len,
+                                         .metadata = meta_r_b}};
+  const std::vector<Request> req_r_b = {{.op = Op::kRead,
+                                         .laddr = dst_r_b.data(),
+                                         .len = len,
+                                         .metadata = meta_r_a}};
+
+  ASSERT_THAT(pair.engine_a->Enqueue(pair.host_b.control_plane_listener,
+                                     Engine::Item{
+                                         .requests = req_w_ab,
+                                         .on_complete =
+                                             [&](Status s) {
+                                               status_w_ab = s;
+                                               done_w_ab.Notify();
+                                             },
+                                     }),
+              IsOk());
+  ASSERT_THAT(pair.engine_a->Enqueue(pair.host_b.control_plane_listener,
+                                     Engine::Item{
+                                         .requests = req_r_a,
+                                         .on_complete =
+                                             [&](Status s) {
+                                               status_r_a = s;
+                                               done_r_a.Notify();
+                                             },
+                                     }),
+              IsOk());
+  ASSERT_THAT(pair.engine_b->Enqueue(pair.host_a.control_plane_listener,
+                                     Engine::Item{
+                                         .requests = req_r_b,
+                                         .on_complete =
+                                             [&](Status s) {
+                                               status_r_b = s;
+                                               done_r_b.Notify();
+                                             },
+                                     }),
+              IsOk());
+
+  ASSERT_TRUE(done_w_ab.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  ASSERT_TRUE(done_r_a.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  ASSERT_TRUE(done_r_b.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(status_w_ab, Status::kSuccess);
+  EXPECT_EQ(status_r_a, Status::kSuccess);
+  EXPECT_EQ(status_r_b, Status::kSuccess);
+  EXPECT_EQ(dst_w_ab, src_w_ab);
+  EXPECT_EQ(dst_r_a, src_r_b);
+  EXPECT_EQ(dst_r_b, src_r_a);
 }
 
 }  // namespace

@@ -13,6 +13,8 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/types/span.h"
 #include "peregrine/src/api/transport_trace.h"
 #include "peregrine/src/api/transport_types.h"
@@ -25,9 +27,9 @@
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/post.h"
+#include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/lib/iovec_cursor.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
-#include "peregrine/src/internal/request/request_tracker.h"
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_event.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
@@ -35,6 +37,8 @@
 namespace peregrine::internal::engine2 {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::IsEmpty;
 
@@ -136,48 +140,49 @@ class TcpChannelSessionTest : public ::testing::Test {
         peer_b_(Endpoint::Create("127.0.0.1:10002")),
         tracer_a_(TraceConfig{.sample_every_n = 0}),
         tracer_b_(TraceConfig{.sample_every_n = 0}),
-        outgoing_a_(metrics_a_, tracer_a_),
-        incoming_a_(
-            metrics_a_, tracer_a_, /*recv_post_callback=*/nullptr,
+        tracker_a_(
+            metrics_a_, tracer_a_, /*recv_cb=*/nullptr,
             [this](const Metadata&, const Metadata&) -> absl::Span<Byte> {
               return resolve_dst_a_;
             }),
-        outgoing_b_(metrics_b_, tracer_b_),
-        incoming_b_(
-            metrics_b_, tracer_b_, /*recv_post_callback=*/nullptr,
+        tracker_b_(
+            metrics_b_, tracer_b_, /*recv_cb=*/nullptr,
             [this](const Metadata&, const Metadata&) -> absl::Span<Byte> {
               return resolve_dst_b_;
             }) {}
 
   std::shared_ptr<QueuedPost> RegisterAndMakePost(
-      RequestTracker& outgoing, Handle handle, Byte* src, Byte* dst, size_t len,
-      RequestTracker::OnComplete on_complete = nullptr,
-      TraceContext trace_ctx = {}) {
+      PostTracker& tracker, Byte* src, Byte* dst, size_t len,
+      PostTracker::OnDone on_complete = nullptr, TraceContext trace_ctx = {}) {
     const uint32_t nchunks = static_cast<uint32_t>((len - 1) / kChunkSize + 1);
+    std::vector<Request> reqs = {
+        {.op = Op::kWrite, .laddr = src, .raddr = dst, .len = len}};
     std::vector<RequestInfo> req_infos = {RequestInfo{
         .reqid = ReqId(1),
         .nchunks = nchunks,
-        .raddr = addr_t(reinterpret_cast<uintptr_t>(dst)),
+        .raddr = addr_t(0),
         .total_len = len,
         .op = Op::kWrite,
         .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
     }};
-    const Endpoint& local_peer = &outgoing == &outgoing_a_ ? peer_a_ : peer_b_;
-    const Endpoint& remote_peer = &outgoing == &outgoing_a_ ? peer_b_ : peer_a_;
-    EXPECT_TRUE(outgoing.Add(handle, /*start_mono_us=*/0,
-                             std::move(on_complete), trace_ctx));
-    EXPECT_TRUE(outgoing.AddInitiatorReqs(handle, req_infos, remote_peer));
+    const PeerId& local_peer = &tracker == &tracker_a_ ? peer_a_ : peer_b_;
+    const PeerId& remote_peer = &tracker == &tracker_a_ ? peer_b_ : peer_a_;
+    auto state = tracker.AddInitiator(remote_peer, reqs, req_infos,
+                                      std::move(on_complete),
+                                      /*start_mono_us=*/0, trace_ctx);
+    EXPECT_TRUE(state.ok());
     auto qp = std::make_shared<QueuedPost>();
-    qp->post.handle = handle;
+    if (!state.ok()) return qp;
+    qp->post.handle = (*state)->handle;
     qp->post.trace_ctx = trace_ctx;
-    qp->post.requests.push_back(
-        Request{.op = Op::kWrite, .laddr = src, .raddr = dst, .len = len});
+    qp->post.requests = std::move(reqs);
     qp->req_infos = std::move(req_infos);
     qp->post_info.resize(
         HeaderUtil::PostInfoFrameSize(qp->req_infos.size()).value());
     EXPECT_TRUE(HeaderUtil::SerializePostInfo(
         qp->post.handle, local_peer, qp->post.metadata, qp->req_infos,
         absl::MakeSpan(qp->post_info)));
+    qp->AdoptState(tracker, std::move(*state));
     return qp;
   }
 
@@ -189,10 +194,8 @@ class TcpChannelSessionTest : public ::testing::Test {
   TraceRecorder tracer_b_;
   absl::Span<Byte> resolve_dst_a_;
   absl::Span<Byte> resolve_dst_b_;
-  RequestTracker outgoing_a_;
-  RequestTracker incoming_a_;
-  RequestTracker outgoing_b_;
-  RequestTracker incoming_b_;
+  PostTracker tracker_a_;
+  PostTracker tracker_b_;
   PeerWorkQueue queue_a_;
   PeerWorkQueue queue_b_;
 };
@@ -200,12 +203,11 @@ class TcpChannelSessionTest : public ::testing::Test {
 TEST_F(TcpChannelSessionTest, MultiChunkWriteTransfersDataAndEvictsIncoming) {
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
-                           peer_b_, queue_a_, outgoing_a_, incoming_a_,
-                           metrics_a_, tracer_a_, /*worker_id=*/0);
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                             metrics_b_, tracer_b_,
-                             /*worker_id=*/1);
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
 
   const size_t len = kChunkSize + 1234;
   std::vector<Byte> src(len);
@@ -214,9 +216,10 @@ TEST_F(TcpChannelSessionTest, MultiChunkWriteTransfersDataAndEvictsIncoming) {
   resolve_dst_b_ = absl::MakeSpan(dst);
 
   Status done_status = Status::kInProgress;
-  queue_a_.Enqueue(RegisterAndMakePost(outgoing_a_, Handle(42), src.data(),
-                                       dst.data(), len,
-                                       [&](Status s) { done_status = s; }));
+  auto qp = RegisterAndMakePost(tracker_a_, src.data(), dst.data(), len,
+                                [&](Status s) { done_status = s; });
+  const Handle handle = qp->post.handle;
+  queue_a_.Enqueue(std::move(qp));
 
   Pump(sender, receiver, *pipe);
 
@@ -224,8 +227,8 @@ TEST_F(TcpChannelSessionTest, MultiChunkWriteTransfersDataAndEvictsIncoming) {
   EXPECT_EQ(dst, src);
   EXPECT_EQ(metrics_a_.write.bytes.Value(), len);
   EXPECT_EQ(metrics_a_.write.errors.Value(), 0);
-  // Completed incoming tracker entry must be evicted.
-  EXPECT_EQ(incoming_b_.Check(Handle(42), peer_a_), Status::kNotFound);
+  // Completed responder tracker entry must be evicted.
+  EXPECT_FALSE(tracker_b_.Fail(peer_a_, handle, /*is_initiator=*/false));
   EXPECT_THAT(tracer_a_.Buffer().Snapshot(), IsEmpty());
 }
 
@@ -235,12 +238,11 @@ TEST_F(TcpChannelSessionTest, PartialWritesAndReadsWithBackpressure) {
   pipe->max_read = 13;
 
   TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
-                           peer_b_, queue_a_, outgoing_a_, incoming_a_,
-                           metrics_a_, tracer_a_, /*worker_id=*/0);
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                             metrics_b_, tracer_b_,
-                             /*worker_id=*/1);
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
 
   std::vector<Byte> src(1024);
   for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<Byte>(i & 0xff);
@@ -248,8 +250,8 @@ TEST_F(TcpChannelSessionTest, PartialWritesAndReadsWithBackpressure) {
   resolve_dst_b_ = absl::MakeSpan(dst);
 
   Status done_status = Status::kInProgress;
-  queue_a_.Enqueue(RegisterAndMakePost(outgoing_a_, Handle(7), src.data(),
-                                       dst.data(), src.size(),
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src.data(), dst.data(),
+                                       src.size(),
                                        [&](Status s) { done_status = s; }));
 
   // First DriveTx should hit backpressure because max_write=17 < 64B header.
@@ -267,18 +269,17 @@ TEST_F(TcpChannelSessionTest, PartialWritesAndReadsWithBackpressure) {
 TEST_F(TcpChannelSessionTest, UnresolvedDestinationFailsSender) {
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
-                           peer_b_, queue_a_, outgoing_a_, incoming_a_,
-                           metrics_a_, tracer_a_, /*worker_id=*/0);
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                             metrics_b_, tracer_b_,
-                             /*worker_id=*/1);
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
 
   std::vector<Byte> src(256, 0xAB);
   Status done_status = Status::kInProgress;
-  // Null destination address without resolve_addr_callback fails on receiver.
-  queue_a_.Enqueue(RegisterAndMakePost(outgoing_a_, Handle(99), src.data(),
-                                       /*dst=*/nullptr, src.size(),
+  // Empty `resolve_dst_b_` rejects the post on receiver.
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src.data(), /*dst=*/nullptr,
+                                       src.size(),
                                        [&](Status s) { done_status = s; }));
 
   Pump(sender, receiver, *pipe);
@@ -291,9 +292,8 @@ TEST_F(TcpChannelSessionTest, RejectsInvalidAndOversizedHeaders) {
   {
     auto pipe = std::make_shared<Pipe>();
     TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                               peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                               metrics_b_, tracer_b_,
-                               /*worker_id=*/0);
+                               peer_a_, queue_b_, tracker_b_, metrics_b_,
+                               tracer_b_, /*worker_id=*/0);
     // 64 bytes of garbage fail header deserialization.
     pipe->a_to_b.insert(pipe->a_to_b.end(), HeaderUtil::kSize, 0xff);
     bool has_more = false;
@@ -302,9 +302,8 @@ TEST_F(TcpChannelSessionTest, RejectsInvalidAndOversizedHeaders) {
   {
     auto pipe = std::make_shared<Pipe>();
     TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                               peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                               metrics_b_, tracer_b_,
-                               /*worker_id=*/0);
+                               peer_a_, queue_b_, tracker_b_, metrics_b_,
+                               tracer_b_, /*worker_id=*/0);
     // Oversized PostInfoHeader (> 4 MiB) is rejected before allocating.
     PostInfoHeader big = {};
     big.opcode = Opcode::kPostInfo;
@@ -321,9 +320,8 @@ TEST_F(TcpChannelSessionTest, RejectsInvalidAndOversizedHeaders) {
 TEST_F(TcpChannelSessionTest, DrainsChunkExceedingRequestTotalLenSafely) {
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                             metrics_b_, tracer_b_,
-                             /*worker_id=*/0);
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/0);
 
   // Register a 16-byte destination buffer with a sentinel guard byte after it.
   std::vector<Byte> dst(32, 0x5A);
@@ -331,12 +329,13 @@ TEST_F(TcpChannelSessionTest, DrainsChunkExceedingRequestTotalLenSafely) {
   const std::vector<RequestInfo> reqs = {RequestInfo{
       .reqid = ReqId(1),
       .nchunks = 1,
-      .raddr = addr_t(reinterpret_cast<uintptr_t>(dst.data())),
+      .raddr = addr_t(0),
       .total_len = 16,
       .op = Op::kWrite,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
-  ASSERT_TRUE(incoming_b_.Add(Handle(5), reqs, /*start_us=*/0, {}, peer_a_));
+  ASSERT_TRUE(
+      tracker_b_.AddResponder(peer_a_, Handle(5), reqs, {}, /*start_us=*/0));
 
   // Malicious chunk claims len=32 (> total_len=16). Must be drained, not
   // written.
@@ -366,14 +365,14 @@ TEST_F(TcpChannelSessionTest, DestructionFailsActiveOutgoingPost) {
   std::vector<Byte> src(128, 1);
   std::vector<Byte> dst(128, 0);
   Status done_status = Status::kInProgress;
-  queue_a_.Enqueue(RegisterAndMakePost(outgoing_a_, Handle(11), src.data(),
-                                       dst.data(), src.size(),
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src.data(), dst.data(),
+                                       src.size(),
                                        [&](Status s) { done_status = s; }));
 
   {
     TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
-                             peer_b_, queue_a_, outgoing_a_, incoming_a_,
-                             metrics_a_, tracer_a_, /*worker_id=*/0);
+                             peer_b_, queue_a_, tracker_a_, metrics_a_,
+                             tracer_a_, /*worker_id=*/0);
     bool has_more = false;
     ASSERT_TRUE(sender.DriveTx(has_more));
     EXPECT_TRUE(sender.IsTxBlocked());
@@ -385,9 +384,8 @@ TEST_F(TcpChannelSessionTest, DestructionFailsActiveOutgoingPost) {
 TEST_F(TcpChannelSessionTest, DriveRxYieldsAtReadBudget) {
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                             metrics_b_, tracer_b_,
-                             /*worker_id=*/0);
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/0);
 
   // Queue 40 valid ACK headers (> kReadBudget = 32).
   DataHeader ack = {};
@@ -414,9 +412,8 @@ TEST_F(TcpChannelSessionTest, DriveRxYieldsAtReadBudget) {
 TEST_F(TcpChannelSessionTest, DriveRxClosesOnTruncatedFrameBeforePeerClose) {
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                             metrics_b_, tracer_b_,
-                             /*worker_id=*/0);
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/0);
 
   // Peer writes a truncated header (16 of 64 bytes) and closes cleanly (FIN).
   pipe->a_to_b.assign(16, 0x42);
@@ -430,20 +427,21 @@ TEST_F(TcpChannelSessionTest, DriveRxClosesOnTruncatedFrameBeforePeerClose) {
 TEST_F(TcpChannelSessionTest, TracedChunkRecordsTxRxAndAckStages) {
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
-                           peer_b_, queue_a_, outgoing_a_, incoming_a_,
-                           metrics_a_, tracer_a_, /*worker_id=*/0);
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                             metrics_b_, tracer_b_,
-                             /*worker_id=*/1);
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
 
   std::vector<Byte> src(1024, 0x5C);
   std::vector<Byte> dst(src.size(), 0);
   resolve_dst_b_ = absl::MakeSpan(dst);
   Status done_status = Status::kInProgress;
-  queue_a_.Enqueue(RegisterAndMakePost(
-      outgoing_a_, Handle(55), src.data(), dst.data(), src.size(),
-      [&](Status s) { done_status = s; }, TraceContext(/*is_traced=*/true)));
+  auto qp = RegisterAndMakePost(
+      tracker_a_, src.data(), dst.data(), src.size(),
+      [&](Status s) { done_status = s; }, TraceContext(/*is_traced=*/true));
+  const Handle handle = qp->post.handle;
+  queue_a_.Enqueue(std::move(qp));
 
   Pump(sender, receiver, *pipe);
   EXPECT_EQ(done_status, Status::kSuccess);
@@ -453,7 +451,7 @@ TEST_F(TcpChannelSessionTest, TracedChunkRecordsTxRxAndAckStages) {
   std::vector<TraceStage> stages;
   stages.reserve(events.size());
   for (const TraceEvent& ev : events) {
-    EXPECT_EQ(ev.handle, 55);
+    EXPECT_EQ(ev.handle, handle.value());
     stages.push_back(ev.stage);
     if (ev.stage == TraceStage::kWorkerDequeued ||
         ev.stage == TraceStage::kTxWriteDone) {
@@ -478,34 +476,40 @@ TEST_F(TcpChannelSessionTest, TracedChunkRecordsTxRxAndAckStages) {
 TEST_F(TcpChannelSessionTest, TracedDuplicateChunkStampsDoneStatusInReAck) {
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                             metrics_b_, tracer_b_,
-                             /*worker_id=*/2);
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/2);
 
-  // Register a 2-chunk request so chunk 0 completion does not evict the entry.
+  // Register a 2-chunk request so chunk 1 completion does not evict the entry.
   std::vector<Byte> dst(kChunkSize + 64, 0);
   resolve_dst_b_ = absl::MakeSpan(dst);
   const std::vector<RequestInfo> reqs = {RequestInfo{
       .reqid = ReqId(1),
       .nchunks = 2,
-      .raddr = addr_t(reinterpret_cast<uintptr_t>(dst.data())),
+      .raddr = addr_t(0),
       .total_len = dst.size(),
       .op = Op::kWrite,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
-  ASSERT_TRUE(incoming_b_.Add(Handle(66), reqs, /*start_us=*/0, {}, peer_a_));
-  // Mark chunk 0 already completed so an incoming chunk 0 is a duplicate.
-  ChunkTracker& tracker = incoming_b_.Find(Handle(66), ReqId(1), peer_a_);
-  ASSERT_EQ(tracker.Acquire(chunk_t(0)), ChunkTracker::ChunkStatus::kEmpty);
-  ASSERT_FALSE(tracker.Release(chunk_t(0), /*success=*/true));
+  ASSERT_TRUE(
+      tracker_b_.AddResponder(peer_a_, Handle(66), reqs, {}, /*start_us=*/0));
 
+  // Mark chunk 1 (64 bytes) already completed so an incoming chunk 1 is a
+  // duplicate.
   DataHeader dup = {};
   dup.opcode = Opcode::kData;
   dup.handle = Handle(66);
   dup.len = 64;
   dup.reqid = ReqId(1);
-  dup.index = chunk_t(0);
-  dup.byte_offset = 0;
+  dup.index = chunk_t(1);
+  dup.byte_offset = kChunkSize;
+  {
+    std::shared_ptr<PostTracker::PostState> post;
+    Byte* ptr = nullptr;
+    ASSERT_EQ(tracker_b_.AcquireRxChunk(peer_a_, dup, &post, &ptr),
+              PostTracker::ChunkState::kEmpty);
+    tracker_b_.ReleaseRxChunk(dup, post, /*success=*/true);
+  }
+
   dup.trace.SetTraced();
   const std::string hdr = HeaderUtil::Serialize(dup);
   pipe->a_to_b.insert(pipe->a_to_b.end(), hdr.begin(), hdr.end());
@@ -530,12 +534,11 @@ TEST_F(TcpChannelSessionTest, TracedDuplicateChunkStampsDoneStatusInReAck) {
 TEST_F(TcpChannelSessionTest, CoalescesMultipleAcksIntoSingleWrite) {
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
-                           peer_b_, queue_a_, outgoing_a_, incoming_a_,
-                           metrics_a_, tracer_a_, /*worker_id=*/0);
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                             metrics_b_, tracer_b_,
-                             /*worker_id=*/1);
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
 
   constexpr size_t kNumChunks = 8;
   const size_t len = kNumChunks * kChunkSize;
@@ -545,8 +548,7 @@ TEST_F(TcpChannelSessionTest, CoalescesMultipleAcksIntoSingleWrite) {
   resolve_dst_b_ = absl::MakeSpan(dst);
 
   Status done_status = Status::kInProgress;
-  queue_a_.Enqueue(RegisterAndMakePost(outgoing_a_, Handle(101), src.data(),
-                                       dst.data(), len,
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src.data(), dst.data(), len,
                                        [&](Status s) { done_status = s; }));
 
   bool has_more = false;
@@ -573,12 +575,11 @@ TEST_F(TcpChannelSessionTest,
        PartialControlWritePreservesInFlightBatchWhileQueueingMore) {
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
-                           peer_b_, queue_a_, outgoing_a_, incoming_a_,
-                           metrics_a_, tracer_a_, /*worker_id=*/0);
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                             metrics_b_, tracer_b_,
-                             /*worker_id=*/1);
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
 
   constexpr size_t kBatchChunks = 4;
   const size_t batch_len = kBatchChunks * kChunkSize;
@@ -590,8 +591,8 @@ TEST_F(TcpChannelSessionTest,
 
   Status status1 = Status::kInProgress;
   Status status2 = Status::kInProgress;
-  queue_a_.Enqueue(RegisterAndMakePost(outgoing_a_, Handle(102), src1.data(),
-                                       dst1.data(), src1.size(),
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src1.data(), dst1.data(),
+                                       src1.size(),
                                        [&](Status s) { status1 = s; }));
 
   // Deliver the first 4 chunks and stall mid-way through the 4-ACK batch.
@@ -610,8 +611,8 @@ TEST_F(TcpChannelSessionTest,
   // Send and receive 4 more chunks while the first control batch is blocked.
   pipe->max_write = 1024 * 1024;
   resolve_dst_b_ = absl::MakeSpan(dst2);
-  queue_a_.Enqueue(RegisterAndMakePost(outgoing_a_, Handle(103), src2.data(),
-                                       dst2.data(), src2.size(),
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src2.data(), dst2.data(),
+                                       src2.size(),
                                        [&](Status s) { status2 = s; }));
   ASSERT_TRUE(sender.DriveTx(has_more));
   ASSERT_TRUE(receiver.DriveRx(has_more));
@@ -638,12 +639,11 @@ TEST_F(TcpChannelSessionTest,
        CoalescesControlBatchAheadOfOutgoingDataInSameTurn) {
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
-                           peer_b_, queue_a_, outgoing_a_, incoming_a_,
-                           metrics_a_, tracer_a_, /*worker_id=*/0);
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                             metrics_b_, tracer_b_,
-                             /*worker_id=*/1);
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
 
   constexpr size_t kNumChunks = 4;
   const size_t len_ab = kNumChunks * kChunkSize;
@@ -657,11 +657,11 @@ TEST_F(TcpChannelSessionTest,
 
   Status status_ab = Status::kInProgress;
   Status status_ba = Status::kInProgress;
-  queue_a_.Enqueue(RegisterAndMakePost(outgoing_a_, Handle(103), src_ab.data(),
-                                       dst_ab.data(), src_ab.size(),
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src_ab.data(), dst_ab.data(),
+                                       src_ab.size(),
                                        [&](Status s) { status_ab = s; }));
-  queue_b_.Enqueue(RegisterAndMakePost(outgoing_b_, Handle(104), src_ba.data(),
-                                       dst_ba.data(), src_ba.size(),
+  queue_b_.Enqueue(RegisterAndMakePost(tracker_b_, src_ba.data(), dst_ba.data(),
+                                       src_ba.size(),
                                        [&](Status s) { status_ba = s; }));
 
   bool has_more = false;
@@ -693,26 +693,21 @@ TEST_F(TcpChannelSessionTest,
 
   auto sender1 = std::make_unique<TcpChannelSession>(
       std::make_unique<FakeStreamChannel>(pipe1, true), peer_b_, queue_a_,
-      outgoing_a_, incoming_a_, metrics_a_, tracer_a_, /*worker_id=*/0);
+      tracker_a_, metrics_a_, tracer_a_, /*worker_id=*/0);
   TcpChannelSession sender2(std::make_unique<FakeStreamChannel>(pipe2, true),
-                            peer_b_, queue_a_, outgoing_a_, incoming_a_,
-                            metrics_a_, tracer_a_, /*worker_id=*/1);
+                            peer_b_, queue_a_, tracker_a_, metrics_a_,
+                            tracer_a_, /*worker_id=*/1);
 
   std::vector<Byte> src(2 * kChunkSize, 0x5A);
   std::vector<Byte> dst(src.size(), 0);
   Status final_status = Status::kInProgress;
   int callbacks = 0;
-  auto raw_qp = RegisterAndMakePost(outgoing_a_, Handle(105), src.data(),
-                                    dst.data(), src.size(), [&](Status s) {
-                                      final_status = s;
-                                      ++callbacks;
-                                    });
-  outgoing_a_.Pin(Handle(105));
-  std::shared_ptr<QueuedPost> qp(new QueuedPost(std::move(*raw_qp)),
-                                 [&outgoing = outgoing_a_](QueuedPost* p) {
-                                   delete p;
-                                   outgoing.Unpin(Handle(105));
-                                 });
+  auto qp = RegisterAndMakePost(tracker_a_, src.data(), dst.data(), src.size(),
+                                [&](Status s) {
+                                  final_status = s;
+                                  ++callbacks;
+                                });
+  const Handle handle = qp->post.handle;
   queue_a_.Enqueue(std::move(qp));
 
   bool has_more = false;
@@ -724,7 +719,7 @@ TEST_F(TcpChannelSessionTest,
   // Channel 1 fails and is destroyed while channel 2 still holds the post.
   sender1.reset();
   EXPECT_EQ(callbacks, 0);
-  EXPECT_EQ(outgoing_a_.Check(Handle(105)), Status::kInProgress);
+  EXPECT_THAT(tracker_a_.Poll(handle), StatusIs(absl::StatusCode::kNotFound));
   EXPECT_EQ(metrics_a_.write.errors.Value(), 1);
 
   // Once channel 2 finishes writing its chunk and releases the post, the
@@ -742,73 +737,73 @@ TEST_F(TcpChannelSessionTest, ControlOnlyReadAndDataOnlyReplyCompleteRead) {
   std::vector<Byte> dst(src.size(), 0);
   auto pipe = std::make_shared<Pipe>();
 
+  Status resp_status = Status::kInProgress;
+  std::unique_ptr<PostTracker> tracker_b;
   PeerWorkQueue queue_b;
-  RequestTracker incoming_b(
-      metrics_b_, tracer_b_, /*recv_post_callback=*/nullptr,
+  tracker_b = std::make_unique<PostTracker>(
+      metrics_b_, tracer_b_,
+      [&](Status s, const Metadata&, absl::Span<const Metadata>) {
+        resp_status = s;
+      },
       [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
         return absl::MakeSpan(src);
       },
-      [&](const Endpoint& peer, Handle handle,
-          absl::Span<const RequestInfo> reqs) {
+      [&](const PeerId& peer, std::shared_ptr<PostTracker::PostState> state,
+          std::vector<Request> reply_reqs,
+          std::vector<RequestInfo> reply_infos) {
         ASSERT_EQ(peer, peer_a_);
-        ASSERT_EQ(reqs.size(), 1);
-        std::vector<RequestInfo> reply_infos = {reqs[0]};
-        reply_infos[0].op = Op::kWrite;
-        reply_infos[0].raddr = addr_t(0);
-        ASSERT_TRUE(outgoing_b_.Add(handle, /*start_mono_us=*/0, nullptr, {}));
-        ASSERT_TRUE(outgoing_b_.AddInitiatorReqs(handle, reply_infos, peer));
+        ASSERT_EQ(reply_reqs.size(), 1);
         auto reply = std::make_shared<QueuedPost>();
-        reply->post.handle = handle;
-        reply->post.requests.push_back(Request{
-            .op = Op::kWrite,
-            .laddr = reinterpret_cast<Byte*>(reqs[0].raddr.value()),
-            .len = reqs[0].total_len,
-        });
+        reply->post.handle = state->handle;
+        reply->post.requests = std::move(reply_reqs);
         reply->req_infos = std::move(reply_infos);
         // Leave `post_info` empty to exercise data-only TX.
+        reply->AdoptState(*tracker_b, std::move(state));
         queue_b.Enqueue(std::move(reply));
       });
 
   TcpChannelSession session_a(std::make_unique<FakeStreamChannel>(pipe, true),
-                              peer_b_, queue_a_, outgoing_a_, incoming_a_,
-                              metrics_a_, tracer_a_, /*worker_id=*/0);
+                              peer_b_, queue_a_, tracker_a_, metrics_a_,
+                              tracer_a_, /*worker_id=*/0);
   TcpChannelSession session_b(std::make_unique<FakeStreamChannel>(pipe, false),
-                              peer_a_, queue_b, outgoing_b_, incoming_b,
-                              metrics_b_, tracer_b_, /*worker_id=*/0);
+                              peer_a_, queue_b, *tracker_b, metrics_b_,
+                              tracer_b_, /*worker_id=*/0);
 
   Status read_status = Status::kInProgress;
-  const Handle kHandle(201);
-  std::vector<RequestInfo> local_infos = {RequestInfo{
+  std::vector<Request> read_reqs = {
+      {.op = Op::kRead, .laddr = dst.data(), .len = dst.size()}};
+  std::vector<RequestInfo> req_infos = {RequestInfo{
       .reqid = ReqId(1),
       .nchunks = 1,
-      .raddr = addr_t(reinterpret_cast<uintptr_t>(dst.data())),
+      .raddr = addr_t(0),
       .total_len = dst.size(),
       .op = Op::kRead,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
-  ASSERT_TRUE(incoming_a_.Add(
-      kHandle, /*start_mono_us=*/1, [&](Status s) { read_status = s; }, {}));
-  ASSERT_TRUE(incoming_a_.AddInitiatorReqs(kHandle, local_infos, peer_b_));
+  auto state = tracker_a_.AddInitiator(
+      peer_b_, read_reqs, req_infos, [&](Status s) { read_status = s; },
+      /*start_mono_us=*/1, TraceContext{});
+  ASSERT_TRUE(state.ok());
+  const Handle handle = (*state)->handle;
 
   auto read_post = std::make_shared<QueuedPost>();
-  read_post->post.handle = kHandle;
-  read_post->post.requests.push_back(
-      Request{.op = Op::kRead, .laddr = dst.data(), .len = dst.size()});
-  read_post->req_infos = local_infos;
-  read_post->req_infos[0].raddr = addr_t(0);
+  read_post->post.handle = handle;
+  read_post->post.requests = std::move(read_reqs);
+  read_post->req_infos = std::move(req_infos);
   read_post->control_only = true;
   read_post->post_info.resize(
       HeaderUtil::PostInfoFrameSize(read_post->req_infos.size()).value());
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
-      kHandle, peer_a_, read_post->post.metadata, read_post->req_infos,
+      handle, peer_a_, read_post->post.metadata, read_post->req_infos,
       absl::MakeSpan(read_post->post_info)));
+  read_post->AdoptState(tracker_a_, std::move(*state));
   queue_a_.Enqueue(std::move(read_post));
 
   Pump(session_a, session_b, *pipe);
 
   EXPECT_EQ(read_status, Status::kSuccess);
+  EXPECT_EQ(resp_status, Status::kSuccess);
   EXPECT_EQ(dst, src);
-  EXPECT_EQ(outgoing_b_.Check(kHandle), Status::kSuccess);
 }
 
 TEST_F(TcpChannelSessionTest, FailureHeaderFailsInitiatorReadAndRecordsError) {
@@ -817,39 +812,90 @@ TEST_F(TcpChannelSessionTest, FailureHeaderFailsInitiatorReadAndRecordsError) {
   // Leave `resolve_dst_b_` empty so responder rejects the read and sends
   // `FailureHeader`.
   TcpChannelSession session_a(std::make_unique<FakeStreamChannel>(pipe, true),
-                              peer_b_, queue_a_, outgoing_a_, incoming_a_,
-                              metrics_a_, tracer_a_, /*worker_id=*/0);
+                              peer_b_, queue_a_, tracker_a_, metrics_a_,
+                              tracer_a_, /*worker_id=*/0);
   TcpChannelSession session_b(std::make_unique<FakeStreamChannel>(pipe, false),
-                              peer_a_, queue_b_, outgoing_b_, incoming_b_,
-                              metrics_b_, tracer_b_, /*worker_id=*/0);
+                              peer_a_, queue_b_, tracker_b_, metrics_b_,
+                              tracer_b_, /*worker_id=*/0);
 
   Status read_status = Status::kInProgress;
-  const Handle kHandle(202);
-  std::vector<RequestInfo> local_infos = {RequestInfo{
+  std::vector<Request> read_reqs = {
+      {.op = Op::kRead, .laddr = dst.data(), .len = dst.size()}};
+  std::vector<RequestInfo> req_infos = {RequestInfo{
       .reqid = ReqId(1),
       .nchunks = 1,
-      .raddr = addr_t(reinterpret_cast<uintptr_t>(dst.data())),
+      .raddr = addr_t(0),
       .total_len = dst.size(),
       .op = Op::kRead,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
-  ASSERT_TRUE(incoming_a_.Add(
-      kHandle, /*start_mono_us=*/1, [&](Status s) { read_status = s; }, {}));
-  ASSERT_TRUE(incoming_a_.AddInitiatorReqs(kHandle, local_infos, peer_b_));
+  auto state = tracker_a_.AddInitiator(
+      peer_b_, read_reqs, req_infos, [&](Status s) { read_status = s; },
+      /*start_mono_us=*/1, TraceContext{});
+  ASSERT_TRUE(state.ok());
+  const Handle handle = (*state)->handle;
 
   auto read_post = std::make_shared<QueuedPost>();
-  read_post->post.handle = kHandle;
-  read_post->post.requests.push_back(
-      Request{.op = Op::kRead, .laddr = dst.data(), .len = dst.size()});
-  read_post->req_infos = local_infos;
-  read_post->req_infos[0].raddr = addr_t(0);
+  read_post->post.handle = handle;
+  read_post->post.requests = std::move(read_reqs);
+  read_post->req_infos = std::move(req_infos);
   read_post->control_only = true;
   read_post->post_info.resize(
       HeaderUtil::PostInfoFrameSize(read_post->req_infos.size()).value());
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
-      kHandle, peer_a_, read_post->post.metadata, read_post->req_infos,
+      handle, peer_a_, read_post->post.metadata, read_post->req_infos,
       absl::MakeSpan(read_post->post_info)));
+  read_post->AdoptState(tracker_a_, std::move(*state));
   queue_a_.Enqueue(std::move(read_post));
+
+  Pump(session_a, session_b, *pipe);
+
+  EXPECT_EQ(read_status, Status::kFailure);
+  EXPECT_EQ(metrics_a_.read.errors.Value(), 1);
+}
+
+TEST_F(TcpChannelSessionTest, ResponderReadChunkMismatchSendsFailureHeader) {
+  std::vector<Byte> src(256, 0x33);
+  std::vector<Byte> dst(256, 0);
+  resolve_dst_b_ = absl::MakeSpan(src);
+  auto pipe = std::make_shared<Pipe>();
+
+  TcpChannelSession session_a(std::make_unique<FakeStreamChannel>(pipe, true),
+                              peer_b_, queue_a_, tracker_a_, metrics_a_,
+                              tracer_a_, /*worker_id=*/0);
+  TcpChannelSession session_b(std::make_unique<FakeStreamChannel>(pipe, false),
+                              peer_a_, queue_b_, tracker_b_, metrics_b_,
+                              tracer_b_, /*worker_id=*/0);
+
+  // Register a valid initiator read on A, then send a malformed PostInfo with
+  // a mismatched chunk count (3 instead of 1) to B.
+  Status read_status = Status::kInProgress;
+  std::vector<Request> read_reqs = {
+      {.op = Op::kRead, .laddr = dst.data(), .len = dst.size()}};
+  std::vector<RequestInfo> valid_infos = {RequestInfo{
+      .reqid = ReqId(1),
+      .nchunks = 1,
+      .raddr = addr_t(0),
+      .total_len = dst.size(),
+      .op = Op::kRead,
+      .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+  }};
+  auto state = tracker_a_.AddInitiator(
+      peer_b_, read_reqs, valid_infos, [&](Status s) { read_status = s; },
+      /*start_mono_us=*/1, TraceContext{});
+  ASSERT_TRUE(state.ok());
+  const Handle handle = (*state)->handle;
+
+  std::vector<RequestInfo> bad_infos = valid_infos;
+  bad_infos[0].nchunks = 3;
+  std::vector<Byte> wire(
+      HeaderUtil::PostInfoFrameSize(bad_infos.size()).value());
+  ASSERT_TRUE(HeaderUtil::SerializePostInfo(handle, peer_a_, Metadata{},
+                                            bad_infos, absl::MakeSpan(wire)));
+  pipe->a_to_b.insert(pipe->a_to_b.end(), wire.begin(), wire.end());
+
+  // Release the initiator TX pin since we injected the wire frame directly.
+  tracker_a_.Unpin(**state);
 
   Pump(session_a, session_b, *pipe);
 
@@ -860,25 +906,27 @@ TEST_F(TcpChannelSessionTest, FailureHeaderFailsInitiatorReadAndRecordsError) {
 TEST_F(TcpChannelSessionTest,
        FailureHeaderFromUnrelatedPeerDoesNotFailWriteOrRead) {
   std::vector<Byte> buf(256, 0);
-  Status write_status = Status::kInProgress;
-  Status read_status = Status::kInProgress;
-  const Handle kWriteHandle(210);
-  const Handle kReadHandle(211);
+  auto write_qp = RegisterAndMakePost(tracker_a_, buf.data(), buf.data(),
+                                      buf.size(), /*on_complete=*/nullptr);
+  const Handle write_handle = write_qp->post.handle;
+  write_qp.reset();  // Release TX pin so Poll checks failure state directly.
 
-  RegisterAndMakePost(outgoing_a_, kWriteHandle, buf.data(), buf.data(),
-                      buf.size(), [&](Status s) { write_status = s; });
+  const std::vector<Request> read_reqs = {
+      {.op = Op::kRead, .laddr = buf.data(), .len = buf.size()}};
   const std::vector<RequestInfo> read_infos = {RequestInfo{
       .reqid = ReqId(1),
       .nchunks = 1,
-      .raddr = addr_t(reinterpret_cast<uintptr_t>(buf.data())),
+      .raddr = addr_t(0),
       .total_len = buf.size(),
       .op = Op::kRead,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
-  ASSERT_TRUE(incoming_a_.Add(
-      kReadHandle, /*start_mono_us=*/1, [&](Status s) { read_status = s; },
-      {}));
-  ASSERT_TRUE(incoming_a_.AddInitiatorReqs(kReadHandle, read_infos, peer_b_));
+  auto read_state = tracker_a_.AddInitiator(
+      peer_b_, read_reqs, read_infos, /*on_complete=*/nullptr,
+      /*start_mono_us=*/1, TraceContext{});
+  ASSERT_TRUE(read_state.ok());
+  const Handle read_handle = (*read_state)->handle;
+  tracker_a_.Unpin(**read_state);
 
   // Connect a session for an unrelated peer and inject FailureHeaders targeting
   // peer_b_'s write and read handles.
@@ -886,9 +934,9 @@ TEST_F(TcpChannelSessionTest,
   auto pipe = std::make_shared<Pipe>();
   PeerWorkQueue queue_c;
   TcpChannelSession session_c(std::make_unique<FakeStreamChannel>(pipe, true),
-                              peer_c, queue_c, outgoing_a_, incoming_a_,
-                              metrics_a_, tracer_a_, /*worker_id=*/0);
-  for (Handle target : {kWriteHandle, kReadHandle}) {
+                              peer_c, queue_c, tracker_a_, metrics_a_,
+                              tracer_a_, /*worker_id=*/0);
+  for (Handle target : {write_handle, read_handle}) {
     FailureHeader failure = {};
     failure.opcode = Opcode::kFailure;
     failure.handle = target;
@@ -899,10 +947,9 @@ TEST_F(TcpChannelSessionTest,
 
   bool has_more = false;
   ASSERT_TRUE(session_c.DriveRx(has_more));
-  EXPECT_EQ(write_status, Status::kInProgress);
-  EXPECT_EQ(read_status, Status::kInProgress);
-  EXPECT_EQ(outgoing_a_.Check(kWriteHandle), Status::kInProgress);
-  EXPECT_EQ(incoming_a_.Check(kReadHandle), Status::kInProgress);
+  EXPECT_THAT(tracker_a_.Poll(write_handle),
+              IsOkAndHolds(Status::kInProgress));
+  EXPECT_THAT(tracker_a_.Poll(read_handle), IsOkAndHolds(Status::kInProgress));
   EXPECT_EQ(metrics_a_.write.errors.Value(), 0);
   EXPECT_EQ(metrics_a_.read.errors.Value(), 0);
 }
