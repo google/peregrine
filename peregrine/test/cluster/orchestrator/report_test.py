@@ -141,6 +141,99 @@ class ReportTest(absltest.TestCase):
     self.assertEqual(agg["resources"]["sender_max_rss_bytes"], 0)
     self.assertEqual(agg["resources"]["receiver_max_open_fds"], 0)
     self.assertNotIn("Final Resources", report.format_summary_table(agg))
+    self.assertNotIn("Init Time", report.format_summary_table(agg))
+
+  def test_timing_and_check_cluster_results(self):
+    agg = report.aggregate_cluster_results(
+        config_summary={"num_client_nodes": 1, "num_server_nodes": 1},
+        sender_workload_snapshots=[{
+            "cpu": {"wall_ms": 40.0},
+            "transport": {
+                "write": {
+                    "bytes": 100,
+                    "errors": 0,
+                    "e2e_latency_us": {"sum": 1000, "count": 10},
+                },
+                "read": {"bytes": 0, "errors": 0},
+                "tcp_connect_failures": 0,
+            },
+        }],
+        sender_final_snapshots=[{
+            "resources": {
+                "rss_bytes": 50,
+                "peak_rss_bytes": 100,
+                "open_fds": 20,
+                "num_threads": 4,
+            },
+            "transport": {
+                "write": {
+                    "bytes": 100,
+                    "errors": 0,
+                    "e2e_latency_us": {"sum": 1000, "count": 10},
+                },
+                "read": {"bytes": 0, "errors": 0},
+                "tcp_connect_failures": 0,
+            },
+        }],
+        receiver_final_snapshots=[{
+            "resources": {
+                "rss_bytes": 40,
+                "peak_rss_bytes": 80,
+                "open_fds": 15,
+                "num_threads": 3,
+            },
+            "transport": {
+                "write": {"bytes": 0, "errors": 0},
+                "read": {"bytes": 0, "errors": 0},
+                "tcp_connect_failures": 0,
+            },
+        }],
+        timing={"init_ms": 120.5},
+    )
+    self.assertIn(
+        "Init Time         : 120.5 ms",
+        report.format_summary_table(agg),
+    )
+
+    # All bounds satisfied.
+    self.assertEqual(
+        report.check_cluster_results(
+            agg,
+            report.ScaleThresholds(
+                min_completed_xfers=10,
+                max_init_ms=200.0,
+                max_elapsed_ms=100.0,
+                max_peak_rss_bytes=200,
+                max_open_fds=30,
+                max_num_threads=8,
+            ),
+        ),
+        [],
+    )
+
+    # Violate every bound.
+    agg["latency"]["errors"] = 1
+    agg["sender_transport"]["tcp_connect_failures"] = 2
+    violations = report.check_cluster_results(
+        agg,
+        report.ScaleThresholds(
+            min_completed_xfers=20,
+            max_init_ms=50.0,
+            max_elapsed_ms=10.0,
+            max_peak_rss_bytes=90,
+            max_open_fds=18,
+            max_num_threads=3,
+        ),
+    )
+    joined = "\n".join(violations)
+    self.assertIn("transfer errors=1", joined)
+    self.assertIn("tcp_connect_failures=2", joined)
+    self.assertIn("completed xfers=10", joined)
+    self.assertIn("init_ms=120.5", joined)
+    self.assertIn("elapsed_ms=40.0", joined)
+    self.assertIn("client peak_rss_bytes=100", joined)
+    self.assertIn("client open_fds=20", joined)
+    self.assertIn("client num_threads=4", joined)
 
 
 if __name__ == "__main__":

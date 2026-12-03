@@ -1,6 +1,7 @@
 """Multi-node JSON metrics parser and summary report generator."""
 
 from collections.abc import Mapping, Sequence
+import dataclasses
 import json
 from typing import Any
 
@@ -185,6 +186,7 @@ def aggregate_cluster_results(
     sender_workload_snapshots: Sequence[Mapping[str, Any]],
     sender_final_snapshots: Sequence[Mapping[str, Any]],
     receiver_final_snapshots: Sequence[Mapping[str, Any]],
+    timing: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
   """Aggregates final metrics across all sender (client) and receiver (server) nodes."""
   active_snaps = (
@@ -224,7 +226,7 @@ def aggregate_cluster_results(
       ),
   }
 
-  return {
+  result: dict[str, Any] = {
       "config": dict(config_summary),
       "latency": _aggregate_latency(active_snaps, sender_transport),
       "cpu": {
@@ -235,6 +237,104 @@ def aggregate_cluster_results(
       "sender_transport": sender_transport,
       "receiver_transport": merge_transport_dicts(receiver_final_snapshots),
   }
+  if timing:
+    result["timing"] = {k: float(v) for k, v in timing.items()}
+  return result
+
+
+@dataclasses.dataclass(frozen=True)
+class ScaleThresholds:
+  """Optional pass/fail bounds for cluster scale and soak test verification."""
+
+  max_errors: int = 0
+  max_tcp_connect_failures: int = 0
+  min_completed_xfers: int | None = None
+  max_init_ms: float | None = None
+  max_elapsed_ms: float | None = None
+  max_peak_rss_bytes: int | None = None
+  max_open_fds: int | None = None
+  max_num_threads: int | None = None
+
+
+def check_cluster_results(
+    aggregated: Mapping[str, Any],
+    thresholds: ScaleThresholds = ScaleThresholds(),
+) -> list[str]:
+  """Returns threshold violation messages for `aggregated` (empty = pass)."""
+  violations: list[str] = []
+  lat = aggregated.get("latency", {})
+  st = aggregated.get("sender_transport", {})
+  rt = aggregated.get("receiver_transport", {})
+  res = aggregated.get("resources", {})
+  timing = aggregated.get("timing", {})
+
+  total_errors = int(lat.get("errors", 0))
+  rx_errors = int(rt.get("write", {}).get("errors", 0)) + int(
+      rt.get("read", {}).get("errors", 0)
+  )
+  if total_errors > thresholds.max_errors:
+    violations.append(
+        f"transfer errors={total_errors} exceeds max={thresholds.max_errors}"
+    )
+  if rx_errors > thresholds.max_errors:
+    violations.append(
+        f"receiver errors={rx_errors} exceeds max={thresholds.max_errors}"
+    )
+
+  tcp_failures = int(st.get("tcp_connect_failures", 0)) + int(
+      rt.get("tcp_connect_failures", 0)
+  )
+  if tcp_failures > thresholds.max_tcp_connect_failures:
+    violations.append(
+        f"tcp_connect_failures={tcp_failures} exceeds"
+        f" max={thresholds.max_tcp_connect_failures}"
+    )
+
+  if thresholds.min_completed_xfers is not None:
+    completed = int(lat.get("count", 0))
+    if completed < thresholds.min_completed_xfers:
+      violations.append(
+          f"completed xfers={completed} below"
+          f" min={thresholds.min_completed_xfers}"
+      )
+
+  if thresholds.max_init_ms is not None:
+    init_ms = float(timing.get("init_ms", 0.0))
+    if init_ms > thresholds.max_init_ms:
+      violations.append(
+          f"init_ms={init_ms:.1f} exceeds max={thresholds.max_init_ms:.1f}"
+      )
+
+  if thresholds.max_elapsed_ms is not None:
+    elapsed_ms = float(lat.get("elapsed_ms", 0.0))
+    if elapsed_ms > thresholds.max_elapsed_ms:
+      violations.append(
+          f"elapsed_ms={elapsed_ms:.1f} exceeds"
+          f" max={thresholds.max_elapsed_ms:.1f}"
+      )
+
+  for role, key_prefix in (("client", "sender"), ("server", "receiver")):
+    if thresholds.max_peak_rss_bytes is not None:
+      val = int(res.get(f"{key_prefix}_peak_rss_bytes", 0))
+      if val > thresholds.max_peak_rss_bytes:
+        violations.append(
+            f"{role} peak_rss_bytes={val} exceeds"
+            f" max={thresholds.max_peak_rss_bytes}"
+        )
+    if thresholds.max_open_fds is not None:
+      val = int(res.get(f"{key_prefix}_max_open_fds", 0))
+      if val > thresholds.max_open_fds:
+        violations.append(
+            f"{role} open_fds={val} exceeds max={thresholds.max_open_fds}"
+        )
+    if thresholds.max_num_threads is not None:
+      val = int(res.get(f"{key_prefix}_max_num_threads", 0))
+      if val > thresholds.max_num_threads:
+        violations.append(
+            f"{role} num_threads={val} exceeds max={thresholds.max_num_threads}"
+        )
+
+  return violations
 
 
 def format_summary_table(aggregated: Mapping[str, Any]) -> str:
@@ -272,6 +372,11 @@ def format_summary_table(aggregated: Mapping[str, Any]) -> str:
       f"Elapsed Time      : {lat.get('elapsed_ms', 0.0):.3f} ms",
       f"Transfer Rate     : {lat.get('transfers_per_sec', 0.0):.2f} xfers/s",
       f"Throughput        : {lat.get('throughput_gbps', 0.0):.4f} Gbps",
+  ]
+  timing = aggregated.get("timing", {})
+  if "init_ms" in timing:
+    lines.append(f"Init Time         : {float(timing['init_ms']):.1f} ms")
+  lines.extend([
       "-" * 76,
       "End-to-End Post() Completion Latency (ms):",
       (
@@ -302,7 +407,7 @@ def format_summary_table(aggregated: Mapping[str, Any]) -> str:
           f" errors={st.get('write', {}).get('errors', 0)},"
           f" tcp_connect_failures={st.get('tcp_connect_failures', 0)}"
       ),
-  ]
+  ])
   read_bytes = int(st.get("read", {}).get("bytes", 0))
   read_errors = int(st.get("read", {}).get("errors", 0))
   if read_bytes > 0 or read_errors > 0:
