@@ -36,10 +36,10 @@ constexpr uint32_t kChannelEvents = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
 
 }  // namespace
 
-Worker::Worker(const int id, const int32_t rail_id, const int cpu_id)
+Worker::Worker(const int id, const int32_t rail_id, std::vector<int> cpu_ids)
     : id_(id),
       rail_id_(rail_id),
-      cpu_id_(cpu_id),
+      cpu_ids_(std::move(cpu_ids)),
       wake_fd_(fd_t(::eventfd(/*initval=*/0, EFD_NONBLOCK | EFD_CLOEXEC))),
       poller_(Poller::Create()) {
   CHECK(poller_ != nullptr);
@@ -104,11 +104,12 @@ void Worker::signalWake() {
 }
 
 void Worker::run() {
-  if (cpu_id_ >= 0) {
-    if (const absl::Status status = PinCurrentThreadToCpu(cpu_id_);
+  if (!cpu_ids_.empty()) {
+    if (const absl::Status status = PinCurrentThreadToCpuSet(cpu_ids_);
         !status.ok()) {
       LOG(WARNING) << "worker #" << id_ << " rail " << rail_id_
-                   << " failed to pin to cpu " << cpu_id_ << ": " << status;
+                   << " failed to pin to " << cpu_ids_.size()
+                   << " cpus: " << status;
     }
   }
 

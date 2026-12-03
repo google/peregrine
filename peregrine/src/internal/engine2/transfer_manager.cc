@@ -11,6 +11,7 @@
 
 #include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -93,16 +94,23 @@ TransferManager::TransferManager(
           });
         }
       }) {
-  NumaCpuAssigner cpu_assigner;
+  // Pin workers to their rail's full NUMA-node CPU mask rather than 1:1 cores
+  // so we preserve NUMA locality while avoiding hard collisions with NIC IRQ
+  // cores and co-located Peregrine instances. Revisit excluding NIC IRQ CPUs
+  // from the mask if softirq wake-affine contention or migration jitter
+  // appears in profiles.
+  absl::flat_hash_map<int, std::vector<int>> numa_cpus;
   const std::vector<int32_t> rails = ActiveRailIds(self_);
   const size_t total_workers = std::max<size_t>(
       rails.size(), std::clamp(config_.num_conns_per_peer, 1, kMaxWorkers));
   workers_.reserve(total_workers);
   for (size_t i = 0; i < total_workers; ++i) {
     const int32_t rail_id = rails[i % rails.size()];
-    const int cpu_id = cpu_assigner.NextCpu(NumaNodeForRail(self_, rail_id));
+    const int numa_node = NumaNodeForRail(self_, rail_id);
+    auto [it, inserted] = numa_cpus.try_emplace(numa_node);
+    if (inserted) it->second = GetNumaCpus(numa_node);
     workers_.push_back(
-        std::make_unique<Worker>(static_cast<int>(i), rail_id, cpu_id));
+        std::make_unique<Worker>(static_cast<int>(i), rail_id, it->second));
     std::unique_ptr<RailWorkers>& pool = rail_workers_[rail_id];
     if (pool == nullptr) pool = std::make_unique<RailWorkers>();
     pool->workers.push_back(workers_.back().get());

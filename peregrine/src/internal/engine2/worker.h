@@ -16,7 +16,6 @@
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/engine2/tcp_channel_session.h"
 #include "peregrine/src/internal/event/poller.h"
-#include "peregrine/src/internal/lib/numa.h"
 #include "peregrine/src/util/macro.h"
 #include "peregrine/src/util/thread.h"
 
@@ -32,10 +31,10 @@ class Worker final {
   // close or registration failure. Not invoked during worker destruction.
   using OnChannelClosedFn = absl::AnyInvocable<void() &&>;
 
-  // Creates and starts a worker for a local rail. When a non-negative CPU core
-  // is specified, the worker thread pins itself to that core; otherwise it
-  // stays unpinned and inherits the process affinity.
-  Worker(int id, int32_t rail_id, int cpu_id = kUnpinnedCpu);
+  // Creates and starts a worker for a local rail. When `cpu_ids` is non-empty,
+  // the worker thread pins itself to that CPU affinity mask; otherwise it stays
+  // unpinned and inherits the process affinity.
+  Worker(int id, int32_t rail_id, std::vector<int> cpu_ids = {});
 
   DISALLOW_COPY(Worker);
   DISALLOW_MOVE(Worker);
@@ -100,7 +99,7 @@ class Worker final {
  private:
   const int id_;
   const int32_t rail_id_;
-  const int cpu_id_;
+  const std::vector<int> cpu_ids_;
   const fd_t wake_fd_;
 
   // Owned event loop and cross-thread wakeup state.

@@ -15,8 +15,21 @@
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
+#include "absl/types/span.h"
 
 namespace peregrine::internal {
+
+std::vector<int> GetAllowedCpus() {
+  cpu_set_t allowed;
+  CPU_ZERO(&allowed);
+  if (::sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return {};
+
+  std::vector<int> cpus;
+  for (int c = 0; c < CPU_SETSIZE; ++c) {
+    if (CPU_ISSET(c, &allowed)) cpus.push_back(c);
+  }
+  return cpus;
+}
 
 std::vector<int> GetNumaCpus(const int numa_node) {
   if (numa_node < 0) return {};
@@ -45,26 +58,40 @@ std::vector<int> GetNumaCpus(const int numa_node) {
                !absl::SimpleAtoi(token.substr(dash + 1), &end)) {
       continue;
     }
-    for (int c = std::max(0, start); c <= std::min(end, CPU_SETSIZE - 1); ++c) {
+    if (end < start || end < 0) continue;
+    const int lo = std::max(0, start);
+    const int hi = std::min(end, CPU_SETSIZE - 1);
+    for (int c = lo; c <= hi; ++c) {
       if (CPU_ISSET(c, &allowed)) cpus.push_back(c);
     }
   }
+  std::sort(cpus.begin(), cpus.end());
+  cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
   return cpus;
 }
 
 absl::Status PinCurrentThreadToCpu(const int cpu_id) {
   if (cpu_id < 0) return absl::OkStatus();
-  if (cpu_id >= CPU_SETSIZE) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("cpu_id out of range: ", cpu_id));
-  }
+  const int cpus[1] = {cpu_id};
+  return PinCurrentThreadToCpuSet(cpus);
+}
+
+absl::Status PinCurrentThreadToCpuSet(absl::Span<const int> cpus) {
+  if (cpus.empty()) return absl::OkStatus();
   cpu_set_t set;
   CPU_ZERO(&set);
-  CPU_SET(cpu_id, &set);
+  for (const int cpu_id : cpus) {
+    if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("cpu_id out of range: ", cpu_id));
+    }
+    CPU_SET(cpu_id, &set);
+  }
   const int err = ::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set);
   if (err != 0) {
     return absl::ErrnoToStatus(
-        err, absl::StrCat("pthread_setaffinity_np failed for cpu ", cpu_id));
+        err, absl::StrCat("pthread_setaffinity_np failed for ", cpus.size(),
+                          " cpus"));
   }
   return absl::OkStatus();
 }

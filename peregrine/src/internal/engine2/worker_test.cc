@@ -6,6 +6,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -231,16 +232,17 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   EXPECT_EQ(metrics_a.write.errors.Value(), 0);
 }
 
-TEST(WorkerTest, PinsWorkerThreadToConfiguredCpu) {
-  int target_cpu = -1;
+TEST(WorkerTest, PinsWorkerThreadToConfiguredCpuSet) {
+  std::vector<int> target_cpus;
   for (int node = 0; node < 64; ++node) {
     const std::vector<int> cpus = GetNumaCpus(node);
     if (!cpus.empty()) {
-      target_cpu = cpus.front();
+      target_cpus.push_back(cpus.front());
+      if (cpus.size() >= 2) target_cpus.push_back(cpus.back());
       break;
     }
   }
-  ASSERT_GE(target_cpu, 0);
+  ASSERT_FALSE(target_cpus.empty());
 
   int fds[2] = {-1, -1};
   ASSERT_EQ(
@@ -268,10 +270,10 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpu) {
   PeerWorkQueue queue_a;
   PeerWorkQueue queue_b;
 
-  // Sender worker pins to the chosen CPU; receiver worker exercises graceful
-  // fallback on an out-of-range CPU ID.
-  Worker worker_a(/*id=*/0, /*rail_id=*/0, target_cpu);
-  Worker worker_b(/*id=*/1, /*rail_id=*/0, /*cpu_id=*/65535);
+  // Sender worker pins to the chosen CPU set; receiver worker exercises
+  // graceful fallback on an out-of-range CPU ID.
+  Worker worker_a(/*id=*/0, /*rail_id=*/0, target_cpus);
+  Worker worker_b(/*id=*/1, /*rail_id=*/0, /*cpu_ids=*/{65535});
 
   worker_a.AddChannel(std::make_unique<TcpChannelSession>(
       std::make_unique<SocketPairChannel>(fds[0]),
@@ -305,13 +307,7 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpu) {
       [&](Status) {
         // Completion callback runs on the sender worker's epoll thread on ACK.
         running_cpu = ::sched_getcpu();
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        if (::sched_getaffinity(0, sizeof(set), &set) == 0) {
-          for (int c = 0; c < CPU_SETSIZE; ++c) {
-            if (CPU_ISSET(c, &set)) worker_cpus.push_back(c);
-          }
-        }
+        worker_cpus = GetAllowedCpus();
         done.Notify();
       },
       /*start_mono_us=*/0, TraceContext{});
@@ -332,8 +328,9 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpu) {
 
   ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));
   EXPECT_EQ(dst, src);
-  EXPECT_EQ(running_cpu, target_cpu);
-  EXPECT_EQ(worker_cpus, std::vector<int>{target_cpu});
+  EXPECT_TRUE(
+      std::binary_search(target_cpus.begin(), target_cpus.end(), running_cpu));
+  EXPECT_EQ(worker_cpus, target_cpus);
 }
 
 TEST(WorkerTest, InvokesOnChannelClosedWhenPeerDisconnects) {
