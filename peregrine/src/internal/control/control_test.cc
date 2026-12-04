@@ -126,15 +126,40 @@ TEST_F(ControlTest, GetPeerHostInfoFailure) {
   EXPECT_EQ(unreachable_or.status().code(), kUnavailable);
 }
 
-TEST_F(ControlTest, StartFailsOnNonLocalAddress) {
+TEST_F(ControlTest, CreateFailsOnNonLocalAddress) {
   // 192.0.2.1 (TEST-NET-1) is not assigned to any local interface.
   HostInfo self = {
       .control_plane_listener = Endpoint::Create("192.0.2.1:0"),
       .data_plane_listeners = {NicInfo::Create("lo/ip/127.0.0.1:20001")},
   };
-  auto ctrl = Control::Create(config_, self, creds_a_);
-  ASSERT_NE(ctrl, nullptr);
-  EXPECT_FALSE(ctrl->Start());
+  EXPECT_EQ(Control::Create(config_, self, creds_a_), nullptr);
+}
+
+TEST_F(ControlTest, CreateBindsPortAndRejectsRpcsUntilStart) {
+  HostInfo server_host = {
+      .control_plane_listener = Endpoint::Create("127.0.0.1:0"),
+      .data_plane_listeners = {NicInfo::Create("lo/ip/127.0.0.1:20001")},
+  };
+  auto server = Control::Create(config_, server_host, creds_a_);
+  ASSERT_NE(server, nullptr);
+  EXPECT_GT(server_host.control_plane_listener.Port(), 0);
+
+  HostInfo client_host = {
+      .control_plane_listener = Endpoint::Create("127.0.0.1:0"),
+      .data_plane_listeners = {NicInfo::Create("lo/ip/127.0.0.1:20002")},
+  };
+  auto client = Control::Create(config_, client_host, creds_b_);
+  ASSERT_NE(client, nullptr);
+
+  // Before Start(), incoming RPCs must be rejected with UNAVAILABLE.
+  auto before = client->GetPeerHostInfo(server_host.control_plane_listener);
+  EXPECT_FALSE(before.ok());
+  EXPECT_EQ(before.status().code(), kUnavailable);
+
+  ASSERT_TRUE(server->Start());
+  auto after = client->GetPeerHostInfo(server_host.control_plane_listener);
+  ASSERT_TRUE(after.ok()) << after.status();
+  EXPECT_EQ(*after, server_host);
 }
 
 TEST_F(ControlTest, ExchangePspTokensSuccess) {

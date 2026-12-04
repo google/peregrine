@@ -19,16 +19,16 @@ inline constexpr bool kPeerHostInfoLookupRunsOnSetupThread = true;
 // Assumptions about the local host info.
 // ---------------------------------------------------------------------------
 //
-// Startup populates the local `HostInfo` in two steps:
-//  1. `Engine::Create()` fills in `data_plane_listeners`.
-//  2. The control plane starts and fills in `control_plane_listener` (its
-//     port).
+// Startup populates the local `HostInfo` before the data plane starts:
+//  1. `Control::Create()` binds the gRPC server and fills in
+//     `control_plane_listener` (its bound port), while rejecting RPCs until
+//     `Control::Start()`.
+//  2. `Engine::Create()` fills in `data_plane_listeners` and NIC inventories.
+//  3. `Control::Start()` enables serving RPCs once `HostInfo` is valid.
 //
-// After the control plane starts, `HostInfo` is immutable for the rest of the
-// engine's lifetime. Engine components therefore avoid reading
-// `control_plane_listener` during `Create()`/`Start()` and only read it during
-// channel handshakes (which happen after the control plane is up), so no lock
-// is needed to read it from background threads.
+// Consequently, `control_plane_listener` is already immutable before `Engine`
+// starts any background thread, and all of `HostInfo` is read-only for the rest
+// of the engine's lifetime without locking.
 inline constexpr bool kLocalIdentityIsReadOnlyAfterControlPlaneStarts = true;
 
 // Assumptions about channel manager callbacks and threading.

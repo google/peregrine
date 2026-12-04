@@ -34,7 +34,6 @@ using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
-using ::testing::UnorderedElementsAre;
 
 DataHeader MakeDataHeader(Handle handle, ReqId reqid, uint32_t index,
                           uint64_t byte_offset, uint32_t len) {

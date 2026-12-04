@@ -26,7 +26,7 @@ TEST(RdmaManagerTest, ReturnsNullWhenTransportTypeIsNotRdma) {
   config.transport_type = TransportType::kTcp;
 
   HostInfo self;
-  self.control_plane_listener = Endpoint::Create("127.0.0.1:10000");
+  self.control_plane_listener = Endpoint::Create("127.0.0.1:0");
   SecurityCredentials creds;
   auto control = Control::Create(config, self, creds);
   ASSERT_THAT(control, NotNull());
@@ -47,7 +47,7 @@ TEST(RdmaManagerTest, CreateAndRegisterMemoryWithRdmaTransport) {
   config.transport_type = TransportType::kRdma;
 
   HostInfo self;
-  self.control_plane_listener = Endpoint::Create("127.0.0.1:10001");
+  self.control_plane_listener = Endpoint::Create("127.0.0.1:0");
   SecurityCredentials creds;
   auto control = Control::Create(config, self, creds);
   ASSERT_THAT(control, NotNull());

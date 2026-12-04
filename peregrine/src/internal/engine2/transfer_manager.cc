@@ -1,6 +1,5 @@
 #include "peregrine/src/internal/engine2/transfer_manager.h"
 
-#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>

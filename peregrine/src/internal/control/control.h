@@ -47,7 +47,9 @@ class Control final {
   using RdmaConnHandler = absl::AnyInvocable<absl::Status(
       const proto::RdmaConnReq&, proto::RdmaConnResp*) const>;
 
-  // Creates a control plane instance.
+  // Creates a control plane instance, binding the gRPC server and filling in
+  // the kernel-assigned port if `self.control_plane_listener` port is 0.
+  // Incoming RPCs are rejected until `Start()` is called.
   static std::unique_ptr<Control> Create(const Config& config,
                                          HostInfo& self,
                                          SecurityCredentials creds);
@@ -59,8 +61,7 @@ class Control final {
   // Destructor.
   ~Control();
 
-  // Starts the gRPC server and begins serving requests. Fills in the
-  // kernel-assigned port if endpoint port is 0.
+  // Begins serving incoming control-plane RPC requests once `self` is valid.
   bool Start();
 
   // Sets the callback handler for incoming psp token exchange requests.

@@ -65,7 +65,7 @@ std::unique_ptr<TransportImpl> TransportImpl::Create(
     return nullptr;
   }
 
-  // Start serving control-plane RPCs, which fills in the bound control port.
+  // Start serving control-plane RPCs once data-plane listeners are populated.
   if ABSL_PREDICT_FALSE (!t->control_->Start()) {
     LOG(ERROR) << "failed to start control plane for " << t->self_;
     return nullptr;

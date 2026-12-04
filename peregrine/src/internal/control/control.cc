@@ -33,7 +33,7 @@ std::unique_ptr<Control> Control::Create(const Config& config,
                                          HostInfo& self,
                                          SecurityCredentials creds) {
   static_assert(assumptions::kHostInfoDependsOnControlAndDataPlanes);
-  const Endpoint& e = self.control_plane_listener;
+  Endpoint& e = self.control_plane_listener;
   if ABSL_PREDICT_FALSE (e.HasZeroIpAddr()) {
     LOG(ERROR) << "invalid control plane listener " << e;
     return nullptr;
@@ -42,31 +42,36 @@ std::unique_ptr<Control> Control::Create(const Config& config,
     LOG(ERROR) << "invalid security credentials";
     return nullptr;
   }
-  return absl::WrapUnique(new Control(config, self, creds));
+
+  auto control = absl::WrapUnique(new Control(config, self, creds));
+  auto handler = [ctrl = control.get()](const proto::ReqMsg& req,
+                                        proto::RespMsg* resp) {
+    return ctrl->handleAllRequest(req, resp);
+  };
+  auto server = GrpcServer::Create(e, control->server_creds_,
+                                   std::move(handler));
+  if ABSL_PREDICT_FALSE (!server.ok()) {
+    LOG(ERROR) << "failed to create grpc server @ " << e << ": "
+               << server.status();
+    return nullptr;
+  }
+  control->grpc_server_ = std::move(server).value();
+  e.SetPort(static_cast<port_t>(control->grpc_server_->Port()));
+  DCHECK(control->invariant());
+  return control;
 }
 
 bool Control::Start() {
-  if (grpc_server_ != nullptr) return true;
+  if (isServing()) return true;
 
-  Endpoint& e = self_.control_plane_listener;
-  DCHECK(!e.HasZeroIpAddr());
-  auto handler = [this](const proto::ReqMsg& req, proto::RespMsg* resp) {
-    return this->handleAllRequest(req, resp);
-  };
-  if (auto server = GrpcServer::Create(e, server_creds_, std::move(handler));
-      !server.ok()) {
-    LOG(ERROR) << "failed to create grpc server @ " << e << ": "
-               << server.status();
+  DCHECK(invariant());
+  if ABSL_PREDICT_FALSE (!self_.IsValid()) {
+    LOG(ERROR) << "cannot start control with invalid host info: " << self_;
     return false;
-  } else {
-    grpc_server_ = std::move(server).value();
-    e.SetPort(static_cast<port_t>(grpc_server_->Port()));
-    DCHECK(invariant());
-    DCHECK(self_.IsValid());
-    serving_.Notify();
-    LOG(INFO) << "control started @ " << e;
-    return true;
   }
+  serving_.Notify();
+  LOG(INFO) << "control started @ " << self_.control_plane_listener;
+  return true;
 }
 
 Control::~Control() {
