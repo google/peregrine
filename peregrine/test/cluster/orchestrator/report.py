@@ -3,6 +3,7 @@
 from collections.abc import Mapping, Sequence
 import dataclasses
 import json
+import statistics
 from typing import Any
 
 NODE_READY_PREFIX = "PEREGRINE_NODE_READY "
@@ -334,6 +335,105 @@ def check_cluster_results(
             f"{role} num_threads={val} exceeds max={thresholds.max_num_threads}"
         )
 
+  return violations
+
+
+def resource_sample(snap: Mapping[str, Any]) -> dict[str, Any]:
+  """Reduces a node metrics snapshot to the fields used to check for growth."""
+  res = snap.get("resources", {})
+  return {
+      "elapsed_ms": float(snap.get("cpu", {}).get("wall_ms", 0.0)),
+      "rss_bytes": int(res.get("rss_bytes", 0)),
+      "open_fds": int(res.get("open_fds", 0)),
+      "num_threads": int(res.get("num_threads", 0)),
+  }
+
+
+@dataclasses.dataclass(frozen=True)
+class GrowthThresholds:
+  """Per-node limits on resource growth over a run, after a warm-up period.
+
+  Growth is the median of the last quarter of a node's post-warm-up samples
+  minus the median of the first quarter. A limit set to None is not checked.
+  """
+
+  # Leading share of the run, by elapsed time, that is ignored.
+  warmup_fraction: float = 0.25
+  # Fewest post-warm-up samples a node needs for its growth to be judged.
+  min_samples: int = 8
+  # Largest allowed RSS growth, as a fraction of the post-warm-up baseline.
+  max_rss_growth_fraction: float | None = 0.10
+  max_open_fds_growth: int | None = 16
+  max_num_threads_growth: int | None = 16
+
+
+def _median_growth(
+    steady: Sequence[Mapping[str, Any]], key: str
+) -> tuple[float, float]:
+  """Returns (baseline, growth) of `key` between the first and last quarter."""
+  quarter = max(1, len(steady) // 4)
+  baseline = statistics.median(s[key] for s in steady[:quarter])
+  final = statistics.median(s[key] for s in steady[-quarter:])
+  return baseline, final - baseline
+
+
+def check_resource_growth(
+    samples: Mapping[str, Sequence[Mapping[str, Any]]],
+    thresholds: GrowthThresholds = GrowthThresholds(),
+) -> list[str]:
+  """Returns violations for nodes whose resource use grew during the run.
+
+  Args:
+    samples: Periodic `resource_sample()` records in time order, keyed by node
+      label.
+    thresholds: Growth limits to apply to every node.
+
+  Returns:
+    One message per violated limit. Missing data is reported as a violation
+    too, so that it cannot pass: no nodes at all, a node with too few samples
+    to judge, or a node without memory readings.
+  """
+  if not samples:
+    return ["no resource samples were recorded"]
+  min_samples = max(1, thresholds.min_samples)
+  violations: list[str] = []
+  for label, series in samples.items():
+    end_ms = max((s["elapsed_ms"] for s in series), default=0.0)
+    steady = [
+        s
+        for s in series
+        if s["elapsed_ms"] >= thresholds.warmup_fraction * end_ms
+    ]
+    if len(steady) < min_samples:
+      violations.append(
+          f"{label}: {len(steady)} samples after warm-up, need at least"
+          f" {min_samples} to check growth"
+      )
+      continue
+    if not all(s["rss_bytes"] > 0 for s in steady):
+      violations.append(f"{label}: samples are missing memory readings")
+      continue
+
+    if thresholds.max_rss_growth_fraction is not None:
+      baseline, grown = _median_growth(steady, "rss_bytes")
+      limit = thresholds.max_rss_growth_fraction * baseline
+      if grown > limit:
+        violations.append(
+            f"{label}: rss_bytes grew by {grown:.0f} from {baseline:.0f},"
+            f" exceeds max growth={limit:.0f}"
+        )
+    for key, limit in (
+        ("open_fds", thresholds.max_open_fds_growth),
+        ("num_threads", thresholds.max_num_threads_growth),
+    ):
+      if limit is None:
+        continue
+      baseline, grown = _median_growth(steady, key)
+      if grown > limit:
+        violations.append(
+            f"{label}: {key} grew by {grown:.0f} from {baseline:.0f},"
+            f" exceeds max growth={limit}"
+        )
   return violations
 
 

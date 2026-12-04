@@ -66,6 +66,9 @@ struct NodeConfig {
   TrafficPattern traffic_pattern = TrafficPattern::kAllToAll;
   bool exclude_self = false;
   uint32_t num_xfers = 1;
+  // When positive, each stream keeps issuing transfers until this much time
+  // has passed since the workload started, and `num_xfers` is ignored.
+  absl::Duration duration = absl::ZeroDuration();
   bool share_buffer = true;
   std::string cpu_affinity;
   absl::Duration metrics_interval = absl::Seconds(1);

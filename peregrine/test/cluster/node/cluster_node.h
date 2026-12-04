@@ -1,6 +1,7 @@
 #ifndef PEREGRINE_TEST_CLUSTER_NODE_CLUSTER_NODE_H_
 #define PEREGRINE_TEST_CLUSTER_NODE_CLUSTER_NODE_H_
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -77,6 +78,7 @@ class ClusterNode {
   std::vector<std::string> local_endpoints_;
   std::vector<PeerTarget> local_targets_;
   CpuTimer cpu_timer_;
+  std::atomic<uint64_t> rejected_posts_{0};
 };
 
 }  // namespace peregrine::cluster

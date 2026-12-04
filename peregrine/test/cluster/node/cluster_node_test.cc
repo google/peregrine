@@ -18,6 +18,7 @@
 #include "gtest/gtest.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "peregrine/src/util/thread.h"
 #include "peregrine/src/util/util.h"
@@ -337,6 +338,65 @@ TEST(ClusterNodeTest, StepwiseCreateRunWorkloadAndInMemoryTraces) {
   ASSERT_EQ(traces.size(), 3);
   EXPECT_EQ(traces[0].filename, "node_1_inst_0.json");
   EXPECT_THAT(traces[0].json, HasSubstr("TransportImpl::Post"));
+}
+
+TEST(ClusterNodeTest, DurationKeepsStreamsRunningUntilDeadline) {
+  const absl::Duration duration = absl::Seconds(1);
+  NodeConfig server_cfg{
+      .ip = "127.0.0.1",
+      .num_instances = 1,
+      .base_control_port = util::FindFreePort(AF_INET, /*tcp=*/true),
+      .workload_generator = std::make_shared<workloads::SerialFixedWrite>(16),
+      .metrics_interval = absl::ZeroDuration(),
+  };
+  NodeConfig client_cfg{
+      .ip = "127.0.0.1",
+      .num_instances = 2,
+      .node_index = 1,
+      .base_control_port = util::FindFreePort(AF_INET, /*tcp=*/true),
+      .workload_generator = std::make_shared<workloads::SerialFixedWrite>(16),
+      .num_xfers = 1,
+      .duration = duration,
+      .metrics_interval = absl::ZeroDuration(),
+  };
+
+  auto server_or = ClusterNode::Create(server_cfg);
+  ASSERT_TRUE(server_or.ok()) << server_or.status();
+  auto client_or = ClusterNode::Create(client_cfg);
+  ASSERT_TRUE(client_or.ok()) << client_or.status();
+
+  const absl::Time start = absl::Now();
+  const NodeMetricsSnapshot client_snap =
+      (*client_or)->RunWorkload((*server_or)->LocalTargets(), nullptr);
+
+  EXPECT_GE(absl::Now() - start, duration);
+  EXPECT_EQ(client_snap.transport.write.errors, 0);
+  // Two streams bound by `num_xfers = 1` would stop after 2 transfers.
+  EXPECT_GT(client_snap.transport.write.e2e_latency_us.Count(), 2);
+}
+
+TEST(ClusterNodeTest, TransferRejectedByTransportIsReportedAsError) {
+  NodeConfig client_cfg{
+      .ip = "127.0.0.1",
+      .num_instances = 1,
+      .base_control_port = util::FindFreePort(AF_INET, /*tcp=*/true),
+      .workload_generator = std::make_shared<workloads::SerialFixedWrite>(16),
+      .num_xfers = 3,
+      .metrics_interval = absl::ZeroDuration(),
+  };
+  auto client_or = ClusterNode::Create(client_cfg);
+  ASSERT_TRUE(client_or.ok()) << client_or.status();
+  // Post() rejects a peer that is not a valid "<ip>:<port>" endpoint.
+  const std::vector<PeerTarget> targets = {PeerTarget{
+      .endpoint = "not-an-endpoint",
+      .raddr = (*client_or)->LocalTargets()[0].raddr,
+  }};
+
+  const NodeMetricsSnapshot snap = (*client_or)->RunWorkload(targets, nullptr);
+
+  // The stream stops at the first rejected transfer.
+  EXPECT_EQ(snap.transport.write.errors, 1);
+  EXPECT_EQ(snap.transport.write.e2e_latency_us.Count(), 0);
 }
 
 }  // namespace

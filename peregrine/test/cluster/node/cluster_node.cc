@@ -1,6 +1,7 @@
 #include "peregrine/test/cluster/node/cluster_node.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -8,6 +9,7 @@
 #include <fstream>
 #include <ios>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>  // NOLINT(build/c++11)
@@ -20,6 +22,8 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "peregrine/src/api/transport.h"
 #include "peregrine/src/api/transport_types.h"
@@ -40,8 +44,15 @@ struct OutboundStream {
   std::string peer_endpoint;
   std::vector<Request> requests;
   uint32_t total_xfers = 1;
-  uint32_t completed_xfers = 0;
+  uint64_t completed_xfers = 0;
 };
+
+std::optional<absl::Time> WorkloadDeadline(const NodeConfig& config) {
+  if (config.duration <= absl::ZeroDuration()) {
+    return std::nullopt;
+  }
+  return absl::Now() + config.duration;
+}
 
 std::shared_ptr<const workloads::WorkloadGenerator> ResolveWorkload(
     const NodeConfig& config) {
@@ -101,7 +112,8 @@ std::vector<std::unique_ptr<OutboundStream>> BuildOutboundStreams(
 }
 
 void ExecuteOutboundStreams(
-    absl::Span<const std::unique_ptr<OutboundStream>> streams) {
+    absl::Span<const std::unique_ptr<OutboundStream>> streams,
+    std::optional<absl::Time> deadline, std::atomic<uint64_t>& rejected_posts) {
   if (streams.empty()) {
     return;
   }
@@ -130,16 +142,24 @@ void ExecuteOutboundStreams(
 
     auto handle_or = stream->instance->PostAsync(
         stream->peer_endpoint, stream->requests,
-        [stream, &mu, &ready_queue, &active_streams](Status s) {
+        [stream, deadline, &mu, &ready_queue, &active_streams](Status s) {
           absl::MutexLock lock(mu);
-          if (s == Status::kSuccess &&
-              ++stream->completed_xfers < stream->total_xfers) {
+          if (s != Status::kSuccess) {
+            --active_streams;
+            return;
+          }
+          ++stream->completed_xfers;
+          const bool has_more = deadline.has_value() ? absl::Now() < *deadline
+                                                     : stream->completed_xfers <
+                                                           stream->total_xfers;
+          if (has_more) {
             ready_queue.push_back(stream);
           } else {
             --active_streams;
           }
         });
     if (!handle_or.ok()) {
+      ++rejected_posts;
       absl::MutexLock lock(mu);
       --active_streams;
     }
@@ -236,6 +256,7 @@ NodeMetricsSnapshot ClusterNode::CaptureMetrics() const {
   for (const auto& inst : instances_) {
     MergeTransportMetrics(snap.transport, inst->GetTransportMetrics());
   }
+  snap.transport.write.errors += rejected_posts_.load();
   return snap;
 }
 
@@ -247,7 +268,7 @@ NodeMetricsSnapshot ClusterNode::RunWorkload(
     ScopedMetricsSampler sampler(
         config_.metrics_interval, [this] { return CaptureMetrics(); },
         std::move(on_sample));
-    ExecuteOutboundStreams(streams);
+    ExecuteOutboundStreams(streams, WorkloadDeadline(config_), rejected_posts_);
   }
   return CaptureMetrics();
 }
@@ -304,7 +325,8 @@ absl::Status ClusterNode::Run(const NodeConfig& config,
       });
 
   if (!streams.empty()) {
-    ExecuteOutboundStreams(streams);
+    ExecuteOutboundStreams(streams, WorkloadDeadline(config),
+                           node->rejected_posts_);
     channel.EmitWorkloadDone(node->CaptureMetrics());
   }
 
