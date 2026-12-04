@@ -10,7 +10,7 @@
 namespace peregrine::internal::engine2 {
 
 // Fixed chunk size used to slice requests into work items.
-inline constexpr size_t kChunkSize = 512 * 1024;
+inline constexpr size_t kChunkSize = 2 * 1024 * 1024;
 
 // A batch of requests to one peer, identified by `handle`.
 struct Post {

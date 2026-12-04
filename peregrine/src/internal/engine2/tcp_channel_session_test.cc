@@ -44,12 +44,14 @@ using ::testing::IsEmpty;
 
 // In-memory bidirectional byte pipe backing a pair of `FakeStreamChannel`s.
 struct Pipe {
+  static constexpr size_t kDefaultMaxIo = 2 * kChunkSize;
+
   std::deque<Byte> a_to_b;
   std::deque<Byte> b_to_a;
   size_t a_to_b_writes = 0;
   size_t b_to_a_writes = 0;
-  size_t max_write = 1024 * 1024;
-  size_t max_read = 1024 * 1024;
+  size_t max_write = kDefaultMaxIo;
+  size_t max_read = kDefaultMaxIo;
   bool fail_write = false;
   bool fail_read = false;
 };
@@ -124,9 +126,9 @@ void Pump(TcpChannelSession& a, TcpChannelSession& b, const Pipe& pipe) {
     ASSERT_TRUE(b.DriveRx(b_rx_more));
     ASSERT_TRUE(b.DriveTx(b_more));
     ASSERT_TRUE(a.DriveRx(a_rx_more));
-    if (!a_more && !b_more && !a_rx_more && !b_rx_more && pipe.a_to_b.empty() &&
-        pipe.b_to_a.empty() && !a.HasPendingControl() &&
-        !b.HasPendingControl()) {
+    if (!a_more && !b_more && !a_rx_more && !b_rx_more && !a.IsTxBlocked() &&
+        !b.IsTxBlocked() && pipe.a_to_b.empty() && pipe.b_to_a.empty() &&
+        !a.HasPendingControl() && !b.HasPendingControl()) {
       return;
     }
   }
@@ -609,7 +611,7 @@ TEST_F(TcpChannelSessionTest,
   EXPECT_EQ(pipe->b_to_a_writes, 1);
 
   // Send and receive 4 more chunks while the first control batch is blocked.
-  pipe->max_write = 1024 * 1024;
+  pipe->max_write = Pipe::kDefaultMaxIo;
   resolve_dst_b_ = absl::MakeSpan(dst2);
   queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src2.data(), dst2.data(),
                                        src2.size(),
@@ -724,7 +726,7 @@ TEST_F(TcpChannelSessionTest,
 
   // Once channel 2 finishes writing its chunk and releases the post, the
   // deferred failure callback fires.
-  pipe2->max_write = 1024 * 1024;
+  pipe2->max_write = Pipe::kDefaultMaxIo;
   sender2.ClearTxBlocked();
   ASSERT_TRUE(sender2.DriveTx(has_more));
   EXPECT_EQ(callbacks, 1);
