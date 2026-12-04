@@ -49,6 +49,12 @@ class PostTracker final {
     kInvalid,    // Missing request, out-of-bounds, or post already terminal.
   };
 
+  enum class ResponderStatus : uint8_t {
+    kUnknown = 0,  // Not registered and not recorded as failed.
+    kRegistered,   // Active responder post exists for `(peer, handle)`.
+    kFailed,       // Previously failed responder registration.
+  };
+
   using OnDone = absl::AnyInvocable<void(Status)>;
 
   // Per-post data shared between the tracker, queued TX posts, and active RX
@@ -115,6 +121,12 @@ class PostTracker final {
   // Returns NotFound if absent. Never inspects responder posts.
   absl::StatusOr<Status> Poll(Handle handle)
       ABSL_LOCKS_EXCLUDED(initiator_mu_);
+
+  // Returns whether `(peer, handle)` already has a registered or failed
+  // responder entry, allowing duplicate `PostInfo` frames on sibling channels
+  // to skip payload allocation, deserialization, and validation.
+  ResponderStatus LookupResponder(const PeerId& peer, Handle handle) const
+      ABSL_LOCKS_EXCLUDED(responder_mu_);
 
   // Validates and registers a responder post from an incoming PostInfo frame
   // (idempotent across channels). Resolves buffers and, on failure, notifies
@@ -197,13 +209,13 @@ class PostTracker final {
 
   // Locally initiated posts keyed by handle.
   // TODO: Shard by handle if lock contention appears in benchmarks.
-  absl::Mutex initiator_mu_;
+  mutable absl::Mutex initiator_mu_;
   absl::flat_hash_map<Handle, std::shared_ptr<PostState>> initiator_posts_
       ABSL_GUARDED_BY(initiator_mu_);
 
   // Peer-initiated posts keyed by (peer, handle).
   // TODO: Partition per peer if lock contention appears in benchmarks.
-  absl::Mutex responder_mu_;
+  mutable absl::Mutex responder_mu_;
   absl::flat_hash_map<ResponderKey, std::shared_ptr<PostState>> responder_posts_
       ABSL_GUARDED_BY(responder_mu_);
   // Bounded set deduplicating concurrent PostInfo frames after resolve failure.

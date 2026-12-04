@@ -615,5 +615,49 @@ TEST_F(PostTrackerTest,
   }
 }
 
+TEST_F(PostTrackerTest, LookupResponderTracksUnknownRegisteredAndFailed) {
+  std::vector<Byte> buf(256, 0);
+  bool allow_resolve = true;
+  PostTracker tracker(
+      metrics_, tracer_, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return allow_resolve ? absl::MakeSpan(buf) : absl::Span<Byte>();
+      });
+
+  const Handle ok_handle(101);
+  const Handle fail_handle(102);
+  EXPECT_EQ(tracker.LookupResponder(Endpoint(), ok_handle),
+            PostTracker::ResponderStatus::kUnknown);
+  EXPECT_EQ(tracker.LookupResponder(peer_a_, kInvalidHandle),
+            PostTracker::ResponderStatus::kUnknown);
+  EXPECT_EQ(tracker.LookupResponder(peer_a_, ok_handle),
+            PostTracker::ResponderStatus::kUnknown);
+
+  const std::vector<RequestInfo> infos = {
+      MakeReqInfo(ReqId(1), Op::kWrite, buf.size(), 1)};
+  ASSERT_TRUE(tracker.AddResponder(peer_a_, ok_handle, infos, {}, 0));
+  EXPECT_EQ(tracker.LookupResponder(peer_a_, ok_handle),
+            PostTracker::ResponderStatus::kRegistered);
+  EXPECT_EQ(tracker.LookupResponder(peer_b_, ok_handle),
+            PostTracker::ResponderStatus::kUnknown);
+
+  // Completing and evicting the post returns lookup to kUnknown.
+  std::shared_ptr<PostTracker::PostState> post;
+  Byte* dst = nullptr;
+  const DataHeader chunk =
+      MakeDataHeader(ok_handle, ReqId(1), 0, 0, buf.size());
+  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, chunk, &post, &dst),
+            PostTracker::ChunkState::kEmpty);
+  tracker.ReleaseRxChunk(chunk, post, /*success=*/true);
+  EXPECT_EQ(tracker.LookupResponder(peer_a_, ok_handle),
+            PostTracker::ResponderStatus::kUnknown);
+
+  // Resolve failure records kFailed.
+  allow_resolve = false;
+  EXPECT_FALSE(tracker.AddResponder(peer_a_, fail_handle, infos, {}, 0));
+  EXPECT_EQ(tracker.LookupResponder(peer_a_, fail_handle),
+            PostTracker::ResponderStatus::kFailed);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::engine2

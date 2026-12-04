@@ -954,5 +954,180 @@ TEST_F(TcpChannelSessionTest,
   EXPECT_EQ(metrics_a_.read.errors.Value(), 0);
 }
 
+TEST_F(TcpChannelSessionTest, DrainsDuplicatePostInfoWithoutDeserializing) {
+  // Use >64 KiB PostInfo (600 * 128 B = 76.8 KiB) so draining spans multiple
+  // scratch-buffer reads before the immediately following DataHeader.
+  constexpr size_t kNumReqs = 600;
+  constexpr size_t kReqLen = 64;
+  std::vector<Byte> src(kReqLen, 0xAB);
+  std::vector<Byte> dst(kReqLen, 0);
+  int resolve_calls = 0;
+
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        ++resolve_calls;
+        return absl::MakeSpan(dst);
+      });
+
+  const Handle handle(777);
+  std::vector<RequestInfo> infos;
+  infos.reserve(kNumReqs);
+  for (size_t i = 0; i < kNumReqs; ++i) {
+    infos.push_back(RequestInfo{
+        .reqid = ReqId(i + 1),
+        .nchunks = 1,
+        .raddr = addr_t(0),
+        .total_len = kReqLen,
+        .op = Op::kWrite,
+        .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+    });
+  }
+  ASSERT_TRUE(tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0));
+  EXPECT_EQ(resolve_calls, static_cast<int>(kNumReqs));
+
+  // Build a duplicate PostInfo frame whose payload is deliberately corrupted
+  // (0xFF) followed by a valid DataHeader + payload for req 1. Because
+  // `(peer_a_, handle)` is already registered, `onPostInfoHeader` must drain
+  // the payload without deserializing (no FailureHeader) and then receive data.
+  PostInfoHeader dup_hdr = {};
+  dup_hdr.opcode = Opcode::kPostInfo;
+  dup_hdr.handle = handle;
+  dup_hdr.len = static_cast<uint32_t>(kNumReqs * kSerializedRequestInfoSize);
+  dup_hdr.peer = peer_a_;
+  const std::string dup_hdr_wire = HeaderUtil::Serialize(dup_hdr);
+
+  DataHeader data_hdr = {};
+  data_hdr.opcode = Opcode::kData;
+  data_hdr.handle = handle;
+  data_hdr.len = kReqLen;
+  data_hdr.reqid = ReqId(1);
+  data_hdr.index = chunk_t(0);
+  data_hdr.byte_offset = 0;
+  const std::string data_hdr_wire = HeaderUtil::Serialize(data_hdr);
+
+  auto pipe = std::make_shared<Pipe>();
+  pipe->a_to_b.insert(pipe->a_to_b.end(), dup_hdr_wire.begin(),
+                      dup_hdr_wire.end());
+  pipe->a_to_b.insert(pipe->a_to_b.end(), dup_hdr.len, 0xFF);
+  pipe->a_to_b.insert(pipe->a_to_b.end(), data_hdr_wire.begin(),
+                      data_hdr_wire.end());
+  pipe->a_to_b.insert(pipe->a_to_b.end(), src.begin(), src.end());
+
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
+  bool has_more = false;
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  ASSERT_TRUE(receiver.DriveTx(has_more));
+
+  // Only the data ACK was sent (no FailureHeader), resolve_cb was not called
+  // again, and the data chunk following the drained PostInfo landed intact.
+  EXPECT_EQ(resolve_calls, static_cast<int>(kNumReqs));
+  EXPECT_EQ(dst, src);
+  ASSERT_EQ(pipe->b_to_a.size(), HeaderUtil::kSize);
+  const std::string ack_wire(pipe->b_to_a.begin(), pipe->b_to_a.end());
+  DataHeader ack = {};
+  ASSERT_TRUE(HeaderUtil::Deserialize(ack_wire, ack));
+  EXPECT_TRUE(ack.IsAck());
+  EXPECT_EQ(ack.handle, handle);
+  EXPECT_EQ(ack.reqid, ReqId(1));
+}
+
+TEST_F(TcpChannelSessionTest,
+       SkipsDeserializeWhenSiblingRegistersWhileReadingPostInfo) {
+  std::vector<Byte> dst(64, 0);
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst);
+      });
+
+  const Handle handle(888);
+  const std::vector<RequestInfo> infos = {RequestInfo{
+      .reqid = ReqId(1),
+      .nchunks = 1,
+      .raddr = addr_t(0),
+      .total_len = dst.size(),
+      .op = Op::kWrite,
+      .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+  }};
+
+  // Channel 2 reads the PostInfoHeader before channel 1 registers, so it
+  // enters ReadingPostInfo. Inject corrupt payload bytes so deserialization
+  // would fail if attempted.
+  PostInfoHeader hdr = {};
+  hdr.opcode = Opcode::kPostInfo;
+  hdr.handle = handle;
+  hdr.len = kSerializedRequestInfoSize;
+  hdr.peer = peer_a_;
+  const std::string hdr_wire = HeaderUtil::Serialize(hdr);
+
+  auto pipe = std::make_shared<Pipe>();
+  pipe->a_to_b.insert(pipe->a_to_b.end(), hdr_wire.begin(), hdr_wire.end());
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
+                             tracer_b_, /*worker_id=*/2);
+
+  bool has_more = false;
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+
+  // Sibling channel commits registration before channel 2 receives the payload.
+  ASSERT_TRUE(tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0));
+
+  pipe->a_to_b.insert(pipe->a_to_b.end(), hdr.len, 0xFF);
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  EXPECT_FALSE(receiver.HasPendingControl());
+}
+
+TEST_F(TcpChannelSessionTest, DrainsDuplicateFailedPostInfoAndSendsFailure) {
+  int recv_failures = 0;
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_,
+      [&](Status s, const Metadata&, absl::Span<const Metadata>) {
+        if (s == Status::kFailure) ++recv_failures;
+      },
+      [](const Metadata&, const Metadata&) -> absl::Span<Byte> { return {}; });
+
+  const Handle handle(999);
+  const std::vector<RequestInfo> infos = {RequestInfo{
+      .reqid = ReqId(1),
+      .nchunks = 1,
+      .raddr = addr_t(0),
+      .total_len = 64,
+      .op = Op::kWrite,
+      .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+  }};
+  ASSERT_FALSE(tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0));
+  EXPECT_EQ(recv_failures, 1);
+
+  PostInfoHeader hdr = {};
+  hdr.opcode = Opcode::kPostInfo;
+  hdr.handle = handle;
+  hdr.len = kSerializedRequestInfoSize;
+  hdr.peer = peer_a_;
+  const std::string hdr_wire = HeaderUtil::Serialize(hdr);
+
+  auto pipe = std::make_shared<Pipe>();
+  pipe->a_to_b.insert(pipe->a_to_b.end(), hdr_wire.begin(), hdr_wire.end());
+  pipe->a_to_b.insert(pipe->a_to_b.end(), hdr.len, 0xFF);
+
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
+                             tracer_b_, /*worker_id=*/3);
+  bool has_more = false;
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  ASSERT_TRUE(receiver.DriveTx(has_more));
+
+  // Failure callback fired only once, while sibling channel still gets a
+  // FailureHeader back.
+  EXPECT_EQ(recv_failures, 1);
+  ASSERT_EQ(pipe->b_to_a.size(), HeaderUtil::kSize);
+  const std::string failure_wire(pipe->b_to_a.begin(), pipe->b_to_a.end());
+  FailureHeader failure = {};
+  ASSERT_TRUE(HeaderUtil::Deserialize(failure_wire, failure));
+  EXPECT_EQ(failure.handle, handle);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::engine2

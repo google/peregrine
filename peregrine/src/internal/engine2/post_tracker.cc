@@ -318,6 +318,19 @@ absl::StatusOr<Status> PostTracker::Poll(const Handle handle) {
   return status;
 }
 
+PostTracker::ResponderStatus PostTracker::LookupResponder(
+    const PeerId& peer, const Handle handle) const {
+  if (ABSL_PREDICT_FALSE(!peer.HasNonzeroIpPort() ||
+                         handle == kInvalidHandle)) {
+    return ResponderStatus::kUnknown;
+  }
+  const ResponderKey key{peer, handle};
+  absl::ReaderMutexLock lock(responder_mu_);
+  if (responder_posts_.contains(key)) return ResponderStatus::kRegistered;
+  if (failed_responders_.contains(key)) return ResponderStatus::kFailed;
+  return ResponderStatus::kUnknown;
+}
+
 bool PostTracker::AddResponder(const PeerId& peer, const Handle handle,
                                const absl::Span<const RequestInfo> reqs,
                                const Metadata& metadata,
@@ -602,7 +615,7 @@ bool PostTracker::Fail(const PeerId& peer, const Handle handle,
 
 std::shared_ptr<PostTracker::PostState> PostTracker::findInitiator(
     const PeerId& peer, const Handle handle, const Op op) {
-  absl::MutexLock lock(initiator_mu_);
+  absl::ReaderMutexLock lock(initiator_mu_);
   const auto it = initiator_posts_.find(handle);
   if (it != initiator_posts_.end() && it->second->peer == peer &&
       it->second->op == op) {
@@ -613,7 +626,7 @@ std::shared_ptr<PostTracker::PostState> PostTracker::findInitiator(
 
 std::shared_ptr<PostTracker::PostState> PostTracker::findResponder(
     const PeerId& peer, const Handle handle, const Op op) {
-  absl::MutexLock lock(responder_mu_);
+  absl::ReaderMutexLock lock(responder_mu_);
   const auto it = responder_posts_.find({peer, handle});
   if (it != responder_posts_.end() && it->second->op == op) {
     return it->second;

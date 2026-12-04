@@ -365,6 +365,20 @@ bool TcpChannelSession::onPostInfoHeader(const PostInfoHeader& info) {
                  << info;
     return false;
   }
+  // Drain duplicate PostInfo frames on sibling channels without allocating a
+  // payload buffer or deserializing/validating RequestInfos.
+  const PostTracker::ResponderStatus status =
+      tracker_.LookupResponder(remote_peer_, info.handle);
+  if (status != PostTracker::ResponderStatus::kUnknown) {
+    if (status == PostTracker::ResponderStatus::kFailed) {
+      tx_.control.AppendFailure(info.handle);
+    }
+    rx_.phase.emplace<RxState::Draining>(RxState::Draining{
+        .remaining = info.len,
+        .ack_after = false,
+    });
+    return true;
+  }
   rx_.phase.emplace<RxState::ReadingPostInfo>(RxState::ReadingPostInfo{
       .header = info,
       .payload = std::string(info.len, '\0'),
@@ -374,15 +388,25 @@ bool TcpChannelSession::onPostInfoHeader(const PostInfoHeader& info) {
 
 void TcpChannelSession::onPayload() {
   if (auto* info = std::get_if<RxState::ReadingPostInfo>(&rx_.phase)) {
-    // Register incoming post requests; notify sender on parse/resolve failure.
-    std::vector<RequestInfo> reqs;
-    if (ABSL_PREDICT_FALSE(!HeaderUtil::Deserialize(info->payload, reqs))) {
-      LOG(WARNING) << "worker #" << worker_id_ << " invalid post info payload";
+    // Re-check before deserializing in case a sibling channel registered or
+    // failed this post while we were reading its payload.
+    const PostTracker::ResponderStatus status =
+        tracker_.LookupResponder(remote_peer_, info->header.handle);
+    if (status == PostTracker::ResponderStatus::kFailed) {
       tx_.control.AppendFailure(info->header.handle);
-    } else if (!tracker_.AddResponder(remote_peer_, info->header.handle, reqs,
-                                      info->header.metadata,
-                                      util::MonoNowUs())) {
-      tx_.control.AppendFailure(info->header.handle);
+    } else if (status == PostTracker::ResponderStatus::kUnknown) {
+      // Register incoming post requests; notify sender on parse/resolve
+      // failure.
+      std::vector<RequestInfo> reqs;
+      if (ABSL_PREDICT_FALSE(!HeaderUtil::Deserialize(info->payload, reqs))) {
+        LOG(WARNING) << "worker #" << worker_id_
+                     << " invalid post info payload";
+        tx_.control.AppendFailure(info->header.handle);
+      } else if (!tracker_.AddResponder(remote_peer_, info->header.handle, reqs,
+                                        info->header.metadata,
+                                        util::MonoNowUs())) {
+        tx_.control.AppendFailure(info->header.handle);
+      }
     }
   } else if (auto* data = std::get_if<RxState::ReadingData>(&rx_.phase)) {
     // Release chunk slot, update post completion, and queue ACK.
