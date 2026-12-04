@@ -1,6 +1,7 @@
 #include "peregrine/src/internal/base/nicinfo.h"
 
 #include <string>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "absl/log/log.h"
@@ -145,6 +146,16 @@ TEST(NicInfoTest, TcpListenerCandidatesFiltersAllowedDevices) {
       EXPECT_FALSE(ep.GetIpAddr().IsLoopback()) << ep;
     }
   }
+}
+
+TEST(NicInfoTest, IsDeviceAllowed) {
+  const std::vector<std::string> allowed = {"eth0", "lo"};
+  EXPECT_TRUE(NicInfo::IsDeviceAllowed({}, ""));
+  EXPECT_TRUE(NicInfo::IsDeviceAllowed({}, "eth0"));
+  EXPECT_TRUE(NicInfo::IsDeviceAllowed(allowed, "eth0"));
+  EXPECT_TRUE(NicInfo::IsDeviceAllowed(allowed, "lo"));
+  EXPECT_FALSE(NicInfo::IsDeviceAllowed(allowed, ""));
+  EXPECT_FALSE(NicInfo::IsDeviceAllowed(allowed, "eth1"));
 }
 
 TEST(NicInfoTest, PickLocalhost) {

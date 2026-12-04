@@ -10,6 +10,7 @@
 #include <variant>
 #include <vector>
 
+#include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/internal/base/endpoint.h"
@@ -32,12 +33,16 @@ namespace peregrine::internal::engine2 {
 // Thread-safety: Thread-compatible; owned and driven by a single worker thread.
 class TcpChannelSession final {
  public:
+  // Invoked when a new incoming remote read is accepted, transferring its
+  // resolved reply descriptors and pre-acquired TX pin to the caller.
+  using OnReadReplyFn = absl::AnyInvocable<void(PostTracker::ReadReply)>;
+
   // Creates a session over the given channel to the remote peer. The work
   // queue, tracker, metrics, and tracer must outlive the session.
   TcpChannelSession(std::unique_ptr<Channel> channel, PeerId remote_peer,
                     PeerWorkQueue& work_queue, PostTracker& tracker,
                     EngineMetrics& metrics, TraceRecorder& tracer,
-                    int worker_id);
+                    int worker_id, OnReadReplyFn on_read_reply = nullptr);
 
   DISALLOW_COPY(TcpChannelSession);
   DISALLOW_MOVE(TcpChannelSession);
@@ -237,6 +242,7 @@ class TcpChannelSession final {
 
   // Owned, single-threaded per-channel state.
   std::unique_ptr<Channel> channel_;
+  OnReadReplyFn on_read_reply_;
   TxState tx_;
   RxState rx_;
 };

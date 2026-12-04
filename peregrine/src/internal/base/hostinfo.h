@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "absl/types/span.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/nicinfo.h"
 #include "peregrine/src/internal/nic/nic_inventory.h"
@@ -27,6 +28,11 @@ struct HostInfo {
   // Parses and creates host info from a string.
   // Returns invalid host info if the string parsing fails.
   static HostInfo Create(std::string_view s);
+
+  // Populates empty `tcp_nics` / `rdma_nics` fields from local NIC discovery,
+  // filtered by `allowed_devices` (empty allows all devices). Uses loopback
+  // discovery when `control_plane_listener` is a loopback address.
+  void PopulateNicInventory(absl::Span<const std::string> allowed_devices = {});
 
   // Returns true iff all endpoints and RDMA interfaces are valid.
   bool IsValid() const;

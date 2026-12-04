@@ -270,10 +270,12 @@ TEST_F(PostTrackerTest, ResponderWriteIdempotentAndResolutionFailureDedup) {
   const std::vector<RequestInfo> infos = {
       MakeReqInfo(ReqId(1), Op::kWrite, dst.size(), 1)};
   ASSERT_TRUE(
-      tracker.AddResponder(peer_a_, Handle(10), infos, {}, util::MonoNowUs()));
+      tracker.AddResponder(peer_a_, Handle(10), infos, {}, util::MonoNowUs())
+          .accepted);
   // Duplicate PostInfo on another channel is idempotent (no second resolve).
   ASSERT_TRUE(
-      tracker.AddResponder(peer_a_, Handle(10), infos, {}, util::MonoNowUs()));
+      tracker.AddResponder(peer_a_, Handle(10), infos, {}, util::MonoNowUs())
+          .accepted);
   EXPECT_EQ(resolve_calls, 1);
 
   std::shared_ptr<PostTracker::PostState> post;
@@ -296,9 +298,11 @@ TEST_F(PostTrackerTest, ResponderWriteIdempotentAndResolutionFailureDedup) {
   resolve_calls = 0;
   recv_statuses.clear();
   EXPECT_FALSE(
-      tracker.AddResponder(peer_a_, Handle(11), infos, {}, util::MonoNowUs()));
+      tracker.AddResponder(peer_a_, Handle(11), infos, {}, util::MonoNowUs())
+          .accepted);
   EXPECT_FALSE(
-      tracker.AddResponder(peer_a_, Handle(11), infos, {}, util::MonoNowUs()));
+      tracker.AddResponder(peer_a_, Handle(11), infos, {}, util::MonoNowUs())
+          .accepted);
   EXPECT_EQ(resolve_calls, 1);
   EXPECT_THAT(recv_statuses, ElementsAre(Status::kFailure));
   // Malformed PostInfo with duplicate reqids is rejected before invoking
@@ -310,7 +314,8 @@ TEST_F(PostTrackerTest, ResponderWriteIdempotentAndResolutionFailureDedup) {
       MakeReqInfo(ReqId(7), Op::kWrite, dst.size(), 1),
   };
   EXPECT_FALSE(tracker.AddResponder(peer_a_, Handle(12), dup_reqid, {},
-                                    util::MonoNowUs()));
+                                    util::MonoNowUs())
+                   .accepted);
   EXPECT_EQ(resolve_calls, 0);
   EXPECT_TRUE(recv_statuses.empty());
 }
@@ -319,8 +324,6 @@ TEST_F(PostTrackerTest, ResponderReadsIsolatedFromPeersAndLocalPoll) {
   std::vector<Byte> src(256, 0x5A);
   std::vector<Byte> local_dst(256, 0);
   std::vector<Status> recv_statuses;
-  std::vector<PeerId> read_peers;
-  std::vector<std::shared_ptr<PostTracker::PostState>> read_posts;
 
   PostTracker tracker(
       metrics_, tracer_,
@@ -329,11 +332,6 @@ TEST_F(PostTrackerTest, ResponderReadsIsolatedFromPeersAndLocalPoll) {
       },
       [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
         return absl::MakeSpan(src);
-      },
-      [&](const PeerId& peer, std::shared_ptr<PostTracker::PostState> post,
-          std::vector<Request>, std::vector<RequestInfo>) {
-        read_peers.push_back(peer);
-        read_posts.push_back(std::move(post));
       });
 
   // Register a local polled read and reuse its handle on both remote peers.
@@ -352,10 +350,17 @@ TEST_F(PostTrackerTest, ResponderReadsIsolatedFromPeersAndLocalPoll) {
   // shadowing of Poll(local_h).
   const std::vector<RequestInfo> remote_read = {
       MakeReqInfo(ReqId(1), Op::kRead, src.size(), 1)};
-  ASSERT_TRUE(tracker.AddResponder(peer_a_, local_h, remote_read, {}, 0));
-  ASSERT_TRUE(tracker.AddResponder(peer_b_, local_h, remote_read, {}, 0));
-  ASSERT_EQ(read_posts.size(), 2);
-  EXPECT_THAT(read_peers, UnorderedElementsAre(peer_a_, peer_b_));
+  auto res_a = tracker.AddResponder(peer_a_, local_h, remote_read, {}, 0);
+  auto res_b = tracker.AddResponder(peer_b_, local_h, remote_read, {}, 0);
+  ASSERT_TRUE(res_a.accepted && res_a.read_reply.has_value());
+  ASSERT_TRUE(res_b.accepted && res_b.read_reply.has_value());
+  EXPECT_EQ(res_a.read_reply->state->peer, peer_a_);
+  EXPECT_EQ(res_b.read_reply->state->peer, peer_b_);
+
+  // Duplicate remote read returns accepted without a second ReadReply.
+  auto dup_a = tracker.AddResponder(peer_a_, local_h, remote_read, {}, 0);
+  EXPECT_TRUE(dup_a.accepted);
+  EXPECT_FALSE(dup_a.read_reply.has_value());
 
   // Complete both responder reads via ACKs; callbacks wait for each responder
   // read's pre-acquired TX pin to drop, and local polled read stays untouched.
@@ -364,27 +369,26 @@ TEST_F(PostTrackerTest, ResponderReadsIsolatedFromPeersAndLocalPoll) {
   EXPECT_TRUE(tracker.AckTxChunk(
       peer_b_, MakeDataHeader(local_h, ReqId(1), 0, 0, 0), /*worker_id=*/1));
   EXPECT_TRUE(recv_statuses.empty());
-  for (const auto& rp : read_posts) {
-    tracker.Unpin(*rp);
-  }
+  tracker.Unpin(*res_a.read_reply->state);
+  tracker.Unpin(*res_b.read_reply->state);
   EXPECT_THAT(recv_statuses, ElementsAre(Status::kSuccess, Status::kSuccess));
   EXPECT_THAT(tracker.Poll(local_h), IsOkAndHolds(Status::kInProgress));
   tracker.Unpin(**local_post);
 
-  // Responder read chunk-count mismatch returns false without invoking
-  // recv_cb_ or queuing a reply.
+  // Responder read chunk-count mismatch returns rejected without invoking
+  // recv_cb_ or producing a reply.
   const std::vector<RequestInfo> bad_read = {
       MakeReqInfo(ReqId(1), Op::kRead, src.size(), 3)};
-  EXPECT_FALSE(tracker.AddResponder(peer_a_, Handle(2), bad_read, {}, 0));
+  auto bad_res = tracker.AddResponder(peer_a_, Handle(2), bad_read, {}, 0);
+  EXPECT_FALSE(bad_res.accepted);
+  EXPECT_FALSE(bad_res.read_reply.has_value());
   EXPECT_EQ(recv_statuses.size(), 2);
-  EXPECT_EQ(read_posts.size(), 2);
 }
 
 TEST_F(PostTrackerTest, FailEnforcesPeerBindingAndDefersUntilAllRxPinsDrop) {
   std::vector<Byte> dst(2 * kChunkSize, 0);
   std::vector<Byte> src(256, 0x44);
   Status recv_status = Status::kInProgress;
-  std::shared_ptr<PostTracker::PostState> resp_post;
   PostTracker tracker(
       metrics_, tracer_,
       [&](Status s, const Metadata&, absl::Span<const Metadata>) {
@@ -392,10 +396,6 @@ TEST_F(PostTrackerTest, FailEnforcesPeerBindingAndDefersUntilAllRxPinsDrop) {
       },
       [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
         return absl::MakeSpan(src);
-      },
-      [&](const PeerId&, std::shared_ptr<PostTracker::PostState> p,
-          std::vector<Request>, std::vector<RequestInfo>) {
-        resp_post = std::move(p);
       });
 
   const std::vector<Request> reqs = {
@@ -420,8 +420,10 @@ TEST_F(PostTrackerTest, FailEnforcesPeerBindingAndDefersUntilAllRxPinsDrop) {
   // Also register a responder read with the exact same (peer_a_, h).
   const std::vector<RequestInfo> resp_read = {
       MakeReqInfo(ReqId(1), Op::kRead, src.size(), 1)};
-  ASSERT_TRUE(tracker.AddResponder(peer_a_, h, resp_read, {}, 0));
-  ASSERT_NE(resp_post, nullptr);
+  auto resp_res = tracker.AddResponder(peer_a_, h, resp_read, {}, 0);
+  ASSERT_TRUE(resp_res.accepted && resp_res.read_reply.has_value());
+  std::shared_ptr<PostTracker::PostState> resp_post =
+      std::move(resp_res.read_reply->state);
 
   // Failing the responder post defers recv_cb_ until its TX pin drops, and
   // must not fail the initiator read or bump initiator error counters.
@@ -530,7 +532,6 @@ TEST_F(PostTrackerTest,
        PollRejectsCallbackPostsAndCrossRoleFallbackResolvesCollisions) {
   std::vector<Byte> buf(256, 0x11);
   std::vector<Status> recv_statuses;
-  std::shared_ptr<PostTracker::PostState> resp_read_post;
   PostTracker tracker(
       metrics_, tracer_,
       [&](Status s, const Metadata&, absl::Span<const Metadata>) {
@@ -538,10 +539,6 @@ TEST_F(PostTrackerTest,
       },
       [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
         return absl::MakeSpan(buf);
-      },
-      [&](const PeerId&, std::shared_ptr<PostTracker::PostState> p,
-          std::vector<Request>, std::vector<RequestInfo>) {
-        resp_read_post = std::move(p);
       });
 
   // AddInitiator rejects null write buffers.
@@ -577,11 +574,11 @@ TEST_F(PostTrackerTest,
 
   const std::vector<RequestInfo> resp_read = {
       MakeReqInfo(ReqId(1), Op::kRead, buf.size(), 1)};
-  ASSERT_TRUE(tracker.AddResponder(peer_a_, h, resp_read, {}, 0));
-  ASSERT_NE(resp_read_post, nullptr);
+  auto resp_res = tracker.AddResponder(peer_a_, h, resp_read, {}, 0);
+  ASSERT_TRUE(resp_res.accepted && resp_res.read_reply.has_value());
   EXPECT_TRUE(tracker.AckTxChunk(
       peer_a_, MakeDataHeader(h, ReqId(1), 0, 0, 0), /*worker_id=*/1));
-  tracker.Unpin(*resp_read_post);
+  tracker.Unpin(*resp_res.read_reply->state);
   EXPECT_THAT(recv_statuses, ElementsAre(Status::kSuccess));
   EXPECT_THAT(tracker.Poll(h), IsOkAndHolds(Status::kSuccess));
 
@@ -635,7 +632,7 @@ TEST_F(PostTrackerTest, LookupResponderTracksUnknownRegisteredAndFailed) {
 
   const std::vector<RequestInfo> infos = {
       MakeReqInfo(ReqId(1), Op::kWrite, buf.size(), 1)};
-  ASSERT_TRUE(tracker.AddResponder(peer_a_, ok_handle, infos, {}, 0));
+  ASSERT_TRUE(tracker.AddResponder(peer_a_, ok_handle, infos, {}, 0).accepted);
   EXPECT_EQ(tracker.LookupResponder(peer_a_, ok_handle),
             PostTracker::ResponderStatus::kRegistered);
   EXPECT_EQ(tracker.LookupResponder(peer_b_, ok_handle),
@@ -654,7 +651,8 @@ TEST_F(PostTrackerTest, LookupResponderTracksUnknownRegisteredAndFailed) {
 
   // Resolve failure records kFailed.
   allow_resolve = false;
-  EXPECT_FALSE(tracker.AddResponder(peer_a_, fail_handle, infos, {}, 0));
+  EXPECT_FALSE(
+      tracker.AddResponder(peer_a_, fail_handle, infos, {}, 0).accepted);
   EXPECT_EQ(tracker.LookupResponder(peer_a_, fail_handle),
             PostTracker::ResponderStatus::kFailed);
 }

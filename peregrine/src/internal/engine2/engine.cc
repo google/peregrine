@@ -1,12 +1,10 @@
 #include "peregrine/src/internal/engine2/engine.h"
 
-#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -31,7 +29,6 @@
 #include "peregrine/src/internal/engine2/post.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/engine2/transfer_manager.h"
-#include "peregrine/src/internal/nic/nic_inventory.h"
 #include "peregrine/src/internal/trace/chrome_trace_exporter.h"
 #include "peregrine/src/util/clock.h"
 #include "peregrine/src/util/util.h"
@@ -54,54 +51,9 @@ ReqId GenNextReqId(std::atomic<ReqId::ValueType>& next_req_id) {
   return ReqId(id);
 }
 
-// Returns true if no device allowlist is set or the device name is permitted.
-bool IsDeviceAllowed(absl::Span<const std::string> allowed_devices,
-                     std::string_view name) {
-  return allowed_devices.empty() ||
-         (!name.empty() &&
-          std::find(allowed_devices.begin(), allowed_devices.end(), name) !=
-              allowed_devices.end());
-}
-
-// Copies allowed NICs from the discovered inventory into empty host fields.
-void ApplyNicInventory(const Config& config, const nic::NicInventory& inv,
-                       HostInfo& self) {
-  if (self.tcp_nics.empty()) {
-    for (const nic::TcpNic& nic : inv.GetTcpNics()) {
-      if (IsDeviceAllowed(config.allowed_devices, nic.if_name)) {
-        self.tcp_nics.push_back(nic);
-      }
-    }
-  }
-  if (self.rdma_nics.empty()) {
-    for (const nic::RdmaNic& nic : inv.GetRdmaNics()) {
-      if (IsDeviceAllowed(config.allowed_devices, nic.ib_dev_name) ||
-          IsDeviceAllowed(config.allowed_devices, nic.netdev_name)) {
-        self.rdma_nics.push_back(nic);
-      }
-    }
-  }
-}
-
-// Populates missing local NIC topology from cached or loopback discovery.
-void PopulateNicInventory(const Config& config, HostInfo& self) {
-  if (!self.tcp_nics.empty() && !self.rdma_nics.empty()) return;
-  if (self.control_plane_listener.GetIpAddr().IsLoopback()) {
-    const nic::NicInventory inv =
-        nic::NicInventory::Discover(/*allow_loopback=*/true);
-    ApplyNicInventory(config, inv, self);
-  } else {
-    ApplyNicInventory(config, nic::NicInventory::Instance(), self);
-  }
-}
-
 }  // namespace
 
-bool Engine::Item::IsValid() const {
-  return !requests.empty() &&
-         std::all_of(requests.begin(), requests.end(),
-                     [](const Request& r) { return r.IsValid(); });
-}
+bool Engine::Item::IsValid() const { return ::peregrine::IsValid(requests); }
 
 std::unique_ptr<Engine> Engine::Create(
     const Config& config, HostInfo& self,
@@ -125,7 +77,7 @@ std::unique_ptr<Engine> Engine::Create(
     return nullptr;
   }
 
-  PopulateNicInventory(config, self);
+  self.PopulateNicInventory(config.allowed_devices);
 
   auto engine =
       absl::WrapUnique(new Engine(config, self, std::move(recv_post_callback),
@@ -155,47 +107,34 @@ Engine::Engine(const Config& config, const HostInfo& self,
       self_(self),
       next_req_id_(RandomStart<ReqId::ValueType>()),
       tracer_(TraceConfig{.sample_every_n = 0}),
-      tracker_(
-          metrics_, tracer_, std::move(recv_post_callback),
-          std::move(resolve_addr_callback),
-          [this](const PeerId& peer,
-                 std::shared_ptr<PostTracker::PostState> state,
-                 std::vector<Request> reply_reqs,
-                 std::vector<RequestInfo> reply_infos) {
-            const Handle handle = state->handle;
-            transfer_manager_->Submit(peer,
-                                      Post{
-                                          .handle = handle,
-                                          .requests = std::move(reply_reqs),
-                                      },
-                                      std::move(reply_infos), std::move(state),
-                                      /*send_post_info=*/false);
-          }) {}
+      tracker_(metrics_, tracer_, std::move(recv_post_callback),
+               std::move(resolve_addr_callback)) {}
 
 absl::StatusOr<Handle> Engine::Enqueue(const PeerId& peer, Item item) {
   if (ABSL_PREDICT_FALSE(!peer.HasNonzeroIpPort())) {
     return absl::InvalidArgumentError("invalid peer endpoint");
   }
-  if (ABSL_PREDICT_FALSE(item.requests.size() > PostInfoHeader::kMaxRequests)) {
-    return absl::InvalidArgumentError("post exceeds max request count");
-  }
-  if (ABSL_PREDICT_FALSE(!item.IsValid())) {
-    return absl::InvalidArgumentError("invalid post item");
+  if (ABSL_PREDICT_FALSE(item.requests.empty() ||
+                         item.requests.size() > PostInfoHeader::kMaxRequests)) {
+    return absl::InvalidArgumentError("invalid request count");
   }
 
   const Op op = item.requests[0].op;
   if (ABSL_PREDICT_FALSE(op != Op::kWrite && op != Op::kRead)) {
     return absl::UnimplementedError("unsupported request op");
   }
-  const bool is_write = op == Op::kWrite;
 
+  // Validate requests and build wire descriptors in a single pass.
   std::vector<RequestInfo> req_infos;
   req_infos.reserve(item.requests.size());
   for (const Request& req : item.requests) {
+    if (ABSL_PREDICT_FALSE(!req.IsValid())) {
+      return absl::InvalidArgumentError("invalid post item");
+    }
     if (ABSL_PREDICT_FALSE(req.op != op)) {
       return absl::InvalidArgumentError("mixed ops in a single post");
     }
-    const uint64_t nchunks = (req.len - 1) / kChunkSize + 1;
+    const uint64_t nchunks = ChunkCount(req.len);
     if (ABSL_PREDICT_FALSE(nchunks > RequestInfo::kMaxChunksPerReq)) {
       return absl::InvalidArgumentError("request exceeds max chunk count");
     }
@@ -204,7 +143,7 @@ absl::StatusOr<Handle> Engine::Enqueue(const PeerId& peer, Item item) {
         .nchunks = static_cast<uint32_t>(nchunks),
         .raddr = addr_t(0),
         .total_len = req.len,
-        .op = req.op,
+        .op = op,
         .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
         .metadata = req.metadata,
     });
@@ -221,7 +160,7 @@ absl::StatusOr<Handle> Engine::Enqueue(const PeerId& peer, Item item) {
   }
   const Handle handle = (*state)->handle;
 
-  auto& op_metrics = is_write ? metrics_.write : metrics_.read;
+  auto& op_metrics = op == Op::kWrite ? metrics_.write : metrics_.read;
   for (const Request& req : item.requests) {
     op_metrics.request_size_bytes.Record(req.len);
   }

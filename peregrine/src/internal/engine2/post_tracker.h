@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -34,10 +35,10 @@ namespace peregrine::internal::engine2 {
 // - Completion/failure is never surfaced to callers while any TX or RX buffer
 //   pin is held.
 // - Initiator and responder table locks are never nested; per-chunk updates run
-//   under per-post locks outside table locks; completion and read-dispatch
-//   callbacks (`on_complete`, `recv_cb`, `on_recv_read`) always run with no
-//   locks held (`resolve_cb` runs under `responder_mu_` to deduplicate
-//   concurrent `PostInfo` frames and must not re-enter `PostTracker`).
+//   under per-post locks outside table locks; completion callbacks
+//   (`on_complete`, `recv_cb`) always run with no locks held (`resolve_cb` runs
+//   under `responder_mu_` to deduplicate concurrent `PostInfo` frames and must
+//   not re-enter `PostTracker`).
 //
 // Thread-safety: This class is thread-safe.
 class PostTracker final {
@@ -89,18 +90,26 @@ class PostTracker final {
     OnDone on_done ABSL_GUARDED_BY(mu);  // Moved out once on delivery.
   };
 
-  // Invoked outside locks when a remote read is registered, handing resolved
-  // write-reply descriptors and a pre-pinned (`active_pins == 1`) post state to
-  // the transfer manager. The callback owns that TX pin and must release it via
-  // `Unpin()`.
-  using OnRecvRead = absl::AnyInvocable<void(
-      const PeerId&, std::shared_ptr<PostState>, std::vector<Request>,
-      std::vector<RequestInfo>) const>;
+  // Resolved write-reply descriptors and pre-pinned (`active_pins == 1`) post
+  // state returned when a remote read is registered. The caller owns that TX
+  // pin and must release it via `Unpin()`.
+  struct ReadReply {
+    std::shared_ptr<PostState> state;
+    std::vector<Request> reqs;
+    std::vector<RequestInfo> req_infos;
+  };
+
+  // Result of registering a responder post from an incoming `PostInfo` frame.
+  struct ResponderResult {
+    bool accepted = false;
+    // Set iff a new remote read was registered (empty for writes and
+    // duplicates).
+    std::optional<ReadReply> read_reply;
+  };
 
   PostTracker(EngineMetrics& metrics, TraceRecorder& tracer,
               RecvPostCallback recv_cb = nullptr,
-              ResolveAddrCallback resolve_cb = nullptr,
-              OnRecvRead on_recv_read = nullptr);
+              ResolveAddrCallback resolve_cb = nullptr);
 
   DISALLOW_COPY(PostTracker);
   DISALLOW_MOVE(PostTracker);
@@ -130,12 +139,12 @@ class PostTracker final {
 
   // Validates and registers a responder post from an incoming PostInfo frame
   // (idempotent across channels). Resolves buffers and, on failure, notifies
-  // the receive callback once outside locks and returns false so the caller
-  // sends a failure header. Remote reads are registered with an initial TX pin
-  // (`active_pins == 1`) transferred to `on_recv_read`.
-  bool AddResponder(const PeerId& peer, Handle handle,
-                    absl::Span<const RequestInfo> reqs,
-                    const Metadata& metadata, uint64_t start_us)
+  // the receive callback once outside locks and returns `accepted = false` so
+  // the caller sends a failure header. Remote reads return a `ReadReply`
+  // carrying a pre-acquired TX pin (`active_pins == 1`).
+  ResponderResult AddResponder(const PeerId& peer, Handle handle,
+                               absl::Span<const RequestInfo> reqs,
+                               const Metadata& metadata, uint64_t start_us)
       ABSL_LOCKS_EXCLUDED(responder_mu_);
 
   // Releases the TX buffer pin acquired when an initiator post or responder
@@ -186,6 +195,13 @@ class PostTracker final {
   using ResponderKey = std::pair<PeerId, Handle>;
 
  private:
+  bool addResponderWriteLocked(PostState& post, const Metadata& metadata,
+                               absl::Span<const RequestInfo> reqs)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(post.mu);
+  bool addResponderReadLocked(PostState& post, const Metadata& metadata,
+                              absl::Span<const RequestInfo> reqs,
+                              ReadReply& reply)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(post.mu);
   std::shared_ptr<PostState> findInitiator(const PeerId& peer, Handle handle,
                                            Op op)
       ABSL_LOCKS_EXCLUDED(initiator_mu_);
@@ -203,7 +219,6 @@ class PostTracker final {
   TraceRecorder& tracer_;
   const RecvPostCallback recv_cb_;
   const ResolveAddrCallback resolve_cb_;
-  const OnRecvRead on_recv_read_;
 
   std::atomic<Handle::ValueType> next_handle_;
 

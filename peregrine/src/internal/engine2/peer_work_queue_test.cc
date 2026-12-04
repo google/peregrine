@@ -100,16 +100,11 @@ TEST(PeerWorkQueueTest, DrainClearsQueue) {
 TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
   EngineMetrics metrics;
   TraceRecorder tracer(TraceConfig{.sample_every_n = 0});
-  std::shared_ptr<PostTracker::PostState> resp_state;
   std::vector<Byte> buf(64, 0x11);
   PostTracker tracker(
       metrics, tracer, /*recv_cb=*/nullptr,
       [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
         return absl::MakeSpan(buf);
-      },
-      [&](const PeerId&, std::shared_ptr<PostTracker::PostState> s,
-          std::vector<Request>, std::vector<RequestInfo>) {
-        resp_state = std::move(s);
       });
 
   const PeerId peer = Endpoint::Create("127.0.0.1:20001");
@@ -134,8 +129,10 @@ TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
       .op = Op::kRead,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
-  ASSERT_TRUE(tracker.AddResponder(peer, h, read_infos, {}, 0));
-  ASSERT_NE(resp_state, nullptr);
+  auto resp_res = tracker.AddResponder(peer, h, read_infos, {}, 0);
+  ASSERT_TRUE(resp_res.accepted && resp_res.read_reply.has_value());
+  std::shared_ptr<PostTracker::PostState> resp_state =
+      std::move(resp_res.read_reply->state);
 
   PeerWorkQueue queue;
   auto init_qp = MakePost(h, {1});

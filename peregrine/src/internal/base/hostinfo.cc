@@ -12,10 +12,34 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/nicinfo.h"
+#include "peregrine/src/internal/nic/nic_inventory.h"
 
 namespace peregrine::internal {
+namespace {
+
+void ApplyNicInventory(const absl::Span<const std::string> allowed_devices,
+                       const nic::NicInventory& inv, HostInfo& host) {
+  if (host.tcp_nics.empty()) {
+    for (const nic::TcpNic& nic : inv.GetTcpNics()) {
+      if (NicInfo::IsDeviceAllowed(allowed_devices, nic.if_name)) {
+        host.tcp_nics.push_back(nic);
+      }
+    }
+  }
+  if (host.rdma_nics.empty()) {
+    for (const nic::RdmaNic& nic : inv.GetRdmaNics()) {
+      if (NicInfo::IsDeviceAllowed(allowed_devices, nic.ib_dev_name) ||
+          NicInfo::IsDeviceAllowed(allowed_devices, nic.netdev_name)) {
+        host.rdma_nics.push_back(nic);
+      }
+    }
+  }
+}
+
+}  // namespace
 
 bool HostInfo::IsValid() const {
   return control_plane_listener.HasNonzeroIpPort() && IsDataPlaneValid();
@@ -69,6 +93,18 @@ HostInfo HostInfo::Create(std::string_view s) {
     }
   }
   return host.IsValid() ? host : invalid;
+}
+
+void HostInfo::PopulateNicInventory(
+    const absl::Span<const std::string> allowed_devices) {
+  if (!tcp_nics.empty() && !rdma_nics.empty()) return;
+  if (control_plane_listener.GetIpAddr().IsLoopback()) {
+    const nic::NicInventory inv =
+        nic::NicInventory::Discover(/*allow_loopback=*/true);
+    ApplyNicInventory(allowed_devices, inv, *this);
+  } else {
+    ApplyNicInventory(allowed_devices, nic::NicInventory::Instance(), *this);
+  }
 }
 
 std::string HostInfo::ToString() const {

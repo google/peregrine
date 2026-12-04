@@ -165,12 +165,10 @@ TransferManager::~TransferManager() {
 
 void TransferManager::Submit(const PeerId& peer, Post post,
                              std::vector<RequestInfo> req_infos,
-                             std::shared_ptr<PostTracker::PostState> state,
-                             const bool send_post_info) {
+                             std::shared_ptr<PostTracker::PostState> state) {
   DCHECK(state != nullptr);
   const bool control_only =
       !post.requests.empty() && post.requests[0].op == Op::kRead;
-  DCHECK(!control_only || send_post_info);
 
   // 1. Adopt the caller's pre-acquired TX pin immediately so any early error
   // return automatically unpins on destruction.
@@ -182,26 +180,24 @@ void TransferManager::Submit(const PeerId& peer, Post post,
   queued->req_infos = std::move(req_infos);
   queued->control_only = control_only;
 
-  // 2. Serialize the post header when needed.
-  if (send_post_info) {
-    const std::optional<size_t> frame_size =
-        HeaderUtil::PostInfoFrameSize(queued->req_infos.size());
-    if (ABSL_PREDICT_FALSE(!frame_size.has_value())) {
-      if (const auto& s = queued->state(); s != nullptr) {
-        tracker_.Fail(s->peer, s->handle, s->is_initiator);
-      }
-      return;
+  // 2. Serialize the post header.
+  const std::optional<size_t> frame_size =
+      HeaderUtil::PostInfoFrameSize(queued->req_infos.size());
+  if (ABSL_PREDICT_FALSE(!frame_size.has_value())) {
+    if (const auto& s = queued->state(); s != nullptr) {
+      tracker_.Fail(s->peer, s->handle, s->is_initiator);
     }
-    queued->post_info.resize(*frame_size);
-    if (ABSL_PREDICT_FALSE(!HeaderUtil::SerializePostInfo(
-            queued->post.handle, self_.control_plane_listener,
-            queued->post.metadata, queued->req_infos,
-            absl::MakeSpan(queued->post_info)))) {
-      if (const auto& s = queued->state(); s != nullptr) {
-        tracker_.Fail(s->peer, s->handle, s->is_initiator);
-      }
-      return;
+    return;
+  }
+  queued->post_info.resize(*frame_size);
+  if (ABSL_PREDICT_FALSE(!HeaderUtil::SerializePostInfo(
+          queued->post.handle, self_.control_plane_listener,
+          queued->post.metadata, queued->req_infos,
+          absl::MakeSpan(queued->post_info)))) {
+    if (const auto& s = queued->state(); s != nullptr) {
+      tracker_.Fail(s->peer, s->handle, s->is_initiator);
     }
+    return;
   }
 
   // 3. Enqueue on the peer (wakes active workers or schedules cold setup).
@@ -305,12 +301,24 @@ void TransferManager::onChannelReady(const PeerId& peer,
   }
   auto session = std::make_unique<TcpChannelSession>(
       std::move(ch), peer, peer_state.work_queue(), tracker_, metrics_, tracer_,
-      worker->id());
+      worker->id(), [this, &peer_state](PostTracker::ReadReply reply) {
+        submitReadReply(peer_state, std::move(reply));
+      });
   worker->AddChannel(std::move(session), [this, &peer_state, worker]() {
     // TODO: Also fail already-sent, unacked outgoing posts when channels close
     // before ACKs arrive.
     failPosts(peer_state.OnChannelClosed(worker));
   });
+}
+
+void TransferManager::submitReadReply(PeerState& peer_state,
+                                      PostTracker::ReadReply reply) {
+  auto queued = std::make_shared<QueuedPost>();
+  queued->post.handle = reply.state->handle;
+  queued->post.requests = std::move(reply.reqs);
+  queued->req_infos = std::move(reply.req_infos);
+  queued->AdoptState(tracker_, std::move(reply.state));
+  peer_state.Enqueue(std::move(queued), schedule_setup_);
 }
 
 void TransferManager::onConnectFailed(const PeerId& peer,

@@ -34,6 +34,10 @@ struct NicInfo {
   // Returns invalid nic info if the string parsing fails.
   static NicInfo Create(std::string_view s);
 
+  // Returns true iff `allowed_devices` is empty or contains non-empty `name`.
+  static bool IsDeviceAllowed(absl::Span<const std::string> allowed_devices,
+                              std::string_view name);
+
   // Returns a map of interface -> nic info for tcp listener candidates,
   // including loopback interfaces iff include_loopback is true. When
   // allowed_devices is non-empty, only interfaces in allowed_devices are

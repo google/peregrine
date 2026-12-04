@@ -2,6 +2,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "absl/log/log.h"
@@ -162,6 +163,25 @@ TEST(HostInfoTest, Equality) {
   EXPECT_EQ(a, b);
   EXPECT_NE(a, c);
   EXPECT_NE(a, d);
+}
+
+TEST(HostInfoTest, PopulateNicInventory) {
+  const std::vector<std::string> allowed = {"lo"};
+  HostInfo host;
+  host.control_plane_listener = Endpoint::Create("127.0.0.1:10000");
+  host.PopulateNicInventory(allowed);
+  ASSERT_EQ(host.tcp_nics.size(), 1);
+  EXPECT_EQ(host.tcp_nics[0].if_name, "lo");
+  EXPECT_TRUE(host.rdma_nics.empty());
+
+  // Existing caller-supplied topology is preserved.
+  HostInfo custom;
+  custom.control_plane_listener = Endpoint::Create("127.0.0.1:10001");
+  custom.tcp_nics = {{.rail_id = 7, .if_name = "lo"}};
+  custom.PopulateNicInventory(allowed);
+  ASSERT_EQ(custom.tcp_nics.size(), 1);
+  EXPECT_EQ(custom.tcp_nics[0].rail_id, 7u);
+  EXPECT_EQ(custom.tcp_nics[0].if_name, "lo");
 }
 
 }  // namespace

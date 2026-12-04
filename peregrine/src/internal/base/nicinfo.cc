@@ -7,7 +7,6 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
@@ -71,14 +70,21 @@ NicInfo NicInfo::Create(std::string_view s) {
   return nic.IsValid() ? nic : invalid;
 }
 
+bool NicInfo::IsDeviceAllowed(
+    const absl::Span<const std::string> allowed_devices,
+    const std::string_view name) {
+  return allowed_devices.empty() ||
+         (!name.empty() &&
+          std::find(allowed_devices.begin(), allowed_devices.end(), name) !=
+              allowed_devices.end());
+}
+
 absl::flat_hash_map<std::string, NicInfo> NicInfo::GetTcpListenerCandidates(
     const bool include_loopback,
     const absl::Span<const std::string> allowed_devices) {
-  const absl::flat_hash_set<std::string_view> allowlist(allowed_devices.begin(),
-                                                        allowed_devices.end());
   absl::flat_hash_map<std::string, NicInfo> candidates;
   for (const auto& [ifc, nis] : util::FindRoutableIpAddrs()) {
-    if (!allowlist.empty() && !allowlist.contains(ifc)) {
+    if (!IsDeviceAllowed(allowed_devices, ifc)) {
       continue;
     }
     if (nis.type == util::NicType::kIP) {

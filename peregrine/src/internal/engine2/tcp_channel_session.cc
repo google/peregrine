@@ -64,14 +64,16 @@ TcpChannelSession::TcpChannelSession(std::unique_ptr<Channel> channel,
                                      PeerWorkQueue& work_queue,
                                      PostTracker& tracker,
                                      EngineMetrics& metrics,
-                                     TraceRecorder& tracer, int worker_id)
+                                     TraceRecorder& tracer, int worker_id,
+                                     OnReadReplyFn on_read_reply)
     : worker_id_(worker_id),
       remote_peer_(remote_peer),
       work_queue_(work_queue),
       tracker_(tracker),
       metrics_(metrics),
       tracer_(tracer),
-      channel_(std::move(channel)) {
+      channel_(std::move(channel)),
+      on_read_reply_(std::move(on_read_reply)) {
   DCHECK(channel_ != nullptr);
   DCHECK_GE(worker_id_, 0);
 }
@@ -402,10 +404,20 @@ void TcpChannelSession::onPayload() {
         LOG(WARNING) << "worker #" << worker_id_
                      << " invalid post info payload";
         tx_.control.AppendFailure(info->header.handle);
-      } else if (!tracker_.AddResponder(remote_peer_, info->header.handle, reqs,
-                                        info->header.metadata,
-                                        util::MonoNowUs())) {
+      } else if (PostTracker::ResponderResult res = tracker_.AddResponder(
+                     remote_peer_, info->header.handle, reqs,
+                     info->header.metadata, util::MonoNowUs());
+                 !res.accepted) {
         tx_.control.AppendFailure(info->header.handle);
+      } else if (res.read_reply.has_value()) {
+        if (on_read_reply_ != nullptr) {
+          on_read_reply_(std::move(*res.read_reply));
+        } else {
+          tracker_.Fail(remote_peer_, info->header.handle,
+                        /*is_initiator=*/false);
+          tracker_.Unpin(*res.read_reply->state);
+          tx_.control.AppendFailure(info->header.handle);
+        }
       }
     }
   } else if (auto* data = std::get_if<RxState::ReadingData>(&rx_.phase)) {

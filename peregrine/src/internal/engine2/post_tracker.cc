@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -47,10 +48,6 @@ Handle GenNextHandle(std::atomic<Handle::ValueType>& next_handle) {
     h = next_handle.fetch_add(1, std::memory_order_relaxed) + 1;
   }
   return Handle(h);
-}
-
-uint64_t ExpectedChunkCount(const uint64_t total_len) {
-  return (total_len - 1) / kChunkSize + 1;
 }
 
 bool IsValidBufferRange(const Byte* const buf, const uint64_t len) {
@@ -95,7 +92,7 @@ bool ValidateResponderReqs(const absl::Span<const RequestInfo> reqs,
   for (size_t i = 0; i < reqs.size(); ++i) {
     const RequestInfo& req = reqs[i];
     if (ABSL_PREDICT_FALSE(!req.IsValid() || req.op != op)) return false;
-    if (ABSL_PREDICT_FALSE(req.nchunks != ExpectedChunkCount(req.total_len))) {
+    if (ABSL_PREDICT_FALSE(req.nchunks != ChunkCount(req.total_len))) {
       return false;
     }
     total_chunks += req.nchunks;
@@ -126,59 +123,16 @@ std::vector<Metadata> CollectReqMetadata(
   return metas;
 }
 
-// Resolves local buffers for a responder post, initializes its chunk state and
-// completion callback, and builds write-reply descriptors for remote reads.
-bool ResolveResponderPost(const ResolveAddrCallback& resolve_cb,
-                          const RecvPostCallback* const recv_cb,
-                          const Metadata& metadata,
-                          const absl::Span<const RequestInfo> reqs,
-                          const uint32_t total_chunks,
-                          PostTracker::PostState& post,
-                          std::vector<Request>& reply_reqs,
-                          std::vector<RequestInfo>& reply_infos) {
-  if (post.op == Op::kRead) {
-    reply_reqs.reserve(reqs.size());
-    reply_infos.reserve(reqs.size());
+absl::Span<Byte> ResolveCheckedBuffer(const ResolveAddrCallback& resolve_cb,
+                                      const Metadata& metadata,
+                                      const RequestInfo& req) {
+  const absl::Span<Byte> buf = resolve_cb(metadata, req.metadata);
+  const uint64_t extent = req.recipe.BufferExtent(req.total_len);
+  if (ABSL_PREDICT_FALSE(extent == 0 || extent > buf.size() ||
+                         !IsValidBufferRange(buf.data(), buf.size()))) {
+    return {};
   }
-
-  absl::MutexLock post_lock(post.mu);
-  post.remaining_chunks = total_chunks;
-  // Pre-pin remote reads before publishing so forged ACKs cannot fire
-  // completion before TX submission adopts the pin.
-  if (post.op == Op::kRead) post.active_pins = 1;
-  post.reqs.reserve(reqs.size());
-
-  for (const RequestInfo& req : reqs) {
-    const absl::Span<Byte> buf = resolve_cb(metadata, req.metadata);
-    const uint64_t extent = req.recipe.BufferExtent(req.total_len);
-    if (ABSL_PREDICT_FALSE(extent == 0 || extent > buf.size() ||
-                           !IsValidBufferRange(buf.data(), buf.size()))) {
-      return false;
-    }
-    post.reqs.emplace(req.reqid,
-                      MakeReqState(post.op == Op::kWrite ? buf.data() : nullptr,
-                                   req));
-    if (post.op == Op::kRead) {
-      reply_reqs.push_back(Request{
-          .op = Op::kWrite,
-          .laddr = buf.data(),
-          .raddr = nullptr,
-          .len = req.total_len,
-          .metadata = req.metadata,
-      });
-      RequestInfo reply_info = req;
-      reply_info.op = Op::kWrite;
-      reply_info.raddr = addr_t(0);
-      reply_infos.push_back(reply_info);
-    }
-  }
-  if (recv_cb != nullptr) {
-    post.on_done = [recv_cb, metadata,
-                    req_metas = CollectReqMetadata(reqs)](Status s) {
-      (*recv_cb)(s, metadata, req_metas);
-    };
-  }
-  return true;
+  return buf;
 }
 
 // Checks exact contiguous chunk geometry against a request whose buffer range
@@ -203,13 +157,11 @@ bool IsValidRxChunk(const PostTracker::PostState::Req& req,
 
 PostTracker::PostTracker(EngineMetrics& metrics, TraceRecorder& tracer,
                          RecvPostCallback recv_cb,
-                         ResolveAddrCallback resolve_cb,
-                         OnRecvRead on_recv_read)
+                         ResolveAddrCallback resolve_cb)
     : metrics_(metrics),
       tracer_(tracer),
       recv_cb_(std::move(recv_cb)),
       resolve_cb_(std::move(resolve_cb)),
-      on_recv_read_(std::move(on_recv_read)),
       next_handle_(RandomStartHandle()) {}
 
 absl::StatusOr<std::shared_ptr<PostTracker::PostState>>
@@ -252,8 +204,7 @@ PostTracker::AddInitiator(const PeerId& peer,
                              !info.IsValid() || info.total_len != req.len)) {
         return absl::InvalidArgumentError("invalid request descriptor");
       }
-      if (ABSL_PREDICT_FALSE(info.nchunks !=
-                             ExpectedChunkCount(info.total_len))) {
+      if (ABSL_PREDICT_FALSE(info.nchunks != ChunkCount(info.total_len))) {
         return absl::InvalidArgumentError("chunk count mismatch");
       }
       if (ABSL_PREDICT_FALSE(!IsValidBufferRange(req.laddr, info.total_len))) {
@@ -331,76 +282,80 @@ PostTracker::ResponderStatus PostTracker::LookupResponder(
   return ResponderStatus::kUnknown;
 }
 
-bool PostTracker::AddResponder(const PeerId& peer, const Handle handle,
-                               const absl::Span<const RequestInfo> reqs,
-                               const Metadata& metadata,
-                               const uint64_t start_us) {
+PostTracker::ResponderResult PostTracker::AddResponder(
+    const PeerId& peer, const Handle handle,
+    const absl::Span<const RequestInfo> reqs, const Metadata& metadata,
+    const uint64_t start_us) {
   // 1. Validate wire descriptors before taking locks or calling user callbacks.
   if (ABSL_PREDICT_FALSE(!peer.HasNonzeroIpPort() || handle == kInvalidHandle ||
                          reqs.empty())) {
-    return false;
+    return {};
   }
   Op op = Op::kWrite;
   uint32_t total_chunks = 0;
   if (ABSL_PREDICT_FALSE(!ValidateResponderReqs(reqs, &op, &total_chunks))) {
-    return false;
+    return {};
   }
 
-  const ResponderKey key{peer, handle};
-  std::shared_ptr<PostState> post;
-  std::vector<Request> reply_reqs;
-  std::vector<RequestInfo> reply_infos;
-  bool notify_failure = false;
-
   // 2. Deduplicate, resolve buffers, and register under the responder lock.
+  const ResponderKey key{peer, handle};
+  std::optional<ReadReply> read_reply;
+  bool notify_failure = false;
   {
     absl::MutexLock lock(responder_mu_);
-    if (responder_posts_.contains(key)) return true;
-    if (failed_responders_.contains(key)) return false;
+    if (responder_posts_.contains(key)) return {.accepted = true};
+    if (failed_responders_.contains(key)) return {};
 
-    auto record_failure = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(responder_mu_) {
-      if (failed_responders_.size() >= kMaxFailedResponders) {
-        failed_responders_.clear();
-      }
-      failed_responders_.insert(key);
-      notify_failure = true;
-    };
-
-    if (ABSL_PREDICT_FALSE(resolve_cb_ == nullptr ||
-                           (op == Op::kRead && on_recv_read_ == nullptr))) {
-      record_failure();
-    } else {
+    bool ok = false;
+    std::shared_ptr<PostState> post;
+    if (resolve_cb_ != nullptr) {
       post = std::make_shared<PostState>();
       post->handle = handle;
       post->peer = peer;
       post->op = op;
       post->start_mono_us = op == Op::kWrite ? start_us : 0;
 
-      const RecvPostCallback* const recv_cb =
-          recv_cb_ != nullptr ? &recv_cb_ : nullptr;
-      if (ABSL_PREDICT_FALSE(!ResolveResponderPost(
-              resolve_cb_, recv_cb, metadata, reqs, total_chunks, *post,
-              reply_reqs, reply_infos))) {
-        post.reset();
-        record_failure();
+      absl::MutexLock post_lock(post->mu);
+      post->remaining_chunks = total_chunks;
+      post->reqs.reserve(reqs.size());
+      if (op == Op::kWrite) {
+        ok = addResponderWriteLocked(*post, metadata, reqs);
       } else {
-        responder_posts_.emplace(key, post);
+        read_reply.emplace();
+        ok = addResponderReadLocked(*post, metadata, reqs, *read_reply);
+        if (ok) {
+          read_reply->state = post;
+        } else {
+          read_reply.reset();
+        }
       }
+      if (ok && recv_cb_ != nullptr) {
+        post->on_done = [this, metadata,
+                         req_metas = CollectReqMetadata(reqs)](Status s) {
+          recv_cb_(s, metadata, req_metas);
+        };
+      }
+    }
+
+    if (ABSL_PREDICT_TRUE(ok)) {
+      responder_posts_.emplace(key, std::move(post));
+    } else {
+      if (failed_responders_.size() >= kMaxFailedResponders) {
+        failed_responders_.clear();
+      }
+      failed_responders_.insert(key);
+      notify_failure = true;
     }
   }
 
-  // 3. Notify failure or dispatch the read reply outside all locks.
+  // 3. Notify failure outside all locks, or return the accepted result.
   if (notify_failure) {
     if (recv_cb_ != nullptr) {
       recv_cb_(Status::kFailure, metadata, CollectReqMetadata(reqs));
     }
-    return false;
+    return {};
   }
-  if (op == Op::kRead) {
-    on_recv_read_(peer, std::move(post), std::move(reply_reqs),
-                  std::move(reply_infos));
-  }
-  return true;
+  return {.accepted = true, .read_reply = std::move(read_reply)};
 }
 
 void PostTracker::Unpin(PostState& post) {
@@ -610,6 +565,46 @@ bool PostTracker::Fail(const PeerId& peer, const Handle handle,
     cb = TakeReadyCallbackLocked(*post, nullptr);
   }
   if (cb != nullptr) std::move(cb)(Status::kFailure);
+  return true;
+}
+
+bool PostTracker::addResponderWriteLocked(
+    PostState& post, const Metadata& metadata,
+    const absl::Span<const RequestInfo> reqs) {
+  for (const RequestInfo& req : reqs) {
+    const absl::Span<Byte> buf =
+        ResolveCheckedBuffer(resolve_cb_, metadata, req);
+    if (ABSL_PREDICT_FALSE(buf.empty())) return false;
+    post.reqs.emplace(req.reqid, MakeReqState(buf.data(), req));
+  }
+  return true;
+}
+
+bool PostTracker::addResponderReadLocked(
+    PostState& post, const Metadata& metadata,
+    const absl::Span<const RequestInfo> reqs, ReadReply& reply) {
+  // Pre-pin before publishing so forged ACKs cannot fire completion before the
+  // caller adopts the TX pin.
+  post.active_pins = 1;
+  reply.reqs.reserve(reqs.size());
+  reply.req_infos.reserve(reqs.size());
+  for (const RequestInfo& req : reqs) {
+    const absl::Span<Byte> buf =
+        ResolveCheckedBuffer(resolve_cb_, metadata, req);
+    if (ABSL_PREDICT_FALSE(buf.empty())) return false;
+    post.reqs.emplace(req.reqid, MakeReqState(/*buf=*/nullptr, req));
+    reply.reqs.push_back(Request{
+        .op = Op::kWrite,
+        .laddr = buf.data(),
+        .raddr = nullptr,
+        .len = req.total_len,
+        .metadata = req.metadata,
+    });
+    RequestInfo reply_info = req;
+    reply_info.op = Op::kWrite;
+    reply_info.raddr = addr_t(0);
+    reply.req_infos.push_back(reply_info);
+  }
   return true;
 }
 

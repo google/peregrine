@@ -337,7 +337,8 @@ TEST_F(TcpChannelSessionTest, DrainsChunkExceedingRequestTotalLenSafely) {
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
   ASSERT_TRUE(
-      tracker_b_.AddResponder(peer_a_, Handle(5), reqs, {}, /*start_us=*/0));
+      tracker_b_.AddResponder(peer_a_, Handle(5), reqs, {}, /*start_us=*/0)
+          .accepted);
 
   // Malicious chunk claims len=32 (> total_len=16). Must be drained, not
   // written.
@@ -493,7 +494,8 @@ TEST_F(TcpChannelSessionTest, TracedDuplicateChunkStampsDoneStatusInReAck) {
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
   ASSERT_TRUE(
-      tracker_b_.AddResponder(peer_a_, Handle(66), reqs, {}, /*start_us=*/0));
+      tracker_b_.AddResponder(peer_a_, Handle(66), reqs, {}, /*start_us=*/0)
+          .accepted);
 
   // Mark chunk 1 (64 bytes) already completed so an incoming chunk 1 is a
   // duplicate.
@@ -740,36 +742,32 @@ TEST_F(TcpChannelSessionTest, ControlOnlyReadAndDataOnlyReplyCompleteRead) {
   auto pipe = std::make_shared<Pipe>();
 
   Status resp_status = Status::kInProgress;
-  std::unique_ptr<PostTracker> tracker_b;
   PeerWorkQueue queue_b;
-  tracker_b = std::make_unique<PostTracker>(
+  PostTracker tracker_b(
       metrics_b_, tracer_b_,
       [&](Status s, const Metadata&, absl::Span<const Metadata>) {
         resp_status = s;
       },
       [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
         return absl::MakeSpan(src);
-      },
-      [&](const PeerId& peer, std::shared_ptr<PostTracker::PostState> state,
-          std::vector<Request> reply_reqs,
-          std::vector<RequestInfo> reply_infos) {
-        ASSERT_EQ(peer, peer_a_);
-        ASSERT_EQ(reply_reqs.size(), 1);
-        auto reply = std::make_shared<QueuedPost>();
-        reply->post.handle = state->handle;
-        reply->post.requests = std::move(reply_reqs);
-        reply->req_infos = std::move(reply_infos);
-        // Leave `post_info` empty to exercise data-only TX.
-        reply->AdoptState(*tracker_b, std::move(state));
-        queue_b.Enqueue(std::move(reply));
       });
 
   TcpChannelSession session_a(std::make_unique<FakeStreamChannel>(pipe, true),
                               peer_b_, queue_a_, tracker_a_, metrics_a_,
                               tracer_a_, /*worker_id=*/0);
-  TcpChannelSession session_b(std::make_unique<FakeStreamChannel>(pipe, false),
-                              peer_a_, queue_b, *tracker_b, metrics_b_,
-                              tracer_b_, /*worker_id=*/0);
+  TcpChannelSession session_b(
+      std::make_unique<FakeStreamChannel>(pipe, false), peer_a_, queue_b,
+      tracker_b, metrics_b_, tracer_b_, /*worker_id=*/0,
+      [&](PostTracker::ReadReply reply) {
+        ASSERT_EQ(reply.reqs.size(), 1);
+        auto qp = std::make_shared<QueuedPost>();
+        qp->post.handle = reply.state->handle;
+        qp->post.requests = std::move(reply.reqs);
+        qp->req_infos = std::move(reply.req_infos);
+        // Leave `post_info` empty to exercise data-only TX.
+        qp->AdoptState(tracker_b, std::move(reply.state));
+        queue_b.Enqueue(std::move(qp));
+      });
 
   Status read_status = Status::kInProgress;
   std::vector<Request> read_reqs = {
@@ -985,7 +983,8 @@ TEST_F(TcpChannelSessionTest, DrainsDuplicatePostInfoWithoutDeserializing) {
         .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
     });
   }
-  ASSERT_TRUE(tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0));
+  ASSERT_TRUE(
+      tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0).accepted);
   EXPECT_EQ(resolve_calls, static_cast<int>(kNumReqs));
 
   // Build a duplicate PostInfo frame whose payload is deliberately corrupted
@@ -1075,7 +1074,8 @@ TEST_F(TcpChannelSessionTest,
   ASSERT_TRUE(receiver.DriveRx(has_more));
 
   // Sibling channel commits registration before channel 2 receives the payload.
-  ASSERT_TRUE(tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0));
+  ASSERT_TRUE(
+      tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0).accepted);
 
   pipe->a_to_b.insert(pipe->a_to_b.end(), hdr.len, 0xFF);
   ASSERT_TRUE(receiver.DriveRx(has_more));
@@ -1100,7 +1100,8 @@ TEST_F(TcpChannelSessionTest, DrainsDuplicateFailedPostInfoAndSendsFailure) {
       .op = Op::kWrite,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
-  ASSERT_FALSE(tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0));
+  ASSERT_FALSE(
+      tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0).accepted);
   EXPECT_EQ(recv_failures, 1);
 
   PostInfoHeader hdr = {};

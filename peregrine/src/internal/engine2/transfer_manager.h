@@ -61,14 +61,12 @@ class TransferManager final {
   // Must be called at most once before `Submit()`.
   void Start();
 
-  // Queues an outgoing post (with pre-built request descriptors and pre-pinned
-  // tracked state) for transfer without blocking. Adopts ownership of the
-  // caller's TX pin on `state`. Wakes active workers if channels are ready, and
-  // triggers asynchronous peer setup if needed. Set `send_post_info` to false
-  // for data-only replies whose handle is already registered on the peer.
+  // Queues an outgoing initiator post (with pre-built request descriptors and
+  // pre-pinned tracked state) for transfer without blocking. Adopts ownership
+  // of the caller's TX pin on `state`. Wakes active workers if channels are
+  // ready, and triggers asynchronous peer setup if needed.
   void Submit(const PeerId& peer, Post post, std::vector<RequestInfo> req_infos,
-              std::shared_ptr<PostTracker::PostState> state,
-              bool send_post_info = true);
+              std::shared_ptr<PostTracker::PostState> state);
 
   // Cancels queued work for a handle to a peer (optionally scoped by role).
   void Cancel(const PeerId& peer, Handle handle,
@@ -123,6 +121,9 @@ class TransferManager final {
   // paths remain.
   void onConnectFailed(const PeerId& peer, int32_t local_rail_id,
                        int32_t remote_rail_id, absl::Status status);
+
+  // Enqueues a data-only reply for a remote read directly on the peer's state.
+  void submitReadReply(PeerState& peer_state, PostTracker::ReadReply reply);
 
   // Marks every drained post failed in the tracker and releases its pin.
   void failPosts(std::vector<std::shared_ptr<QueuedPost>> posts);
