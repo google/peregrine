@@ -45,7 +45,15 @@
 namespace peregrine::internal::engine2 {
 namespace {
 
-constexpr int kMaxWorkers = 16;
+// Target workers per real NIC rail to saturate high-bandwidth links. Unused
+// workers sleep in `epoll_wait`, and keeping the pool fixed after construction
+// lets `pickWorker()` stay lock-free. Revisit this cap (or make it
+// configurable) if higher-bandwidth NICs (e.g. 400 Gbps+) need more workers or
+// hosts run many multi-rail instances.
+constexpr size_t kWorkersPerRail = 8;
+
+// Lightweight per-rail worker target for loopback / local tests.
+constexpr size_t kLoopbackWorkersPerRail = 2;
 
 }  // namespace
 
@@ -94,26 +102,32 @@ TransferManager::TransferManager(
           });
         }
       }) {
+  const size_t workers_per_rail =
+      self_.control_plane_listener.GetIpAddr().IsLoopback()
+          ? kLoopbackWorkersPerRail
+          : kWorkersPerRail;
+  const std::vector<int32_t> rails = ActiveRailIds(self_);
+
   // Pin workers to their rail's full NUMA-node CPU mask rather than 1:1 cores
   // so we preserve NUMA locality while avoiding hard collisions with NIC IRQ
   // cores and co-located Peregrine instances. Revisit excluding NIC IRQ CPUs
   // from the mask if softirq wake-affine contention or migration jitter
   // appears in profiles.
   absl::flat_hash_map<int, std::vector<int>> numa_cpus;
-  const std::vector<int32_t> rails = ActiveRailIds(self_);
-  const size_t total_workers = std::max<size_t>(
-      rails.size(), std::clamp(config_.num_conns_per_peer, 1, kMaxWorkers));
-  workers_.reserve(total_workers);
-  for (size_t i = 0; i < total_workers; ++i) {
-    const int32_t rail_id = rails[i % rails.size()];
+  int next_worker_id = 0;
+  for (const int32_t rail_id : rails) {
     const int numa_node = NumaNodeForRail(self_, rail_id);
     auto [it, inserted] = numa_cpus.try_emplace(numa_node);
     if (inserted) it->second = GetNumaCpus(numa_node);
-    workers_.push_back(
-        std::make_unique<Worker>(static_cast<int>(i), rail_id, it->second));
+    const std::vector<int>& worker_cpus = it->second;
     std::unique_ptr<RailWorkers>& pool = rail_workers_[rail_id];
     if (pool == nullptr) pool = std::make_unique<RailWorkers>();
-    pool->workers.push_back(workers_.back().get());
+    pool->workers.reserve(pool->workers.size() + workers_per_rail);
+    for (size_t i = 0; i < workers_per_rail; ++i) {
+      workers_.push_back(
+          std::make_unique<Worker>(next_worker_id++, rail_id, worker_cpus));
+      pool->workers.push_back(workers_.back().get());
+    }
   }
 }
 
@@ -199,6 +213,11 @@ void TransferManager::Cancel(const PeerId& peer, const Handle handle,
   if (PeerState* peer_state = findPeer(peer); peer_state != nullptr) {
     peer_state->Purge(handle, is_initiator);
   }
+}
+
+size_t TransferManager::NumWorkersForRail(const int32_t rail_id) const {
+  const auto it = rail_workers_.find(rail_id);
+  return it == rail_workers_.end() ? 0 : it->second->workers.size();
 }
 
 PeerState& TransferManager::getOrCreatePeer(const PeerId& peer) {

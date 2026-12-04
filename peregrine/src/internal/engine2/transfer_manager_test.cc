@@ -19,6 +19,7 @@
 #include "peregrine/src/internal/base/config.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
+#include "peregrine/src/internal/base/nicinfo.h"
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/channel/channel.h"
 #include "peregrine/src/internal/chunk/header.h"
@@ -31,6 +32,7 @@
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_event.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
+#include "peregrine/src/util/nic.h"
 
 namespace peregrine::internal::engine2 {
 namespace {
@@ -553,6 +555,50 @@ TEST_F(TransferManagerTest,
   absl::MutexLock lock(lookup_mu);
   EXPECT_EQ(lookup_count, 1);
   EXPECT_EQ(metrics_.write.errors.Value(), 0);
+}
+
+TEST_F(TransferManagerTest, LoopbackWorkerCountIsCappedIndependentlyOfConns) {
+  Config cfg;
+  cfg.num_conns_per_peer = 16;
+  cfg.allowed_devices = {"lo"};
+  auto tm = TransferManager::Create(
+      cfg, self_, tracker_, metrics_, tracer_,
+      [](const PeerId&) -> absl::StatusOr<HostInfo> {
+        return absl::UnavailableError("unused");
+      },
+      ChannelManager::Create(cfg, self_, metrics_));
+  ASSERT_THAT(tm, NotNull());
+  EXPECT_EQ(tm->NumWorkersForRail(0), 2);
+  EXPECT_EQ(tm->NumWorkers(), 2);
+}
+
+TEST_F(TransferManagerTest, NonLoopbackSizesWorkersPerRailDecoupledFromConns) {
+  HostInfo multi_rail_host;
+  multi_rail_host.control_plane_listener = Endpoint::Create("10.0.0.1:10050");
+  multi_rail_host.tcp_nics = {
+      {.rail_id = 0, .pci = {.numa_node = -1}, .if_name = "sim_eth0"},
+      {.rail_id = 1, .pci = {.numa_node = -1}, .if_name = "sim_eth1"},
+  };
+  multi_rail_host.data_plane_listeners = {
+      NicInfo("sim_eth0", util::NicType::kIP,
+              {Endpoint::Create("10.0.0.1:40001")}),
+      NicInfo("sim_eth1", util::NicType::kIP,
+              {Endpoint::Create("10.0.1.1:40002")}),
+  };
+
+  Config cfg;
+  cfg.num_conns_per_peer = 1;  // receiver-side default must not starve workers
+  auto tm = TransferManager::Create(
+      cfg, multi_rail_host, tracker_, metrics_, tracer_,
+      [](const PeerId&) -> absl::StatusOr<HostInfo> {
+        return absl::UnavailableError("unused");
+      },
+      ChannelManager::Create(Config{}, self_, metrics_));
+  ASSERT_THAT(tm, NotNull());
+
+  EXPECT_EQ(tm->NumWorkersForRail(0), 8);
+  EXPECT_EQ(tm->NumWorkersForRail(1), 8);
+  EXPECT_EQ(tm->NumWorkers(), 16);
 }
 
 }  // namespace

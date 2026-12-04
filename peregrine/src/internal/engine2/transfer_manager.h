@@ -74,6 +74,12 @@ class TransferManager final {
   void Cancel(const PeerId& peer, Handle handle,
               std::optional<bool> is_initiator = std::nullopt);
 
+  // Returns the total number of workers owned by this manager.
+  size_t NumWorkers() const { return workers_.size(); }
+
+  // Returns the number of workers assigned to `rail_id` (0 if none).
+  size_t NumWorkersForRail(int32_t rail_id) const;
+
  private:
   // Queued cold-start setup request along with the triggering post's trace.
   struct SetupRequest {
