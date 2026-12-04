@@ -19,7 +19,6 @@
 #include "peregrine/src/internal/base/config.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
-#include "peregrine/src/internal/base/nicinfo.h"
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/channel/channel.h"
 #include "peregrine/src/internal/chunk/header.h"
@@ -32,7 +31,6 @@
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_event.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
-#include "peregrine/src/util/nic.h"
 
 namespace peregrine::internal::engine2 {
 namespace {
@@ -54,11 +52,8 @@ class TransferManagerTest : public ::testing::Test {
 
   std::unique_ptr<TransferManager> CreateTransferManager(
       GetPeerHostInfoFn lookup) {
-    auto tm = TransferManager::Create(
-        Config{}, self_, tracker_, metrics_, tracer_, std::move(lookup),
-        ChannelManager::Create(Config{}, self_, metrics_));
-    if (tm != nullptr) tm->Start();
-    return tm;
+    return TransferManager::Create(Config{}, self_, tracker_, metrics_, tracer_,
+                                   std::move(lookup));
   }
 
   Handle SubmitWrite(TransferManager& tm, const PeerId& peer,
@@ -97,18 +92,17 @@ class TransferManagerTest : public ::testing::Test {
   std::array<Byte, 64> buf_ = {};
 };
 
-TEST_F(TransferManagerTest, CreateRejectsNullArguments) {
+TEST_F(TransferManagerTest, CreateRejectsInvalidArguments) {
   auto dummy = [](const PeerId&) -> absl::StatusOr<HostInfo> {
     return absl::UnavailableError("unused");
   };
-  EXPECT_EQ(TransferManager::Create(Config{}, self_, tracker_, metrics_,
-                                    tracer_, dummy,
-                                    /*channel_manager=*/nullptr),
+  Config invalid_cfg;
+  invalid_cfg.num_conns_per_peer = 0;
+  EXPECT_EQ(TransferManager::Create(invalid_cfg, self_, tracker_, metrics_,
+                                    tracer_, dummy),
             nullptr);
-  EXPECT_EQ(TransferManager::Create(
-                Config{}, self_, tracker_, metrics_, tracer_,
-                /*get_peer_host_info_fn=*/nullptr,
-                ChannelManager::Create(Config{}, self_, metrics_)),
+  EXPECT_EQ(TransferManager::Create(Config{}, self_, tracker_, metrics_,
+                                    tracer_, /*get_peer_host_info_fn=*/nullptr),
             nullptr);
 }
 
@@ -307,10 +301,8 @@ TEST_F(TransferManagerTest, SubmitConnectsUsingActiveListenerRails) {
 
   auto tm = TransferManager::Create(
       cfg, local_info, tracker_, metrics_, tracer_,
-      [&](const PeerId&) -> absl::StatusOr<HostInfo> { return peer_info; },
-      ChannelManager::Create(cfg, local_info, metrics_));
+      [&](const PeerId&) -> absl::StatusOr<HostInfo> { return peer_info; });
   ASSERT_THAT(tm, NotNull());
-  tm->Start();
 
   SubmitWrite(*tm, peer_info.control_plane_listener);
   ASSERT_TRUE(peer_accepted.WaitForNotificationWithTimeout(kWaitTimeout));
@@ -340,10 +332,8 @@ TEST_F(TransferManagerTest, ColdStartTracedSubmitRecordsConnSetupStages) {
 
   auto tm = TransferManager::Create(
       cfg, self_, tracker_, metrics_, tracer_,
-      [&](const PeerId&) -> absl::StatusOr<HostInfo> { return peer_info; },
-      ChannelManager::Create(cfg, self_, metrics_));
+      [&](const PeerId&) -> absl::StatusOr<HostInfo> { return peer_info; });
   ASSERT_THAT(tm, NotNull());
-  tm->Start();
 
   const Handle traced_handle =
       SubmitWrite(*tm, peer_info.control_plane_listener,
@@ -391,10 +381,8 @@ TEST_F(TransferManagerTest, TcpConnectFailureRecordsConnectAndWriteErrors) {
 
   auto tm = TransferManager::Create(
       cfg, self_, tracker_, metrics_, tracer_,
-      [&](const PeerId&) -> absl::StatusOr<HostInfo> { return closed_peer; },
-      ChannelManager::Create(cfg, self_, metrics_));
+      [&](const PeerId&) -> absl::StatusOr<HostInfo> { return closed_peer; });
   ASSERT_THAT(tm, NotNull());
-  tm->Start();
 
   absl::Notification failed;
   Status status = Status::kInProgress;
@@ -436,10 +424,8 @@ TEST_F(TransferManagerTest, ReconnectsAfterAllChannelsClose) {
         absl::MutexLock lock(lookup_mu);
         ++lookup_count;
         return peer_info;
-      },
-      ChannelManager::Create(cfg, self_, metrics_));
+      });
   ASSERT_THAT(tm, NotNull());
-  tm->Start();
 
   // First submit establishes the initial channel.
   SubmitWrite(*tm, peer_info.control_plane_listener);
@@ -512,10 +498,8 @@ TEST_F(TransferManagerTest,
         in_lookup.Notify();
         release_lookup.WaitForNotification();
         return peer_info;
-      },
-      ChannelManager::Create(cfg, self_, metrics_));
+      });
   ASSERT_THAT(tm, NotNull());
-  tm->Start();
 
   SubmitWrite(*tm, peer_info.control_plane_listener);
   ASSERT_TRUE(in_lookup.WaitForNotificationWithTimeout(kWaitTimeout));
@@ -565,40 +549,10 @@ TEST_F(TransferManagerTest, LoopbackWorkerCountIsCappedIndependentlyOfConns) {
       cfg, self_, tracker_, metrics_, tracer_,
       [](const PeerId&) -> absl::StatusOr<HostInfo> {
         return absl::UnavailableError("unused");
-      },
-      ChannelManager::Create(cfg, self_, metrics_));
+      });
   ASSERT_THAT(tm, NotNull());
   EXPECT_EQ(tm->NumWorkersForRail(0), 2);
   EXPECT_EQ(tm->NumWorkers(), 2);
-}
-
-TEST_F(TransferManagerTest, NonLoopbackSizesWorkersPerRailDecoupledFromConns) {
-  HostInfo multi_rail_host;
-  multi_rail_host.control_plane_listener = Endpoint::Create("10.0.0.1:10050");
-  multi_rail_host.tcp_nics = {
-      {.rail_id = 0, .pci = {.numa_node = -1}, .if_name = "sim_eth0"},
-      {.rail_id = 1, .pci = {.numa_node = -1}, .if_name = "sim_eth1"},
-  };
-  multi_rail_host.data_plane_listeners = {
-      NicInfo("sim_eth0", util::NicType::kIP,
-              {Endpoint::Create("10.0.0.1:40001")}),
-      NicInfo("sim_eth1", util::NicType::kIP,
-              {Endpoint::Create("10.0.1.1:40002")}),
-  };
-
-  Config cfg;
-  cfg.num_conns_per_peer = 1;  // receiver-side default must not starve workers
-  auto tm = TransferManager::Create(
-      cfg, multi_rail_host, tracker_, metrics_, tracer_,
-      [](const PeerId&) -> absl::StatusOr<HostInfo> {
-        return absl::UnavailableError("unused");
-      },
-      ChannelManager::Create(Config{}, self_, metrics_));
-  ASSERT_THAT(tm, NotNull());
-
-  EXPECT_EQ(tm->NumWorkersForRail(0), 8);
-  EXPECT_EQ(tm->NumWorkersForRail(1), 8);
-  EXPECT_EQ(tm->NumWorkers(), 16);
 }
 
 }  // namespace

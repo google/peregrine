@@ -24,7 +24,6 @@
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/engine2/assumptions.h"
-#include "peregrine/src/internal/engine2/channel_manager.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
 #include "peregrine/src/internal/engine2/post.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
@@ -82,21 +81,13 @@ std::unique_ptr<Engine> Engine::Create(
   auto engine =
       absl::WrapUnique(new Engine(config, self, std::move(recv_post_callback),
                                   std::move(resolve_addr_callback)));
-  std::unique_ptr<ChannelManager> channel_manager =
-      ChannelManager::Create(config, self, engine->metrics_);
-  if (ABSL_PREDICT_FALSE(channel_manager == nullptr)) {
-    LOG(ERROR) << "failed to create channel manager";
-    return nullptr;
-  }
-
   engine->transfer_manager_ = TransferManager::Create(
       config, self, engine->tracker_, engine->metrics_, engine->tracer_,
-      std::move(get_peer_host_info_fn), std::move(channel_manager));
+      std::move(get_peer_host_info_fn));
   if (ABSL_PREDICT_FALSE(engine->transfer_manager_ == nullptr)) {
     LOG(ERROR) << "failed to create transfer manager";
     return nullptr;
   }
-  engine->transfer_manager_->Start();
   return engine;
 }
 

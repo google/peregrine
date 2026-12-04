@@ -35,31 +35,29 @@
 
 namespace peregrine::internal::engine2 {
 
-// Coordinates per-peer setup, work queuing, and workers.
+// Executes data-plane transfers across peers.
+//
+// Accepts submitted posts without blocking, lazily establishes and accepts
+// peer connections across local NIC rails, and drives chunk transmission and
+// reception (including read replies) to completion or failure.
 //
 // Thread-safety: This class is thread-safe.
 class TransferManager final {
  public:
-  // Creates a transfer manager for the local host (which must outlive it),
-  // using the supplied tracker, metrics, and tracer to record transfer state.
-  // Takes ownership of the channel manager. Call `Start()` after storing the
-  // returned pointer to begin accepting connections and driving peer setup.
-  // Returns nullptr on failure.
+  // Creates and starts a transfer manager for the local host, populating
+  // `self.data_plane_listeners` and spawning per-rail workers to accept
+  // connections and drive peer setup. `self`, `tracker`, `metrics`, and
+  // `tracer` must outlive the manager. Returns nullptr on failure.
   static std::unique_ptr<TransferManager> Create(
-      const Config& config, const HostInfo& self, PostTracker& tracker,
+      const Config& config, HostInfo& self, PostTracker& tracker,
       EngineMetrics& metrics, TraceRecorder& tracer,
-      GetPeerHostInfoFn get_peer_host_info_fn,
-      std::unique_ptr<ChannelManager> channel_manager);
+      GetPeerHostInfoFn get_peer_host_info_fn);
 
   DISALLOW_COPY(TransferManager);
   DISALLOW_MOVE(TransferManager);
 
   // Stops the setup thread, then the channel manager, then workers and peers.
   ~TransferManager();
-
-  // Starts accepting inbound connections and running asynchronous peer setup.
-  // Must be called at most once before `Submit()`.
-  void Start();
 
   // Queues an outgoing initiator post (with pre-built request descriptors and
   // pre-pinned tracked state) for transfer without blocking. Adopts ownership
@@ -115,7 +113,8 @@ class TransferManager final {
   // Marks the peer ready, creates a channel session, and hands it to a worker
   // on the local rail with per-channel close cleanup.
   void onChannelReady(const PeerId& peer, int32_t local_rail_id,
-                      bool is_outbound, std::unique_ptr<Channel> ch);
+                      int32_t remote_rail_id, bool is_outbound,
+                      std::unique_ptr<Channel> ch);
 
   // Records a connect failure and fails queued posts if no active or in-flight
   // paths remain.
@@ -155,7 +154,6 @@ class TransferManager final {
   std::unique_ptr<ChannelManager> channel_manager_;
 
   // Asynchronous cold-start peer setup queue and background thread.
-  bool started_ = false;
   absl::Mutex setup_mu_;
   bool setup_stop_ ABSL_GUARDED_BY(setup_mu_) = false;
   std::deque<SetupRequest> setup_queue_ ABSL_GUARDED_BY(setup_mu_);

@@ -11,6 +11,7 @@
 #include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -57,10 +58,9 @@ constexpr size_t kLoopbackWorkersPerRail = 2;
 }  // namespace
 
 std::unique_ptr<TransferManager> TransferManager::Create(
-    const Config& config, const HostInfo& self, PostTracker& tracker,
+    const Config& config, HostInfo& self, PostTracker& tracker,
     EngineMetrics& metrics, TraceRecorder& tracer,
-    GetPeerHostInfoFn get_peer_host_info_fn,
-    std::unique_ptr<ChannelManager> channel_manager) {
+    GetPeerHostInfoFn get_peer_host_info_fn) {
   if (ABSL_PREDICT_FALSE(!config.IsValid())) {
     LOG(ERROR) << "invalid config";
     return nullptr;
@@ -69,13 +69,24 @@ std::unique_ptr<TransferManager> TransferManager::Create(
     LOG(ERROR) << "null peer host info lookup";
     return nullptr;
   }
+  std::unique_ptr<ChannelManager> channel_manager =
+      ChannelManager::Create(config, self, metrics);
   if (ABSL_PREDICT_FALSE(channel_manager == nullptr)) {
-    LOG(ERROR) << "null channel manager";
+    LOG(ERROR) << "failed to create channel manager";
     return nullptr;
   }
-  return absl::WrapUnique(new TransferManager(
-      config, self, tracker, metrics, tracer,
-      std::move(get_peer_host_info_fn), std::move(channel_manager)));
+
+  auto tm = absl::WrapUnique(new TransferManager(
+      config, self, tracker, metrics, tracer, std::move(get_peer_host_info_fn),
+      std::move(channel_manager)));
+  TransferManager* const raw = tm.get();
+  tm->setup_thread_ = util::Jthread(&TransferManager::setupLoop, raw);
+  tm->channel_manager_->Start(
+      /*on_channel_ready=*/absl::bind_front(&TransferManager::onChannelReady,
+                                            raw),
+      /*on_connect_failed=*/absl::bind_front(&TransferManager::onConnectFailed,
+                                             raw));
+  return tm;
 }
 
 TransferManager::TransferManager(
@@ -128,22 +139,6 @@ TransferManager::TransferManager(
       pool->workers.push_back(workers_.back().get());
     }
   }
-}
-
-void TransferManager::Start() {
-  DCHECK(!started_);
-  started_ = true;
-  channel_manager_->Start(
-      [this](const PeerId& peer, int32_t local_rail_id,
-             int32_t /*remote_rail_id*/, bool is_outbound,
-             std::unique_ptr<Channel> ch) {
-        onChannelReady(peer, local_rail_id, is_outbound, std::move(ch));
-      },
-      [this](const PeerId& peer, int32_t local_rail_id, int32_t remote_rail_id,
-             absl::Status status) {
-        onConnectFailed(peer, local_rail_id, remote_rail_id, std::move(status));
-      });
-  setup_thread_ = util::Jthread([this] { setupLoop(); });
 }
 
 TransferManager::~TransferManager() {
@@ -285,6 +280,7 @@ void TransferManager::setupPeer(const SetupRequest& req) {
 
 void TransferManager::onChannelReady(const PeerId& peer,
                                      const int32_t local_rail_id,
+                                     const int32_t /*remote_rail_id*/,
                                      const bool is_outbound,
                                      std::unique_ptr<Channel> ch) {
   static_assert(assumptions::kDuplicateChannelsAllowedOnSimultaneousConnect);
