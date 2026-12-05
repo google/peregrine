@@ -50,15 +50,15 @@ std::optional<ChunkClaim> PeerWorkQueue::TryPull() {
 
 void PeerWorkQueue::Purge(const Handle handle,
                           const std::optional<bool> is_initiator) {
-  // Drop removed posts after releasing `mu_` so deferred unpin callbacks never
-  // run under the queue lock.
+  // Drop removed posts after releasing `mu_` so deferred completion callbacks
+  // never run under the queue lock.
   std::vector<std::shared_ptr<QueuedPost>> removed;
   {
     absl::MutexLock lock(mu_);
     std::erase_if(queue_, [handle, is_initiator, &removed](Entry& entry) {
       if (entry.post->post.handle != handle) return false;
       if (is_initiator.has_value()) {
-        const auto& state = entry.post->state();
+        const auto& state = entry.post->state;
         if (state != nullptr && state->is_initiator != *is_initiator) {
           return false;
         }

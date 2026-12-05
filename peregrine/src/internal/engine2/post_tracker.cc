@@ -66,18 +66,6 @@ PostTracker::PostState::Req MakeReqState(Byte* const buf,
   };
 }
 
-// Extracts any deliverable callback once the post is terminal and unpinned.
-PostTracker::OnDone TakeReadyCallbackLocked(PostTracker::PostState& post,
-                                            Status* const status_out)
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(post.mu) {
-  if (post.active_pins > 0) return nullptr;
-  if (!post.failed && post.remaining_chunks > 0) return nullptr;
-  if (status_out != nullptr) {
-    *status_out = post.failed ? Status::kFailure : Status::kSuccess;
-  }
-  return std::move(post.on_done);
-}
-
 // Validates wire descriptors (uniform op, chunk geometry, no chunk overflow,
 // and unique request IDs) before taking locks or calling user callbacks.
 bool ValidateResponderReqs(const absl::Span<const RequestInfo> reqs,
@@ -155,6 +143,20 @@ bool IsValidRxChunk(const PostTracker::PostState::Req& req,
 
 }  // namespace
 
+PostTracker::PostState::~PostState() {
+  // Only deliver completion if the post reached a terminal state; non-terminal
+  // teardown (e.g., AddInitiator validation failure or engine shutdown) drops
+  // silently without firing user callbacks.
+  if (terminal_status != Status::kInProgress && on_done != nullptr) {
+    std::move(on_done)(terminal_status);
+    if (callback_tracer != nullptr && is_initiator && op == Op::kWrite &&
+        terminal_status == Status::kSuccess) {
+      callback_tracer->RecordCallbackDone(trace_ctx, handle,
+                                          completion_worker_id);
+    }
+  }
+}
+
 PostTracker::PostTracker(EngineMetrics& metrics, TraceRecorder& tracer,
                          RecvPostCallback recv_cb,
                          ResolveAddrCallback resolve_cb)
@@ -182,18 +184,26 @@ PostTracker::AddInitiator(const PeerId& peer,
     return absl::InvalidArgumentError("unsupported op");
   }
 
-  // 2. Build per-request chunk state and pre-pin before table insertion.
+  // 2. Build per-request chunk state before publishing into the table.
+  const bool is_polled = (on_complete == nullptr);
   auto post = std::make_shared<PostState>();
   post->peer = peer;
   post->op = op;
   post->is_initiator = true;
-  post->polled = (on_complete == nullptr);
   post->start_mono_us = start_mono_us;
   post->trace_ctx = trace_ctx;
+  if (!is_polled) post->callback_tracer = &tracer_;
 
   {
     absl::MutexLock post_lock(post->mu);
-    post->on_done = std::move(on_complete);
+    if (is_polled) {
+      PostState* const raw = post.get();
+      post->on_done = [this, raw](const Status status) {
+        recordPolledCompletion(raw->handle, status);
+      };
+    } else {
+      post->on_done = std::move(on_complete);
+    }
 
     uint64_t total_chunks = 0;
     post->reqs.reserve(req_infos.size());
@@ -226,44 +236,62 @@ PostTracker::AddInitiator(const PeerId& peer,
       }
     }
     post->remaining_chunks = static_cast<uint32_t>(total_chunks);
-    // Pre-pin before publishing so a concurrent wire event cannot finalize the
-    // post before TX submission adopts the pin.
-    post->active_pins = 1;
   }
 
-  // 3. Allocate a unique handle and publish into the initiator table.
-  absl::MutexLock lock(initiator_mu_);
+  // 3. Allocate a handle unused in both `polled_posts_` and `initiator_posts_`
+  // without nesting locks, publishing the poll entry before exposing `post`.
+  bool inserted = false;
   for (int attempt = 0; attempt < kMaxHandleAttempts; ++attempt) {
-    post->handle = GenNextHandle(next_handle_);
-    if (initiator_posts_.try_emplace(post->handle, post).second) return post;
+    const Handle candidate = GenNextHandle(next_handle_);
+    bool handle_taken = false;
+    if (is_polled) {
+      absl::MutexLock poll_lock(poll_mu_);
+      handle_taken =
+          !polled_posts_
+               .try_emplace(candidate, PollEntry{.status = Status::kInProgress,
+                                                 .trace_ctx = trace_ctx})
+               .second;
+    } else {
+      absl::ReaderMutexLock poll_lock(poll_mu_);
+      handle_taken = polled_posts_.contains(candidate);
+    }
+    if (ABSL_PREDICT_FALSE(handle_taken)) continue;
+
+    {
+      absl::MutexLock lock(initiator_mu_);
+      post->handle = candidate;
+      if (ABSL_PREDICT_TRUE(
+              initiator_posts_.try_emplace(candidate, post).second)) {
+        inserted = true;
+        break;
+      }
+    }
+    if (is_polled) {
+      absl::MutexLock poll_lock(poll_mu_);
+      polled_posts_.erase(candidate);
+    }
   }
-  return absl::ResourceExhaustedError("failed to allocate unique handle");
+  if (ABSL_PREDICT_FALSE(!inserted)) {
+    return absl::ResourceExhaustedError("failed to allocate unique handle");
+  }
+  return post;
 }
 
 absl::StatusOr<Status> PostTracker::Poll(const Handle handle) {
   Status status = Status::kInProgress;
   TraceContext trace_ctx;
   {
-    absl::MutexLock lock(initiator_mu_);
-    const auto it = initiator_posts_.find(handle);
-    if (ABSL_PREDICT_FALSE(it == initiator_posts_.end() ||
-                           !it->second->polled)) {
+    absl::MutexLock lock(poll_mu_);
+    const auto it = polled_posts_.find(handle);
+    if (ABSL_PREDICT_FALSE(it == polled_posts_.end())) {
       return absl::NotFoundError("handle not found");
     }
-    const std::shared_ptr<PostState>& post = it->second;
-    {
-      absl::MutexLock post_lock(post->mu);
-      if (post->active_pins > 0) return Status::kInProgress;
-      if (post->failed) {
-        status = Status::kFailure;
-      } else if (post->remaining_chunks == 0) {
-        status = Status::kSuccess;
-      } else {
-        return Status::kInProgress;
-      }
+    if (it->second.status == Status::kInProgress) {
+      return Status::kInProgress;
     }
-    trace_ctx = post->trace_ctx;
-    initiator_posts_.erase(it);
+    status = it->second.status;
+    trace_ctx = it->second.trace_ctx;
+    polled_posts_.erase(it);
   }
   tracer_.RecordPollReaped(trace_ctx, handle);
   return status;
@@ -358,27 +386,6 @@ PostTracker::ResponderResult PostTracker::AddResponder(
   return {.accepted = true, .read_reply = std::move(read_reply)};
 }
 
-void PostTracker::Unpin(PostState& post) {
-  OnDone cb;
-  Status status = Status::kInProgress;
-  int completion_worker_id = 0;
-  {
-    absl::MutexLock lock(post.mu);
-    DCHECK_GT(post.active_pins, 0);
-    --post.active_pins;
-    cb = TakeReadyCallbackLocked(post, &status);
-    completion_worker_id = post.completion_worker_id;
-  }
-  if (cb != nullptr) {
-    std::move(cb)(status);
-    if (post.is_initiator && post.op == Op::kWrite &&
-        status == Status::kSuccess) {
-      tracer_.RecordCallbackDone(post.trace_ctx, post.handle,
-                                 completion_worker_id);
-    }
-  }
-}
-
 PostTracker::ChunkState PostTracker::AcquireRxChunk(
     const PeerId& peer, const DataHeader& chunk,
     std::shared_ptr<PostState>* const post_out, Byte** const dst_out) {
@@ -388,23 +395,26 @@ PostTracker::ChunkState PostTracker::AcquireRxChunk(
 
   auto try_acquire = [&](std::shared_ptr<PostState> post) -> ChunkState {
     if (post == nullptr) return ChunkState::kInvalid;
-    absl::MutexLock post_lock(post->mu);
-    if (ABSL_PREDICT_FALSE(post->failed)) return ChunkState::kInvalid;
-    const auto req_it = post->reqs.find(chunk.reqid);
-    if (ABSL_PREDICT_FALSE(req_it == post->reqs.end())) {
-      return ChunkState::kInvalid;
-    }
-    PostState::Req& req = req_it->second;
-    if (ABSL_PREDICT_FALSE(!IsValidRxChunk(req, chunk))) {
-      return ChunkState::kInvalid;
-    }
+    {
+      absl::MutexLock post_lock(post->mu);
+      if (ABSL_PREDICT_FALSE(post->terminal_status != Status::kInProgress)) {
+        return ChunkState::kInvalid;
+      }
+      const auto req_it = post->reqs.find(chunk.reqid);
+      if (ABSL_PREDICT_FALSE(req_it == post->reqs.end())) {
+        return ChunkState::kInvalid;
+      }
+      PostState::Req& req = req_it->second;
+      if (ABSL_PREDICT_FALSE(!IsValidRxChunk(req, chunk))) {
+        return ChunkState::kInvalid;
+      }
 
-    ChunkState& slot = req.chunks[chunk.index.value()];
-    if (ABSL_PREDICT_FALSE(slot != ChunkState::kEmpty)) return slot;
+      ChunkState& slot = req.chunks[chunk.index.value()];
+      if (ABSL_PREDICT_FALSE(slot != ChunkState::kEmpty)) return slot;
 
-    slot = ChunkState::kBusy;
-    ++post->active_pins;
-    if (dst_out != nullptr) *dst_out = req.buf + chunk.byte_offset;
+      slot = ChunkState::kBusy;
+      if (dst_out != nullptr) *dst_out = req.buf + chunk.byte_offset;
+    }
     if (post_out != nullptr) *post_out = std::move(post);
     return ChunkState::kEmpty;
   };
@@ -418,14 +428,12 @@ PostTracker::ChunkState PostTracker::AcquireRxChunk(
 }
 
 void PostTracker::ReleaseRxChunk(const DataHeader& chunk,
-                                 const std::shared_ptr<PostState>& post,
+                                 std::shared_ptr<PostState> post,
                                  const bool success) {
   if (ABSL_PREDICT_FALSE(post == nullptr)) return;
 
-  // 1. Update chunk/post progress and drop the RX pin unless completing.
+  // 1. Update chunk/post progress.
   bool post_completed = false;
-  OnDone cb;
-  Status cb_status = Status::kInProgress;
   {
     absl::MutexLock post_lock(post->mu);
     const auto req_it = post->reqs.find(chunk.reqid);
@@ -435,27 +443,23 @@ void PostTracker::ReleaseRxChunk(const DataHeader& chunk,
     const uint32_t idx = chunk.index.value();
     DCHECK_LT(idx, req.chunks.size());
     DCHECK_EQ(req.chunks[idx], ChunkState::kBusy);
-    DCHECK_GT(post->active_pins, 0);
 
     if (success) {
       req.chunks[idx] = ChunkState::kDone;
       DCHECK_GT(req.remaining, 0);
       --req.remaining;
       DCHECK_GT(post->remaining_chunks, 0);
-      if (--post->remaining_chunks == 0 && !post->failed) post_completed = true;
+      if (--post->remaining_chunks == 0 &&
+          post->terminal_status == Status::kInProgress) {
+        post->terminal_status = Status::kSuccess;
+        post_completed = true;
+      }
     } else {
       req.chunks[idx] = ChunkState::kEmpty;
     }
-    // Keep the RX pin held across latency recording and eviction so a
-    // concurrent Unpin() or Poll() cannot observe completion before they
-    // finish.
-    if (!post_completed) {
-      --post->active_pins;
-      cb = TakeReadyCallbackLocked(*post, &cb_status);
-    }
   }
 
-  // 2. Record latency, evict, and drop the completion pin unlocked.
+  // 2. Record latency and evict while local `post` keeps ~PostState() deferred.
   if (post_completed) {
     if (post->start_mono_us != 0) {
       const uint64_t dur = util::MonoNowUs() - post->start_mono_us;
@@ -464,22 +468,19 @@ void PostTracker::ReleaseRxChunk(const DataHeader& chunk,
       hist.Record(dur);
     }
     evictIfMatch(post);
-    Unpin(*post);
-    return;
   }
-  if (cb != nullptr) std::move(cb)(cb_status);
 }
 
 bool PostTracker::AckTxChunk(const PeerId& peer, const DataHeader& chunk,
                              const int worker_id) {
   bool req_done = false;
   bool post_completed = false;
-  bool hold_pin = false;
 
   auto try_ack = [&](const std::shared_ptr<PostState>& post) -> bool {
     if (post == nullptr) return false;
     absl::MutexLock post_lock(post->mu);
-    if (ABSL_PREDICT_FALSE(post->failed || post->remaining_chunks == 0)) {
+    if (ABSL_PREDICT_FALSE(post->terminal_status != Status::kInProgress ||
+                           post->remaining_chunks == 0)) {
       return false;
     }
     const auto req_it = post->reqs.find(chunk.reqid);
@@ -494,18 +495,15 @@ bool PostTracker::AckTxChunk(const PeerId& peer, const DataHeader& chunk,
     req_done = (--req.remaining == 0);
     DCHECK_GT(post->remaining_chunks, 0);
     if (--post->remaining_chunks == 0) {
-      post_completed = true;
+      post->terminal_status = Status::kSuccess;
       post->completion_worker_id = worker_id;
+      post_completed = true;
     }
-    // Hold a pin across post-lock tracing, latency recording, and eviction so
-    // a concurrent Unpin() or Poll() cannot observe completion early.
-    hold_pin = post_completed || (req_done && post->is_initiator);
-    if (hold_pin) ++post->active_pins;
     return true;
   };
 
   // 1. Try peer-bound initiator write first; fall back to responder read if
-  // absent, terminal (e.g. un-reaped polled write), or unmatched.
+  // absent or unmatched.
   std::shared_ptr<PostState> post =
       findInitiator(peer, chunk.handle, Op::kWrite);
   if (!try_ack(post)) {
@@ -513,7 +511,8 @@ bool PostTracker::AckTxChunk(const PeerId& peer, const DataHeader& chunk,
     if (!try_ack(post)) return false;
   }
 
-  // 2. Record traces/latency, evict if complete, and drop the pin unlocked.
+  // 2. Record traces/latency and evict while local `post` keeps ~PostState()
+  // deferred until after these finish.
   if (req_done && post->is_initiator) {
     tracer_.RecordRequestDone(post->trace_ctx, post->handle, chunk.reqid,
                               chunk.index, worker_id);
@@ -529,42 +528,39 @@ bool PostTracker::AckTxChunk(const PeerId& peer, const DataHeader& chunk,
     }
     evictIfMatch(post);
   }
-  if (hold_pin) Unpin(*post);
   return post_completed;
 }
 
 bool PostTracker::Fail(const PeerId& peer, const Handle handle,
                        const bool is_initiator) {
-  // 1. Locate (and evict if callback-driven) the target post in its role table.
+  // 1. Locate and evict the target post from its role table. Declared before
+  // locks so ~PostState() always runs after every mutex is released.
   std::shared_ptr<PostState> post;
   if (is_initiator) {
     absl::MutexLock lock(initiator_mu_);
     const auto it = initiator_posts_.find(handle);
     if (it == initiator_posts_.end() || it->second->peer != peer) return false;
-    post = it->second;
-    if (!post->polled) initiator_posts_.erase(it);
+    post = std::move(it->second);
+    initiator_posts_.erase(it);
   } else {
     absl::MutexLock lock(responder_mu_);
     const auto it = responder_posts_.find({peer, handle});
     if (it == responder_posts_.end()) return false;
-    post = it->second;
+    post = std::move(it->second);
     responder_posts_.erase(it);
   }
 
-  // 2. Mark failed once, bump initiator error metrics, and run or defer cb.
-  OnDone cb;
+  // 2. Mark failed once and bump initiator error metrics.
   {
     absl::MutexLock post_lock(post->mu);
-    if (post->failed || post->remaining_chunks == 0) return false;
-    post->failed = true;
+    if (post->terminal_status != Status::kInProgress) return false;
+    post->terminal_status = Status::kFailure;
     if (post->is_initiator) {
       auto& op_metrics =
           post->op == Op::kWrite ? metrics_.write : metrics_.read;
       op_metrics.errors.Add(1);
     }
-    cb = TakeReadyCallbackLocked(*post, nullptr);
   }
-  if (cb != nullptr) std::move(cb)(Status::kFailure);
   return true;
 }
 
@@ -583,9 +579,6 @@ bool PostTracker::addResponderWriteLocked(
 bool PostTracker::addResponderReadLocked(
     PostState& post, const Metadata& metadata,
     const absl::Span<const RequestInfo> reqs, ReadReply& reply) {
-  // Pre-pin before publishing so forged ACKs cannot fire completion before the
-  // caller adopts the TX pin.
-  post.active_pins = 1;
   reply.reqs.reserve(reqs.size());
   reply.req_infos.reserve(reqs.size());
   for (const RequestInfo& req : reqs) {
@@ -606,6 +599,14 @@ bool PostTracker::addResponderReadLocked(
     reply.req_infos.push_back(reply_info);
   }
   return true;
+}
+
+void PostTracker::recordPolledCompletion(const Handle handle,
+                                         const Status status) {
+  absl::MutexLock lock(poll_mu_);
+  if (const auto it = polled_posts_.find(handle); it != polled_posts_.end()) {
+    it->second.status = status;
+  }
 }
 
 std::shared_ptr<PostTracker::PostState> PostTracker::findInitiator(
@@ -631,7 +632,6 @@ std::shared_ptr<PostTracker::PostState> PostTracker::findResponder(
 
 void PostTracker::evictIfMatch(const std::shared_ptr<PostState>& post) {
   if (post->is_initiator) {
-    if (post->polled) return;
     absl::MutexLock lock(initiator_mu_);
     if (const auto it = initiator_posts_.find(post->handle);
         it != initiator_posts_.end() && it->second == post) {

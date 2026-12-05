@@ -184,7 +184,7 @@ class TcpChannelSessionTest : public ::testing::Test {
     EXPECT_TRUE(HeaderUtil::SerializePostInfo(
         qp->post.handle, local_peer, qp->post.metadata, qp->req_infos,
         absl::MakeSpan(qp->post_info)));
-    qp->AdoptState(tracker, std::move(*state));
+    qp->state = std::move(*state);
     return qp;
   }
 
@@ -511,7 +511,7 @@ TEST_F(TcpChannelSessionTest, TracedDuplicateChunkStampsDoneStatusInReAck) {
     Byte* ptr = nullptr;
     ASSERT_EQ(tracker_b_.AcquireRxChunk(peer_a_, dup, &post, &ptr),
               PostTracker::ChunkState::kEmpty);
-    tracker_b_.ReleaseRxChunk(dup, post, /*success=*/true);
+    tracker_b_.ReleaseRxChunk(dup, std::move(post), /*success=*/true);
   }
 
   dup.trace.SetTraced();
@@ -765,7 +765,7 @@ TEST_F(TcpChannelSessionTest, ControlOnlyReadAndDataOnlyReplyCompleteRead) {
         qp->post.requests = std::move(reply.reqs);
         qp->req_infos = std::move(reply.req_infos);
         // Leave `post_info` empty to exercise data-only TX.
-        qp->AdoptState(tracker_b, std::move(reply.state));
+        qp->state = std::move(reply.state);
         queue_b.Enqueue(std::move(qp));
       });
 
@@ -796,7 +796,7 @@ TEST_F(TcpChannelSessionTest, ControlOnlyReadAndDataOnlyReplyCompleteRead) {
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
       handle, peer_a_, read_post->post.metadata, read_post->req_infos,
       absl::MakeSpan(read_post->post_info)));
-  read_post->AdoptState(tracker_a_, std::move(*state));
+  read_post->state = std::move(*state);
   queue_a_.Enqueue(std::move(read_post));
 
   Pump(session_a, session_b, *pipe);
@@ -845,7 +845,7 @@ TEST_F(TcpChannelSessionTest, FailureHeaderFailsInitiatorReadAndRecordsError) {
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
       handle, peer_a_, read_post->post.metadata, read_post->req_infos,
       absl::MakeSpan(read_post->post_info)));
-  read_post->AdoptState(tracker_a_, std::move(*state));
+  read_post->state = std::move(*state);
   queue_a_.Enqueue(std::move(read_post));
 
   Pump(session_a, session_b, *pipe);
@@ -894,8 +894,8 @@ TEST_F(TcpChannelSessionTest, ResponderReadChunkMismatchSendsFailureHeader) {
                                             bad_infos, absl::MakeSpan(wire)));
   pipe->a_to_b.insert(pipe->a_to_b.end(), wire.begin(), wire.end());
 
-  // Release the initiator TX pin since we injected the wire frame directly.
-  tracker_a_.Unpin(**state);
+  // Release the initiator TX ref since we injected the wire frame directly.
+  state->reset();
 
   Pump(session_a, session_b, *pipe);
 
@@ -926,7 +926,7 @@ TEST_F(TcpChannelSessionTest,
       /*start_mono_us=*/1, TraceContext{});
   ASSERT_TRUE(read_state.ok());
   const Handle read_handle = (*read_state)->handle;
-  tracker_a_.Unpin(**read_state);
+  read_state->reset();
 
   // Connect a session for an unrelated peer and inject FailureHeaders targeting
   // peer_b_'s write and read handles.
