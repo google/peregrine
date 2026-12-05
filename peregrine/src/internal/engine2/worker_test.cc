@@ -173,7 +173,7 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
       qp->post.handle, host_a.control_plane_listener, qp->post.metadata,
       qp->req_infos, absl::MakeSpan(qp->post_info)));
-  qp->AdoptState(tracker_a, std::move(*state1));
+  qp->state = std::move(*state1);
   queue_a.Enqueue(std::move(qp));
   worker_a.Wake(host_b.control_plane_listener);
 
@@ -221,7 +221,7 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
       qp2->post.handle, host_a.control_plane_listener, qp2->post.metadata,
       qp2->req_infos, absl::MakeSpan(qp2->post_info)));
-  qp2->AdoptState(tracker_a, std::move(*state2));
+  qp2->state = std::move(*state2);
   queue_a.Enqueue(std::move(qp2));
   worker_a.Wake(host_b.control_plane_listener);
 
@@ -322,7 +322,7 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpuSet) {
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
       qp->post.handle, host_a.control_plane_listener, qp->post.metadata,
       qp->req_infos, absl::MakeSpan(qp->post_info)));
-  qp->AdoptState(tracker_a, std::move(*state));
+  qp->state = std::move(*state);
   queue_a.Enqueue(std::move(qp));
   worker_a.Wake(host_b.control_plane_listener);
 

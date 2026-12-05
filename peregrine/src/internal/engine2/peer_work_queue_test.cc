@@ -136,9 +136,9 @@ TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
 
   PeerWorkQueue queue;
   auto init_qp = MakePost(h, {1});
-  init_qp->AdoptState(tracker, *init_state);
+  init_qp->state = *init_state;
   auto resp_qp = MakePost(h, {1});
-  resp_qp->AdoptState(tracker, resp_state);
+  resp_qp->state = resp_state;
   queue.Enqueue(std::move(init_qp));
   queue.Enqueue(std::move(resp_qp));
 
@@ -147,8 +147,8 @@ TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
   queue.Purge(h, /*is_initiator=*/true);
   auto c = queue.TryPull();
   ASSERT_TRUE(c.has_value());
-  ASSERT_NE(c->post->state(), nullptr);
-  EXPECT_FALSE(c->post->state()->is_initiator);
+  ASSERT_NE(c->post->state, nullptr);
+  EXPECT_FALSE(c->post->state->is_initiator);
   EXPECT_EQ(queue.TryPull(), std::nullopt);
 }
 

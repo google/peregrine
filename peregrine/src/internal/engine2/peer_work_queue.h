@@ -6,12 +6,10 @@
 #include <deque>
 #include <memory>
 #include <optional>
-#include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
-#include "absl/log/check.h"
 #include "absl/synchronization/mutex.h"
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/internal/base/types.h"
@@ -35,35 +33,14 @@ struct QueuedPost {
   // When true, send only the pre-serialized post-info frame once (no data
   // chunks), used for initiator read requests.
   bool control_only = false;
+  // Shared tracker state; holding this reference keeps completion/failure
+  // callbacks deferred until TX finishes or is drained.
+  std::shared_ptr<PostTracker::PostState> state;
 
   QueuedPost() = default;
   DISALLOW_COPY(QueuedPost);
   DISALLOW_MOVE(QueuedPost);
-  ~QueuedPost() {
-    if (state_ != nullptr) {
-      DCHECK(tracker_ != nullptr);
-      tracker_->Unpin(*state_);
-    }
-  }
-
-  // Adopts the pre-acquired TX pin on `state` from `tracker` for the lifetime
-  // of this queued post. `tracker` must outlive this `QueuedPost`.
-  void AdoptState(PostTracker& tracker,
-                  std::shared_ptr<PostTracker::PostState> state) {
-    DCHECK(state_ == nullptr);
-    DCHECK(state != nullptr);
-    if (state == nullptr) return;
-    tracker_ = &tracker;
-    state_ = std::move(state);
-  }
-
-  const std::shared_ptr<PostTracker::PostState>& state() const {
-    return state_;
-  }
-
- private:
-  PostTracker* tracker_ = nullptr;
-  std::shared_ptr<PostTracker::PostState> state_;
+  ~QueuedPost() = default;
 };
 
 // One chunk of one request (or a control-only post-info frame), claimed by a
