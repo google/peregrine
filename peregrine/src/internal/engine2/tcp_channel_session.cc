@@ -158,14 +158,14 @@ void TcpChannelSession::abortInFlight() {
     std::shared_ptr<PostTracker::PostState> post = std::move(data->post);
     rx_.phase.emplace<RxState::ReadingHeader>();
     rx_.cursor.reset();
-    tracker_.ReleaseRxChunk(chunk, post, /*success=*/false);
+    tracker_.ReleaseRxChunk(chunk, std::move(post), /*success=*/false);
   }
   // Fail any in-flight outgoing post and purge remaining queued chunks before
-  // dropping our reference so its pin releases once every worker drops it.
+  // dropping our reference so completion fires once every worker drops it.
   if (tx_.post != nullptr) {
     std::shared_ptr<const QueuedPost> post = std::move(tx_.post);
     tx_.ResetFrame();
-    if (const std::shared_ptr<PostTracker::PostState>& state = post->state();
+    if (const std::shared_ptr<PostTracker::PostState>& state = post->state;
         state != nullptr) {
       tracker_.Fail(state->peer, state->handle, state->is_initiator);
       work_queue_.Purge(state->handle, state->is_initiator);
@@ -415,7 +415,6 @@ void TcpChannelSession::onPayload() {
         } else {
           tracker_.Fail(remote_peer_, info->header.handle,
                         /*is_initiator=*/false);
-          tracker_.Unpin(*res.read_reply->state);
           tx_.control.AppendFailure(info->header.handle);
         }
       }
@@ -427,7 +426,7 @@ void TcpChannelSession::onPayload() {
     const uint64_t t_start_us = data->t_start_us;
     const uint64_t t_acquired_us = data->t_acquired_us;
     rx_.phase.emplace<RxState::ReadingHeader>();
-    tracker_.ReleaseRxChunk(chunk, post, /*success=*/true);
+    tracker_.ReleaseRxChunk(chunk, std::move(post), /*success=*/true);
     StampRxTrace(chunk, traceRxWorkerId(), ChunkStatus::kEmpty, t_start_us,
                  t_acquired_us);
     tx_.control.AppendAck(chunk);

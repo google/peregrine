@@ -100,7 +100,7 @@ TEST_F(PostTrackerTest, InitiatorWriteCallbackDuplicateAckAndTracing) {
       util::MonoNowUs(), TraceContext(/*is_traced=*/true));
   ASSERT_THAT(post, IsOk());
   handle = (*post)->handle;
-  tracker.Unpin(**post);  // Simulate TX submission completing.
+  post->reset();  // Simulate TX submission completing.
 
   // Wrong peer ACK must be ignored.
   EXPECT_FALSE(tracker.AckTxChunk(
@@ -141,7 +141,7 @@ TEST_F(PostTrackerTest, InitiatorWriteCallbackDuplicateAckAndTracing) {
                           TraceStage::kCallbackDone));
 }
 
-TEST_F(PostTrackerTest, PolledWriteWaitsForTxUnpinBeforeCompleting) {
+TEST_F(PostTrackerTest, PolledWriteWaitsForTxRefDropBeforeCompleting) {
   PostTracker tracker(metrics_, tracer_);
   std::vector<Byte> buf(256, 0x33);
   const std::vector<Request> reqs = {
@@ -155,7 +155,7 @@ TEST_F(PostTrackerTest, PolledWriteWaitsForTxUnpinBeforeCompleting) {
   ASSERT_THAT(post, IsOk());
   const Handle h = (*post)->handle;
 
-  // Pre-pinned by AddInitiator: Poll must stay in progress until Unpin.
+  // Caller holds TX ref to `post`: Poll must stay in progress until dropped.
   EXPECT_TRUE(tracker.AckTxChunk(peer_a_, MakeDataHeader(h, ReqId(1), 0, 0, 0),
                                  /*worker_id=*/1));
   EXPECT_THAT(tracker.Poll(h), IsOkAndHolds(Status::kInProgress));
@@ -164,11 +164,11 @@ TEST_F(PostTrackerTest, PolledWriteWaitsForTxUnpinBeforeCompleting) {
   EXPECT_FALSE(tracker.Fail(peer_a_, h, /*is_initiator=*/true));
   EXPECT_EQ(metrics_.write.errors.Value(), 0);
 
-  tracker.Unpin(**post);
+  post->reset();
   EXPECT_THAT(tracker.Poll(h), IsOkAndHolds(Status::kSuccess));
   EXPECT_THAT(tracker.Poll(h), StatusIs(absl::StatusCode::kNotFound));
 
-  // Deferred callback on Unpin must still record kCallbackDone for traced
+  // Deferred callback on ref drop must still record kCallbackDone for traced
   // writes.
   Status cb_status = Status::kInProgress;
   auto traced = tracker.AddInitiator(
@@ -179,7 +179,7 @@ TEST_F(PostTrackerTest, PolledWriteWaitsForTxUnpinBeforeCompleting) {
       peer_a_, MakeDataHeader((*traced)->handle, ReqId(1), 0, 0, 0),
       /*worker_id=*/4));
   EXPECT_EQ(cb_status, Status::kInProgress);
-  tracker.Unpin(**traced);
+  traced->reset();
   EXPECT_EQ(cb_status, Status::kSuccess);
   const std::vector<TraceEvent> events = tracer_.Buffer().Snapshot();
   ASSERT_FALSE(events.empty());
@@ -201,7 +201,7 @@ TEST_F(PostTrackerTest, InitiatorReadRxLifecycleAbortAndBounds) {
       util::MonoNowUs(), TraceContext{});
   ASSERT_THAT(post, IsOk());
   const Handle h = (*post)->handle;
-  tracker.Unpin(**post);
+  post->reset();
 
   std::shared_ptr<PostTracker::PostState> acquired;
   Byte* ptr = nullptr;
@@ -224,14 +224,15 @@ TEST_F(PostTrackerTest, InitiatorReadRxLifecycleAbortAndBounds) {
   EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c0, &acquired, &ptr),
             PostTracker::ChunkState::kEmpty);
   EXPECT_EQ(ptr, dst.data());
-  EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c0, &acquired, &ptr),
+  EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c0, /*post_out=*/nullptr,
+                                   /*dst_out=*/nullptr),
             PostTracker::ChunkState::kBusy);
-  tracker.ReleaseRxChunk(c0, *post, /*success=*/false);
+  tracker.ReleaseRxChunk(c0, std::move(acquired), /*success=*/false);
 
   // Re-acquire and complete chunk 0, verify duplicate sees kDone.
   EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c0, &acquired, &ptr),
             PostTracker::ChunkState::kEmpty);
-  tracker.ReleaseRxChunk(c0, acquired, /*success=*/true);
+  tracker.ReleaseRxChunk(c0, std::move(acquired), /*success=*/true);
   EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c0, &acquired, &ptr),
             PostTracker::ChunkState::kDone);
   EXPECT_EQ(done_status, Status::kInProgress);
@@ -241,7 +242,7 @@ TEST_F(PostTrackerTest, InitiatorReadRxLifecycleAbortAndBounds) {
   EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c1, &acquired, &ptr),
             PostTracker::ChunkState::kEmpty);
   EXPECT_EQ(ptr, dst.data() + kChunkSize);
-  tracker.ReleaseRxChunk(c1, acquired, /*success=*/true);
+  tracker.ReleaseRxChunk(c1, std::move(acquired), /*success=*/true);
 
   EXPECT_EQ(done_status, Status::kSuccess);
   EXPECT_THAT(tracker.Poll(h), StatusIs(absl::StatusCode::kNotFound));
@@ -284,7 +285,7 @@ TEST_F(PostTrackerTest, ResponderWriteIdempotentAndResolutionFailureDedup) {
   ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, c0, &post, &ptr),
             PostTracker::ChunkState::kEmpty);
   EXPECT_EQ(ptr, dst.data());
-  tracker.ReleaseRxChunk(c0, post, /*success=*/true);
+  tracker.ReleaseRxChunk(c0, std::move(post), /*success=*/true);
   EXPECT_THAT(recv_statuses, ElementsAre(Status::kSuccess));
 
   TransportMetrics snap;
@@ -362,17 +363,17 @@ TEST_F(PostTrackerTest, ResponderReadsIsolatedFromPeersAndLocalPoll) {
   EXPECT_FALSE(dup_a.read_reply.has_value());
 
   // Complete both responder reads via ACKs; callbacks wait for each responder
-  // read's pre-acquired TX pin to drop, and local polled read stays untouched.
+  // read's TX ref to drop, and local polled read stays untouched.
   EXPECT_TRUE(tracker.AckTxChunk(
       peer_a_, MakeDataHeader(local_h, ReqId(1), 0, 0, 0), /*worker_id=*/1));
   EXPECT_TRUE(tracker.AckTxChunk(
       peer_b_, MakeDataHeader(local_h, ReqId(1), 0, 0, 0), /*worker_id=*/1));
   EXPECT_TRUE(recv_statuses.empty());
-  tracker.Unpin(*res_a.read_reply->state);
-  tracker.Unpin(*res_b.read_reply->state);
+  res_a.read_reply->state.reset();
+  res_b.read_reply->state.reset();
   EXPECT_THAT(recv_statuses, ElementsAre(Status::kSuccess, Status::kSuccess));
   EXPECT_THAT(tracker.Poll(local_h), IsOkAndHolds(Status::kInProgress));
-  tracker.Unpin(**local_post);
+  local_post->reset();
 
   // Responder read chunk-count mismatch returns rejected without invoking
   // recv_cb_ or producing a reply.
@@ -414,7 +415,7 @@ TEST_F(PostTrackerTest, FailEnforcesPeerBindingAndDefersUntilAllRxPinsDrop) {
       util::MonoNowUs(), TraceContext{});
   ASSERT_THAT(post, IsOk());
   const Handle h = (*post)->handle;
-  tracker.Unpin(**post);
+  post->reset();
 
   // Also register a responder read with the exact same (peer_a_, h).
   const std::vector<RequestInfo> resp_read = {
@@ -424,11 +425,11 @@ TEST_F(PostTrackerTest, FailEnforcesPeerBindingAndDefersUntilAllRxPinsDrop) {
   std::shared_ptr<PostTracker::PostState> resp_post =
       std::move(resp_res.read_reply->state);
 
-  // Failing the responder post defers recv_cb_ until its TX pin drops, and
+  // Failing the responder post defers recv_cb_ until its TX ref drops, and
   // must not fail the initiator read or bump initiator error counters.
   EXPECT_TRUE(tracker.Fail(peer_a_, h, /*is_initiator=*/false));
   EXPECT_EQ(recv_status, Status::kInProgress);
-  tracker.Unpin(*resp_post);
+  resp_post.reset();
   EXPECT_EQ(recv_status, Status::kFailure);
   EXPECT_EQ(read_callbacks, 0);
   EXPECT_EQ(metrics_.write.errors.Value(), 0);
@@ -450,18 +451,18 @@ TEST_F(PostTrackerTest, FailEnforcesPeerBindingAndDefersUntilAllRxPinsDrop) {
   ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, c1, &p1, &d1),
             PostTracker::ChunkState::kEmpty);
 
-  // Failure arrives while both sockets hold RX pins: error counter increments
-  // immediately, callback must be deferred until BOTH pins drop.
+  // Failure arrives while both sockets hold RX refs: error counter increments
+  // immediately, callback must be deferred until BOTH refs drop.
   EXPECT_TRUE(tracker.Fail(peer_a_, h, /*is_initiator=*/true));
   EXPECT_EQ(metrics_.read.errors.Value(), 1);
   EXPECT_EQ(read_callbacks, 0);
 
-  // Releasing chunk 0 still leaves chunk 1 pinned.
-  tracker.ReleaseRxChunk(c0, p0, /*success=*/true);
+  // Releasing chunk 0 still leaves chunk 1 referenced.
+  tracker.ReleaseRxChunk(c0, std::move(p0), /*success=*/true);
   EXPECT_EQ(read_callbacks, 0);
 
-  // Releasing chunk 1 drops active_pins to 0 -> fires deferred kFailure.
-  tracker.ReleaseRxChunk(c1, p1, /*success=*/false);
+  // Releasing chunk 1 drops the last reference -> fires deferred kFailure.
+  tracker.ReleaseRxChunk(c1, std::move(p1), /*success=*/false);
   EXPECT_EQ(read_callbacks, 1);
   EXPECT_EQ(read_status, Status::kFailure);
   EXPECT_EQ(errors_in_cb, 1);
@@ -494,7 +495,7 @@ TEST_F(PostTrackerTest, ConcurrentRxChunksAndFailNeverWriteAfterCallback) {
         util::MonoNowUs(), TraceContext{});
     ASSERT_THAT(post, IsOk());
     const Handle h = (*post)->handle;
-    tracker.Unpin(**post);
+    post->reset();
 
     std::vector<std::thread> workers;
     workers.reserve(4);
@@ -509,7 +510,7 @@ TEST_F(PostTrackerTest, ConcurrentRxChunksAndFailNeverWriteAfterCallback) {
               PostTracker::ChunkState::kEmpty) {
             EXPECT_FALSE(freed.load(std::memory_order_acquire));
             dst[0] = static_cast<Byte>(c);
-            tracker.ReleaseRxChunk(hdr, p, /*success=*/true);
+            tracker.ReleaseRxChunk(hdr, std::move(p), /*success=*/true);
           }
         }
       });
@@ -555,19 +556,20 @@ TEST_F(PostTrackerTest,
   auto cb_post = tracker.AddInitiator(
       peer_a_, valid_write, write_infos, [](Status) {}, 0, {});
   ASSERT_THAT(cb_post, IsOk());
-  EXPECT_THAT(tracker.Poll((*cb_post)->handle),
-              StatusIs(absl::StatusCode::kNotFound));
-  tracker.Unpin(**cb_post);
-  EXPECT_TRUE(tracker.Fail(peer_a_, (*cb_post)->handle, /*is_initiator=*/true));
+  const Handle cb_h = (*cb_post)->handle;
+  EXPECT_THAT(tracker.Poll(cb_h), StatusIs(absl::StatusCode::kNotFound));
+  cb_post->reset();
+  EXPECT_TRUE(tracker.Fail(peer_a_, cb_h, /*is_initiator=*/true));
 
   // Complete a polled initiator write without reaping it, then register a
   // responder read from the same peer with the same handle: AckTxChunk must
-  // fall back past the terminal polled write and complete the responder read.
+  // route to the responder read while Poll(h) still returns the completed
+  // initiator status.
   auto polled_write = tracker.AddInitiator(peer_a_, valid_write, write_infos,
                                            nullptr, 0, {});
   ASSERT_THAT(polled_write, IsOk());
   const Handle h = (*polled_write)->handle;
-  tracker.Unpin(**polled_write);
+  polled_write->reset();
   EXPECT_TRUE(tracker.AckTxChunk(
       peer_a_, MakeDataHeader(h, ReqId(1), 0, 0, 0), /*worker_id=*/1));
 
@@ -577,11 +579,11 @@ TEST_F(PostTrackerTest,
   ASSERT_TRUE(resp_res.accepted && resp_res.read_reply.has_value());
   EXPECT_TRUE(tracker.AckTxChunk(
       peer_a_, MakeDataHeader(h, ReqId(1), 0, 0, 0), /*worker_id=*/1));
-  tracker.Unpin(*resp_res.read_reply->state);
+  resp_res.read_reply->state.reset();
   EXPECT_THAT(recv_statuses, ElementsAre(Status::kSuccess));
   EXPECT_THAT(tracker.Poll(h), IsOkAndHolds(Status::kSuccess));
 
-  // Concurrent AckTxChunk and Unpin must always record latency and evict
+  // Concurrent AckTxChunk and TX ref drop must always record latency and evict
   // before on_complete observes Status::kSuccess.
   for (uint64_t i = 0; i < 32; ++i) {
     absl::Notification done;
@@ -599,12 +601,12 @@ TEST_F(PostTrackerTest,
         util::MonoNowUs(), TraceContext(/*is_traced=*/true));
     ASSERT_THAT(p, IsOk());
     const Handle wh = (*p)->handle;
-    std::thread unpinner([&]() { tracker.Unpin(**p); });
+    std::thread dropper([&]() { p->reset(); });
     std::thread acker([&]() {
       EXPECT_TRUE(tracker.AckTxChunk(
           peer_a_, MakeDataHeader(wh, ReqId(1), 0, 0, 0), /*worker_id=*/2));
     });
-    unpinner.join();
+    dropper.join();
     acker.join();
     done.WaitForNotification();
     EXPECT_EQ(latency_count_in_cb, expected_count);
@@ -644,7 +646,7 @@ TEST_F(PostTrackerTest, LookupResponderTracksUnknownRegisteredAndFailed) {
       MakeDataHeader(ok_handle, ReqId(1), 0, 0, buf.size());
   ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, chunk, &post, &dst),
             PostTracker::ChunkState::kEmpty);
-  tracker.ReleaseRxChunk(chunk, post, /*success=*/true);
+  tracker.ReleaseRxChunk(chunk, std::move(post), /*success=*/true);
   EXPECT_EQ(tracker.LookupResponder(peer_a_, ok_handle),
             PostTracker::ResponderStatus::kUnknown);
 

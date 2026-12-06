@@ -164,12 +164,10 @@ void TransferManager::Submit(const PeerId& peer, Post post,
   const bool control_only =
       !post.requests.empty() && post.requests[0].op == Op::kRead;
 
-  // 1. Adopt the caller's pre-acquired TX pin immediately so any early error
-  // return automatically unpins on destruction.
+  // 1. Store `state` on `queued` so dropping `queued` on early error releases
+  // the TX reference outside locks.
   auto queued = std::make_shared<QueuedPost>();
-  if (state != nullptr) {
-    queued->AdoptState(tracker_, std::move(state));
-  }
+  queued->state = std::move(state);
   queued->post = std::move(post);
   queued->req_infos = std::move(req_infos);
   queued->control_only = control_only;
@@ -178,7 +176,7 @@ void TransferManager::Submit(const PeerId& peer, Post post,
   const std::optional<size_t> frame_size =
       HeaderUtil::PostInfoFrameSize(queued->req_infos.size());
   if (ABSL_PREDICT_FALSE(!frame_size.has_value())) {
-    if (const auto& s = queued->state(); s != nullptr) {
+    if (const auto& s = queued->state; s != nullptr) {
       tracker_.Fail(s->peer, s->handle, s->is_initiator);
     }
     return;
@@ -188,7 +186,7 @@ void TransferManager::Submit(const PeerId& peer, Post post,
           queued->post.handle, self_.control_plane_listener,
           queued->post.metadata, queued->req_infos,
           absl::MakeSpan(queued->post_info)))) {
-    if (const auto& s = queued->state(); s != nullptr) {
+    if (const auto& s = queued->state; s != nullptr) {
       tracker_.Fail(s->peer, s->handle, s->is_initiator);
     }
     return;
@@ -312,7 +310,7 @@ void TransferManager::submitReadReply(PeerState& peer_state,
   queued->post.handle = reply.state->handle;
   queued->post.requests = std::move(reply.reqs);
   queued->req_infos = std::move(reply.req_infos);
-  queued->AdoptState(tracker_, std::move(reply.state));
+  queued->state = std::move(reply.state);
   peer_state.Enqueue(std::move(queued), schedule_setup_);
 }
 
@@ -330,8 +328,8 @@ void TransferManager::onConnectFailed(const PeerId& peer,
 void TransferManager::failPosts(
     std::vector<std::shared_ptr<QueuedPost>> posts) {
   for (const std::shared_ptr<QueuedPost>& qp : posts) {
-    if (qp != nullptr && qp->state() != nullptr) {
-      const PostTracker::PostState& state = *qp->state();
+    if (qp != nullptr && qp->state != nullptr) {
+      const PostTracker::PostState& state = *qp->state;
       tracker_.Fail(state.peer, state.handle, state.is_initiator);
     }
   }
