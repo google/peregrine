@@ -3,7 +3,7 @@
 
 module(
     name = "peregrine",
-    version = "0.1.26",
+    version = "0.1.27",
 )
 
 # Keep modules in each section sorted alphabetically.
