@@ -1,5 +1,6 @@
 #include "peregrine/src/internal/engine2/transfer_manager.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -45,15 +46,24 @@
 namespace peregrine::internal::engine2 {
 namespace {
 
-// Target workers per real NIC rail to saturate high-bandwidth links. Unused
-// workers sleep in `epoll_wait`, and keeping the pool fixed after construction
-// lets `pickWorker()` stay lock-free. Revisit this cap (or make it
-// configurable) if higher-bandwidth NICs (e.g. 400 Gbps+) need more workers or
-// hosts run many multi-rail instances.
-constexpr size_t kWorkersPerRail = 8;
+// Target workers per real NIC rail to saturate high-bandwidth (e.g. 200 Gbps)
+// links without pinning individual RX threads at 100% CPU under flow skew.
+// Unused workers sleep in `epoll_wait`, and keeping the pool fixed after
+// construction lets `pickWorker()` stay lock-free. Capped by available CPUs on
+// the rail's NUMA node (or process cpuset) so smaller hosts do not
+// oversubscribe cores.
+constexpr size_t kWorkersPerRail = 16;
 
 // Lightweight per-rail worker target for loopback / local tests.
 constexpr size_t kLoopbackWorkersPerRail = 2;
+
+size_t TargetWorkersForRail(const bool is_loopback,
+                            const std::vector<int>& numa_cpus) {
+  if (is_loopback) return kLoopbackWorkersPerRail;
+  if (!numa_cpus.empty()) return std::min(kWorkersPerRail, numa_cpus.size());
+  const size_t allowed = GetAllowedCpus().size();
+  return allowed > 0 ? std::min(kWorkersPerRail, allowed) : kWorkersPerRail;
+}
 
 }  // namespace
 
@@ -112,10 +122,8 @@ TransferManager::TransferManager(
           });
         }
       }) {
-  const size_t workers_per_rail =
-      self_.control_plane_listener.GetIpAddr().IsLoopback()
-          ? kLoopbackWorkersPerRail
-          : kWorkersPerRail;
+  const bool is_loopback =
+      self_.control_plane_listener.GetIpAddr().IsLoopback();
   const std::vector<int32_t> rails = ActiveRailIds(self_);
 
   // Pin workers to their rail's full NUMA-node CPU mask rather than 1:1 cores
@@ -130,6 +138,8 @@ TransferManager::TransferManager(
     auto [it, inserted] = numa_cpus.try_emplace(numa_node);
     if (inserted) it->second = GetNumaCpus(numa_node);
     const std::vector<int>& worker_cpus = it->second;
+    const size_t workers_per_rail =
+        TargetWorkersForRail(is_loopback, worker_cpus);
     std::unique_ptr<RailWorkers>& pool = rail_workers_[rail_id];
     if (pool == nullptr) pool = std::make_unique<RailWorkers>();
     pool->workers.reserve(pool->workers.size() + workers_per_rail);
