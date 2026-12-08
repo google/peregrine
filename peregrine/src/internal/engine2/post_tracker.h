@@ -17,6 +17,7 @@
 #include "absl/types/span.h"
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/internal/base/endpoint.h"
+#include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
 #include "peregrine/src/internal/trace/trace_context.h"
@@ -149,15 +150,9 @@ class PostTracker final {
       ABSL_LOCKS_EXCLUDED(responder_mu_);
 
   // Acquires an RX chunk slot and destination buffer for an incoming data
-  // header (responder write first, then peer-bound initiator read). Holding
-  // `*post_out` keeps completion deferred until ReleaseRxChunk() drops it.
-  //
-  // Wire v1 limitation: without a direction bit on DataHeader, a simultaneous
-  // write and read reply from the same peer with the same handle prefers the
-  // responder write.
-  // TODO: Add a read-reply bit in DataHeader padding to route directly to one
-  // table without a fallback lookup, and consider a per-session weak_ptr cache
-  // to avoid map lookups on consecutive chunks.
+  // header, routing directly by opcode (`kReadData` -> peer-bound initiator
+  // read; `kData` -> responder write). Holding `*post_out` keeps completion
+  // deferred until ReleaseRxChunk() drops it.
   ChunkState AcquireRxChunk(const PeerId& peer, const DataHeader& chunk,
                             std::shared_ptr<PostState>* post_out,
                             Byte** dst_out)
@@ -170,15 +165,9 @@ class PostTracker final {
                       bool success)
       ABSL_LOCKS_EXCLUDED(initiator_mu_, responder_mu_);
 
-  // Records an incoming TX chunk ACK (peer-bound initiator write first, falling
-  // back to responder read if absent, terminal, or unmatched) and handles
+  // Records an incoming TX chunk ACK, routing directly by opcode (`kReadData`
+  // -> responder read; `kData` -> peer-bound initiator write), and handles
   // tracing, latency, eviction, and callbacks.
-  //
-  // Wire v1 limitation: without a direction bit on DataHeader, a simultaneous
-  // active write and read reply to the same peer sharing both handle and
-  // request ID prefers the initiator write.
-  // TODO: Add a read-reply bit in DataHeader padding to route ACKs directly to
-  // one table without a fallback lookup.
   bool AckTxChunk(const PeerId& peer, const DataHeader& chunk, int worker_id)
       ABSL_LOCKS_EXCLUDED(initiator_mu_, responder_mu_);
 

@@ -9,6 +9,7 @@ enum Opcode:uint8 {
   POST_INFO = 1,
   DATA = 2,
   FAILURE = 3,
+  READ_DATA = 4,
 // LINT.ThenChange(header.h:opcode)
 }
 

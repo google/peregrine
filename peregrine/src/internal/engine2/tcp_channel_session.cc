@@ -232,8 +232,10 @@ void TcpChannelSession::prepareChunkTx(const ChunkClaim& claim,
   const size_t len = std::min<uint64_t>(kChunkSize, info.total_len - offset);
 
   // Serialize the DataHeader and pin `post` so `req.laddr` stays alive.
+  const bool is_read_reply =
+      post.state != nullptr && post.state->op == Op::kRead;
   DataHeader chunk = {};
-  chunk.opcode = Opcode::kData;
+  chunk.opcode = is_read_reply ? Opcode::kReadData : Opcode::kData;
   chunk.handle = post.post.handle;
   chunk.len = static_cast<uint32_t>(len);
   chunk.reqid = info.reqid;

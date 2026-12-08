@@ -11,7 +11,6 @@
 #include <vector>
 
 #include "absl/base/optimization.h"
-#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -393,38 +392,33 @@ PostTracker::ChunkState PostTracker::AcquireRxChunk(
   if (dst_out != nullptr) *dst_out = nullptr;
   if (ABSL_PREDICT_FALSE(chunk.len == 0)) return ChunkState::kInvalid;
 
-  auto try_acquire = [&](std::shared_ptr<PostState> post) -> ChunkState {
-    if (post == nullptr) return ChunkState::kInvalid;
-    {
-      absl::MutexLock post_lock(post->mu);
-      if (ABSL_PREDICT_FALSE(post->terminal_status != Status::kInProgress)) {
-        return ChunkState::kInvalid;
-      }
-      const auto req_it = post->reqs.find(chunk.reqid);
-      if (ABSL_PREDICT_FALSE(req_it == post->reqs.end())) {
-        return ChunkState::kInvalid;
-      }
-      PostState::Req& req = req_it->second;
-      if (ABSL_PREDICT_FALSE(!IsValidRxChunk(req, chunk))) {
-        return ChunkState::kInvalid;
-      }
+  std::shared_ptr<PostState> post =
+      chunk.IsReadData() ? findInitiator(peer, chunk.handle, Op::kRead)
+                         : findResponder(peer, chunk.handle, Op::kWrite);
+  if (post == nullptr) return ChunkState::kInvalid;
 
-      ChunkState& slot = req.chunks[chunk.index.value()];
-      if (ABSL_PREDICT_FALSE(slot != ChunkState::kEmpty)) return slot;
-
-      slot = ChunkState::kBusy;
-      if (dst_out != nullptr) *dst_out = req.buf + chunk.byte_offset;
+  {
+    absl::MutexLock post_lock(post->mu);
+    if (ABSL_PREDICT_FALSE(post->terminal_status != Status::kInProgress)) {
+      return ChunkState::kInvalid;
     }
-    if (post_out != nullptr) *post_out = std::move(post);
-    return ChunkState::kEmpty;
-  };
+    const auto req_it = post->reqs.find(chunk.reqid);
+    if (ABSL_PREDICT_FALSE(req_it == post->reqs.end())) {
+      return ChunkState::kInvalid;
+    }
+    PostState::Req& req = req_it->second;
+    if (ABSL_PREDICT_FALSE(!IsValidRxChunk(req, chunk))) {
+      return ChunkState::kInvalid;
+    }
 
-  // Try responder write first; fall back to peer-bound initiator read if
-  // absent or unmatched (e.g., colliding handle with distinct request IDs).
-  const ChunkState state =
-      try_acquire(findResponder(peer, chunk.handle, Op::kWrite));
-  if (state != ChunkState::kInvalid) return state;
-  return try_acquire(findInitiator(peer, chunk.handle, Op::kRead));
+    ChunkState& slot = req.chunks[chunk.index.value()];
+    if (ABSL_PREDICT_FALSE(slot != ChunkState::kEmpty)) return slot;
+
+    slot = ChunkState::kBusy;
+    if (dst_out != nullptr) *dst_out = req.buf + chunk.byte_offset;
+  }
+  if (post_out != nullptr) *post_out = std::move(post);
+  return ChunkState::kEmpty;
 }
 
 void PostTracker::ReleaseRxChunk(const DataHeader& chunk,
@@ -473,11 +467,15 @@ void PostTracker::ReleaseRxChunk(const DataHeader& chunk,
 
 bool PostTracker::AckTxChunk(const PeerId& peer, const DataHeader& chunk,
                              const int worker_id) {
+  // 1. Route directly by opcode to the matching role table.
+  std::shared_ptr<PostState> post =
+      chunk.IsReadData() ? findResponder(peer, chunk.handle, Op::kRead)
+                         : findInitiator(peer, chunk.handle, Op::kWrite);
+  if (post == nullptr) return false;
+
   bool req_done = false;
   bool post_completed = false;
-
-  auto try_ack = [&](const std::shared_ptr<PostState>& post) -> bool {
-    if (post == nullptr) return false;
+  {
     absl::MutexLock post_lock(post->mu);
     if (ABSL_PREDICT_FALSE(post->terminal_status != Status::kInProgress ||
                            post->remaining_chunks == 0)) {
@@ -499,16 +497,6 @@ bool PostTracker::AckTxChunk(const PeerId& peer, const DataHeader& chunk,
       post->completion_worker_id = worker_id;
       post_completed = true;
     }
-    return true;
-  };
-
-  // 1. Try peer-bound initiator write first; fall back to responder read if
-  // absent or unmatched.
-  std::shared_ptr<PostState> post =
-      findInitiator(peer, chunk.handle, Op::kWrite);
-  if (!try_ack(post)) {
-    post = findResponder(peer, chunk.handle, Op::kRead);
-    if (!try_ack(post)) return false;
   }
 
   // 2. Record traces/latency and evict while local `post` keeps ~PostState()

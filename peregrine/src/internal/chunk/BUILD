@@ -40,6 +40,7 @@ cc_test(
         ":header",
         "//peregrine/src/api:transport_types",
         "//peregrine/src/internal/base:endpoint",
+        "//peregrine/src/internal/base:types",
         "@abseil-cpp//absl/log",
         "@googletest//:gtest_main",
     ],

@@ -107,6 +107,29 @@ TEST(HeaderSerializationTest, DataAndAckHeaderSerde) {
   EXPECT_EQ(ack, ack_out);
   EXPECT_FALSE(ack_out.IsData());
   EXPECT_TRUE(ack_out.IsAck());
+  EXPECT_FALSE(ack_out.IsReadData());
+
+  DataHeader read_data = data;
+  read_data.opcode = Opcode::kReadData;
+  const std::string read_s = HeaderUtil::Serialize(read_data);
+  ASSERT_EQ(read_s.size(), HeaderUtil::kSize);
+  EXPECT_EQ(static_cast<uint8_t>(read_s[3]),
+            static_cast<uint8_t>(Opcode::kReadData));
+
+  DataHeader read_out = {};
+  ASSERT_TRUE(HeaderUtil::Deserialize(read_s, read_out));
+  EXPECT_EQ(read_data, read_out);
+  EXPECT_TRUE(read_out.IsData());
+  EXPECT_TRUE(read_out.IsReadData());
+
+  DataHeader read_ack = ack;
+  read_ack.opcode = Opcode::kReadData;
+  const std::string read_ack_s = HeaderUtil::Serialize(read_ack);
+  DataHeader read_ack_out = {};
+  ASSERT_TRUE(HeaderUtil::Deserialize(read_ack_s, read_ack_out));
+  EXPECT_EQ(read_ack, read_ack_out);
+  EXPECT_TRUE(read_ack_out.IsAck());
+  EXPECT_TRUE(read_ack_out.IsReadData());
 }
 
 TEST(HeaderSerializationTest, FailureHeaderSerde) {

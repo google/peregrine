@@ -4,6 +4,7 @@
 #include "absl/log/log.h"
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/internal/base/endpoint.h"
+#include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/chunk_test_util.h"
 
 namespace peregrine::internal::testing {
@@ -43,11 +44,20 @@ TEST(HeaderTest, PostInfoDataAndAckProperties) {
   EXPECT_FALSE(data.IsPostInfo());
   EXPECT_TRUE(data.IsData());
   EXPECT_FALSE(data.IsAck());
+  EXPECT_FALSE(data.IsReadData());
   EXPECT_TRUE(data.IsValid());
   EXPECT_TRUE(IsMatch(data, GenPayload(kChunkSize)));
   EXPECT_FALSE(IsMatch(data, GenPayload(kChunkSize - 1)));
   EXPECT_EQ(data, data);
   LOG(INFO) << data;
+
+  DataHeader read_data = data;
+  read_data.opcode = Opcode::kReadData;
+  EXPECT_FALSE(read_data.IsPostInfo());
+  EXPECT_TRUE(read_data.IsData());
+  EXPECT_FALSE(read_data.IsAck());
+  EXPECT_TRUE(read_data.IsReadData());
+  EXPECT_TRUE(read_data.IsValid());
 
   DataHeader ack = {};
   ack.opcode = Opcode::kData;
@@ -57,8 +67,16 @@ TEST(HeaderTest, PostInfoDataAndAckProperties) {
   ack.index = kChunkIndex;
   EXPECT_FALSE(ack.IsData());
   EXPECT_TRUE(ack.IsAck());
+  EXPECT_FALSE(ack.IsReadData());
   EXPECT_TRUE(ack.IsValid());
   EXPECT_TRUE(IsMatch(ack, ChunkPayloadView()));
+
+  DataHeader read_ack = ack;
+  read_ack.opcode = Opcode::kReadData;
+  EXPECT_FALSE(read_ack.IsData());
+  EXPECT_TRUE(read_ack.IsAck());
+  EXPECT_TRUE(read_ack.IsReadData());
+  EXPECT_TRUE(read_ack.IsValid());
 }
 
 TEST(HeaderTest, FailureHeaderProperties) {

@@ -28,8 +28,9 @@ static_assert(sizeof(ChunkPayloadView) == 16);
 enum class Opcode : uint8_t {
   // LINT.IfChange(opcode)
   kPostInfo = 1,  // control header followed by `RequestInfo` entries
-  kData = 2,      // data chunk header (len > 0) or ACK (len == 0)
+  kData = 2,      // write op data chunk header (len > 0) or ACK (len == 0)
   kFailure = 3,   // failure notification header
+  kReadData = 4,  // read op data chunk header (len > 0) or ACK (len == 0)
   // LINT.ThenChange(header.fbs:opcode)
 };
 
@@ -53,12 +54,21 @@ struct alignas(8) HeaderBase {
            len % kSerializedRequestInfoSize == 0;
   }
 
-  // Returns true iff this header is a `Data` chunk header carrying payload.
-  bool IsData() const { return opcode == Opcode::kData && len > 0; }
+  // Returns true iff this header is a write or read op data chunk header
+  // carrying payload.
+  bool IsData() const {
+    return (opcode == Opcode::kData || opcode == Opcode::kReadData) && len > 0;
+  }
 
-  // Returns true iff this header is a `Data` chunk acknowledgment (zero
-  // payload).
-  bool IsAck() const { return opcode == Opcode::kData && len == 0; }
+  // Returns true iff this header is a write or read op chunk acknowledgment
+  // (zero payload).
+  bool IsAck() const {
+    return (opcode == Opcode::kData || opcode == Opcode::kReadData) && len == 0;
+  }
+
+  // Returns true iff this header belongs to a read op (`kReadData` chunk or
+  // ACK).
+  bool IsReadData() const { return opcode == Opcode::kReadData; }
 
   // Returns true iff this header is a `Failure` notification header.
   bool IsFailure() const { return opcode == Opcode::kFailure && len == 0; }
