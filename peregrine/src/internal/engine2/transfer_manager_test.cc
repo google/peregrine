@@ -68,12 +68,12 @@ class TransferManagerTest : public ::testing::Test {
         .op = Op::kWrite,
         .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
     }};
-    auto state = tracker_.AddInitiator(peer, reqs, req_infos,
+    const Handle handle(next_handle_++);
+    auto state = tracker_.AddInitiator(handle, peer, reqs, req_infos,
                                        std::move(on_complete),
                                        /*start_mono_us=*/0, trace_ctx);
     EXPECT_TRUE(state.ok());
     if (!state.ok()) return kInvalidHandle;
-    const Handle handle = (*state)->handle;
     tm.Submit(peer,
               Post{
                   .handle = handle,
@@ -84,6 +84,7 @@ class TransferManagerTest : public ::testing::Test {
     return handle;
   }
 
+  uint32_t next_handle_ = 1;
   HostInfo self_;
   EngineMetrics metrics_;
   EngineMetrics peer_metrics_;

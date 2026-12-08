@@ -1,7 +1,6 @@
 #ifndef PEREGRINE_SRC_INTERNAL_ENGINE2_POST_TRACKER_H_
 #define PEREGRINE_SRC_INTERNAL_ENGINE2_POST_TRACKER_H_
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -36,8 +35,8 @@ namespace peregrine::internal::engine2 {
 // - `std::shared_ptr<PostState>` acts as the buffer pin: completion/failure is
 //   delivered from `~PostState()` once the tracker has evicted the post and
 //   every TX/RX worker has dropped its reference.
-// - Initiator, responder, and poll table locks are never nested; per-chunk
-//   updates run under per-post locks outside table locks; completion callbacks
+// - Initiator and responder table locks are never nested; per-chunk updates run
+//   under per-post locks outside table locks; completion callbacks
 //   (`on_complete`, `recv_cb`) always run with no locks held (`resolve_cb` runs
 //   under `responder_mu_` to deduplicate concurrent `PostInfo` frames and must
 //   not re-enter `PostTracker`).
@@ -74,6 +73,12 @@ class PostTracker final {
 
     ~PostState();
 
+    // Sets the completion callback invoked once from ~PostState().
+    void SetOnDone(OnDone cb) ABSL_LOCKS_EXCLUDED(mu) {
+      absl::MutexLock lock(mu);
+      on_done = std::move(cb);
+    }
+
     // Immutable metadata set once at creation.
     Handle handle = kInvalidHandle;
     PeerId peer;
@@ -81,15 +86,12 @@ class PostTracker final {
     bool is_initiator = false;
     uint64_t start_mono_us = 0;
     TraceContext trace_ctx;
-    // Set for callback-driven initiator writes to record kCallbackDone.
-    TraceRecorder* callback_tracer = nullptr;
 
     // Mutable per-post progress (never held across callbacks or table locks).
     mutable absl::Mutex mu;
     absl::flat_hash_map<ReqId, Req> reqs ABSL_GUARDED_BY(mu);
     uint32_t remaining_chunks ABSL_GUARDED_BY(mu) = 0;
     Status terminal_status ABSL_GUARDED_BY(mu) = Status::kInProgress;
-    int completion_worker_id ABSL_GUARDED_BY(mu) = 0;
     OnDone on_done ABSL_GUARDED_BY(mu);  // Invoked once from ~PostState().
   };
 
@@ -119,19 +121,15 @@ class PostTracker final {
 
   ~PostTracker() = default;
 
-  // Allocates a unique handle and registers an initiator post bound to `peer`
-  // (op inferred from the first request). Holding the returned `shared_ptr`
-  // defers completion/failure delivery until TX finishes.
+  // Registers an initiator post under `handle` bound to `peer` (op inferred
+  // from the first request). Holding the returned `shared_ptr` defers
+  // completion/failure delivery until TX finishes. Returns `AlreadyExists` if
+  // `handle` is already active.
   absl::StatusOr<std::shared_ptr<PostState>> AddInitiator(
-      const PeerId& peer, absl::Span<const Request> reqs,
+      Handle handle, const PeerId& peer, absl::Span<const Request> reqs,
       absl::Span<const RequestInfo> req_infos, OnDone on_complete,
       uint64_t start_mono_us, const TraceContext& trace_ctx)
-      ABSL_LOCKS_EXCLUDED(initiator_mu_, poll_mu_);
-
-  // Queries a polled initiator post and reaps its entry once terminal and all
-  // TX/RX references have dropped. Returns NotFound for callback-driven or
-  // unknown handles.
-  absl::StatusOr<Status> Poll(Handle handle) ABSL_LOCKS_EXCLUDED(poll_mu_);
+      ABSL_LOCKS_EXCLUDED(initiator_mu_);
 
   // Returns whether `(peer, handle)` already has a registered or failed
   // responder entry, allowing duplicate `PostInfo` frames on sibling channels
@@ -179,13 +177,6 @@ class PostTracker final {
  private:
   using ResponderKey = std::pair<PeerId, Handle>;
 
-  // Lightweight status entry for polled initiator posts, kept outside
-  // `initiator_posts_` so Poll() never contends with data-path workers.
-  struct PollEntry {
-    Status status = Status::kInProgress;
-    TraceContext trace_ctx;
-  };
-
  private:
   bool addResponderWriteLocked(PostState& post, const Metadata& metadata,
                                absl::Span<const RequestInfo> reqs)
@@ -194,8 +185,6 @@ class PostTracker final {
                               absl::Span<const RequestInfo> reqs,
                               ReadReply& reply)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(post.mu);
-  void recordPolledCompletion(Handle handle, Status status)
-      ABSL_LOCKS_EXCLUDED(poll_mu_);
   std::shared_ptr<PostState> findInitiator(const PeerId& peer, Handle handle,
                                            Op op)
       ABSL_LOCKS_EXCLUDED(initiator_mu_);
@@ -212,15 +201,6 @@ class PostTracker final {
   TraceRecorder& tracer_;
   const RecvPostCallback recv_cb_;
   const ResolveAddrCallback resolve_cb_;
-
-  std::atomic<Handle::ValueType> next_handle_;
-
-  // Polled initiator post statuses keyed by handle, reaped by Poll(). Declared
-  // before `initiator_posts_` so `polled_posts_` outlives queued PostStates
-  // during ~PostTracker().
-  mutable absl::Mutex poll_mu_;
-  absl::flat_hash_map<Handle, PollEntry> polled_posts_
-      ABSL_GUARDED_BY(poll_mu_);
 
   // Active locally initiated posts keyed by handle.
   // TODO: Shard by handle if lock contention appears in benchmarks.

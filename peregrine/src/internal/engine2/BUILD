@@ -21,6 +21,39 @@ cc_library(
 )
 
 cc_library(
+    name = "poll_table",
+    srcs = ["poll_table.cc"],
+    hdrs = ["poll_table.h"],
+    deps = [
+        "//peregrine/src/api:transport_types",
+        "//peregrine/src/internal/trace:trace_context",
+        "//peregrine/src/internal/trace:trace_recorder",
+        "//peregrine/src/util:macro",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
+cc_test(
+    name = "poll_table_test",
+    srcs = ["poll_table_test.cc"],
+    deps = [
+        ":poll_table",
+        "//peregrine/src/api:transport_trace",
+        "//peregrine/src/api:transport_types",
+        "//peregrine/src/internal/trace:trace_context",
+        "//peregrine/src/internal/trace:trace_event",
+        "//peregrine/src/internal/trace:trace_recorder",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "post_tracker",
     srcs = ["post_tracker.cc"],
     hdrs = ["post_tracker.h"],
@@ -33,7 +66,6 @@ cc_library(
         "//peregrine/src/internal/metrics:engine_metrics",
         "//peregrine/src/internal/trace:trace_context",
         "//peregrine/src/internal/trace:trace_recorder",
-        "//peregrine/src/util",
         "//peregrine/src/util:clock",
         "//peregrine/src/util:macro",
         "@abseil-cpp//absl/base:core_headers",
@@ -41,7 +73,6 @@ cc_library(
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/functional:any_invocable",
         "@abseil-cpp//absl/log:check",
-        "@abseil-cpp//absl/random",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/synchronization",
@@ -68,7 +99,6 @@ cc_test(
         "//peregrine/src/util:clock",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
-        "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/types:span",
         "@googletest//:gtest_main",
@@ -82,6 +112,7 @@ cc_library(
     deps = [
         ":assumptions",
         ":peer_discovery",
+        ":poll_table",
         ":post",
         ":post_tracker",
         ":transfer_manager",
@@ -516,8 +547,6 @@ cc_test(
         "//peregrine/src/internal/trace:trace_context",
         "//peregrine/src/internal/trace:trace_event",
         "//peregrine/src/internal/trace:trace_recorder",
-        "@abseil-cpp//absl/status",
-        "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/types:span",
         "@googletest//:gtest_main",
     ],

@@ -1,7 +1,6 @@
 #include "peregrine/src/internal/engine2/post_tracker.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -14,7 +13,6 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
-#include "absl/random/random.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
@@ -28,26 +26,11 @@
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/clock.h"
-#include "peregrine/src/util/util.h"
 
 namespace peregrine::internal::engine2 {
 namespace {
 
-constexpr int kMaxHandleAttempts = 16;
 constexpr size_t kMaxFailedResponders = 256;
-
-Handle::ValueType RandomStartHandle() {
-  absl::BitGen bitgen;
-  return util::Random<Handle::ValueType>(bitgen);
-}
-
-Handle GenNextHandle(std::atomic<Handle::ValueType>& next_handle) {
-  Handle::ValueType h = next_handle.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (ABSL_PREDICT_FALSE(h == kInvalidHandle.value())) {
-    h = next_handle.fetch_add(1, std::memory_order_relaxed) + 1;
-  }
-  return Handle(h);
-}
 
 bool IsValidBufferRange(const Byte* const buf, const uint64_t len) {
   const uintptr_t base = reinterpret_cast<uintptr_t>(buf);
@@ -148,11 +131,6 @@ PostTracker::PostState::~PostState() {
   // silently without firing user callbacks.
   if (terminal_status != Status::kInProgress && on_done != nullptr) {
     std::move(on_done)(terminal_status);
-    if (callback_tracer != nullptr && is_initiator && op == Op::kWrite &&
-        terminal_status == Status::kSuccess) {
-      callback_tracer->RecordCallbackDone(trace_ctx, handle,
-                                          completion_worker_id);
-    }
   }
 }
 
@@ -162,16 +140,18 @@ PostTracker::PostTracker(EngineMetrics& metrics, TraceRecorder& tracer,
     : metrics_(metrics),
       tracer_(tracer),
       recv_cb_(std::move(recv_cb)),
-      resolve_cb_(std::move(resolve_cb)),
-      next_handle_(RandomStartHandle()) {}
+      resolve_cb_(std::move(resolve_cb)) {}
 
 absl::StatusOr<std::shared_ptr<PostTracker::PostState>>
-PostTracker::AddInitiator(const PeerId& peer,
+PostTracker::AddInitiator(const Handle handle, const PeerId& peer,
                           const absl::Span<const Request> reqs,
                           const absl::Span<const RequestInfo> req_infos,
                           OnDone on_complete, const uint64_t start_mono_us,
                           const TraceContext& trace_ctx) {
-  // 1. Validate peer, batch shape, and op.
+  // 1. Validate handle, peer, batch shape, and op.
+  if (ABSL_PREDICT_FALSE(handle == kInvalidHandle)) {
+    return absl::InvalidArgumentError("invalid handle");
+  }
   if (ABSL_PREDICT_FALSE(!peer.HasNonzeroIpPort())) {
     return absl::InvalidArgumentError("invalid peer endpoint");
   }
@@ -184,26 +164,17 @@ PostTracker::AddInitiator(const PeerId& peer,
   }
 
   // 2. Build per-request chunk state before publishing into the table.
-  const bool is_polled = (on_complete == nullptr);
   auto post = std::make_shared<PostState>();
+  post->handle = handle;
   post->peer = peer;
   post->op = op;
   post->is_initiator = true;
   post->start_mono_us = start_mono_us;
   post->trace_ctx = trace_ctx;
-  if (!is_polled) post->callback_tracer = &tracer_;
 
   {
     absl::MutexLock post_lock(post->mu);
-    if (is_polled) {
-      PostState* const raw = post.get();
-      post->on_done = [this, raw](const Status status) {
-        recordPolledCompletion(raw->handle, status);
-      };
-    } else {
-      post->on_done = std::move(on_complete);
-    }
-
+    post->on_done = std::move(on_complete);
     uint64_t total_chunks = 0;
     post->reqs.reserve(req_infos.size());
     for (size_t i = 0; i < req_infos.size(); ++i) {
@@ -237,63 +208,15 @@ PostTracker::AddInitiator(const PeerId& peer,
     post->remaining_chunks = static_cast<uint32_t>(total_chunks);
   }
 
-  // 3. Allocate a handle unused in both `polled_posts_` and `initiator_posts_`
-  // without nesting locks, publishing the poll entry before exposing `post`.
-  bool inserted = false;
-  for (int attempt = 0; attempt < kMaxHandleAttempts; ++attempt) {
-    const Handle candidate = GenNextHandle(next_handle_);
-    bool handle_taken = false;
-    if (is_polled) {
-      absl::MutexLock poll_lock(poll_mu_);
-      handle_taken =
-          !polled_posts_
-               .try_emplace(candidate, PollEntry{.status = Status::kInProgress,
-                                                 .trace_ctx = trace_ctx})
-               .second;
-    } else {
-      absl::ReaderMutexLock poll_lock(poll_mu_);
-      handle_taken = polled_posts_.contains(candidate);
+  // 3. Publish into `initiator_posts_`.
+  {
+    absl::MutexLock lock(initiator_mu_);
+    if (ABSL_PREDICT_FALSE(
+            !initiator_posts_.try_emplace(handle, post).second)) {
+      return absl::AlreadyExistsError("handle already active");
     }
-    if (ABSL_PREDICT_FALSE(handle_taken)) continue;
-
-    {
-      absl::MutexLock lock(initiator_mu_);
-      post->handle = candidate;
-      if (ABSL_PREDICT_TRUE(
-              initiator_posts_.try_emplace(candidate, post).second)) {
-        inserted = true;
-        break;
-      }
-    }
-    if (is_polled) {
-      absl::MutexLock poll_lock(poll_mu_);
-      polled_posts_.erase(candidate);
-    }
-  }
-  if (ABSL_PREDICT_FALSE(!inserted)) {
-    return absl::ResourceExhaustedError("failed to allocate unique handle");
   }
   return post;
-}
-
-absl::StatusOr<Status> PostTracker::Poll(const Handle handle) {
-  Status status = Status::kInProgress;
-  TraceContext trace_ctx;
-  {
-    absl::MutexLock lock(poll_mu_);
-    const auto it = polled_posts_.find(handle);
-    if (ABSL_PREDICT_FALSE(it == polled_posts_.end())) {
-      return absl::NotFoundError("handle not found");
-    }
-    if (it->second.status == Status::kInProgress) {
-      return Status::kInProgress;
-    }
-    status = it->second.status;
-    trace_ctx = it->second.trace_ctx;
-    polled_posts_.erase(it);
-  }
-  tracer_.RecordPollReaped(trace_ctx, handle);
-  return status;
 }
 
 PostTracker::ResponderStatus PostTracker::LookupResponder(
@@ -494,7 +417,6 @@ bool PostTracker::AckTxChunk(const PeerId& peer, const DataHeader& chunk,
     DCHECK_GT(post->remaining_chunks, 0);
     if (--post->remaining_chunks == 0) {
       post->terminal_status = Status::kSuccess;
-      post->completion_worker_id = worker_id;
       post_completed = true;
     }
   }
@@ -587,14 +509,6 @@ bool PostTracker::addResponderReadLocked(
     reply.req_infos.push_back(reply_info);
   }
   return true;
-}
-
-void PostTracker::recordPolledCompletion(const Handle handle,
-                                         const Status status) {
-  absl::MutexLock lock(poll_mu_);
-  if (const auto it = polled_posts_.find(handle); it != polled_posts_.end()) {
-    it->second.status = status;
-  }
 }
 
 std::shared_ptr<PostTracker::PostState> PostTracker::findInitiator(

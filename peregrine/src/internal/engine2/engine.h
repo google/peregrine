@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
@@ -20,6 +21,7 @@
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
+#include "peregrine/src/internal/engine2/poll_table.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/engine2/transfer_manager.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
@@ -95,14 +97,22 @@ class Engine final {
          RecvPostCallback recv_post_callback,
          ResolveAddrCallback resolve_addr_callback);
 
+  absl::StatusOr<std::pair<Handle, std::shared_ptr<PostTracker::PostState>>>
+  registerPost(const PeerId& peer, Item& item,
+               absl::Span<const RequestInfo> req_infos, uint64_t start_mono_us);
+
  private:
   const Config config_;
   const HostInfo& self_;
 
+  std::atomic<Handle::ValueType> next_handle_;
   std::atomic<ReqId::ValueType> next_req_id_;
 
   EngineMetrics metrics_;
   TraceRecorder tracer_;
+  // Declared before `tracker_` so `poll_table_` outlives active posts during
+  // destruction.
+  PollTable poll_table_;
   PostTracker tracker_;
 
   // Declared last so it is destroyed before `tracker_`, `tracer_`, and

@@ -13,8 +13,6 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/status/status.h"
-#include "absl/status/status_matchers.h"
 #include "absl/types/span.h"
 #include "peregrine/src/api/transport_trace.h"
 #include "peregrine/src/api/transport_types.h"
@@ -37,8 +35,6 @@
 namespace peregrine::internal::engine2 {
 namespace {
 
-using ::absl_testing::IsOkAndHolds;
-using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::IsEmpty;
 
@@ -177,7 +173,8 @@ class TcpChannelSessionTest : public ::testing::Test {
     }};
     const PeerId& local_peer = &tracker == &tracker_a_ ? peer_a_ : peer_b_;
     const PeerId& remote_peer = &tracker == &tracker_a_ ? peer_b_ : peer_a_;
-    auto state = tracker.AddInitiator(remote_peer, reqs, req_infos,
+    const Handle handle(next_handle_++);
+    auto state = tracker.AddInitiator(handle, remote_peer, reqs, req_infos,
                                       std::move(on_complete),
                                       /*start_mono_us=*/0, trace_ctx);
     EXPECT_TRUE(state.ok());
@@ -196,6 +193,7 @@ class TcpChannelSessionTest : public ::testing::Test {
     return qp;
   }
 
+  uint32_t next_handle_ = 1;
   PeerId peer_a_;
   PeerId peer_b_;
   EngineMetrics metrics_a_;
@@ -472,16 +470,14 @@ TEST_F(TcpChannelSessionTest, TracedChunkRecordsTxRxAndAckStages) {
       EXPECT_EQ(ev.metadata,
                 static_cast<uint8_t>(ChunkTracker::ChunkStatus::kEmpty));
     } else if (ev.stage == TraceStage::kRequestDone ||
-               ev.stage == TraceStage::kAllRequestsDone ||
-               ev.stage == TraceStage::kCallbackDone) {
+               ev.stage == TraceStage::kAllRequestsDone) {
       EXPECT_EQ(ev.worker_id, 1);
     }
   }
-  EXPECT_THAT(
-      stages,
-      ElementsAre(TraceStage::kWorkerDequeued, TraceStage::kTxWriteDone,
-                  TraceStage::kTxAckRcvd, TraceStage::kRequestDone,
-                  TraceStage::kAllRequestsDone, TraceStage::kCallbackDone));
+  EXPECT_THAT(stages,
+              ElementsAre(TraceStage::kWorkerDequeued, TraceStage::kTxWriteDone,
+                          TraceStage::kTxAckRcvd, TraceStage::kRequestDone,
+                          TraceStage::kAllRequestsDone));
 }
 
 TEST_F(TcpChannelSessionTest, TracedDuplicateChunkStampsDoneStatusInReAck) {
@@ -719,7 +715,6 @@ TEST_F(TcpChannelSessionTest,
                                   final_status = s;
                                   ++callbacks;
                                 });
-  const Handle handle = qp->post.handle;
   queue_a_.Enqueue(std::move(qp));
 
   bool has_more = false;
@@ -731,7 +726,6 @@ TEST_F(TcpChannelSessionTest,
   // Channel 1 fails and is destroyed while channel 2 still holds the post.
   sender1.reset();
   EXPECT_EQ(callbacks, 0);
-  EXPECT_THAT(tracker_a_.Poll(handle), StatusIs(absl::StatusCode::kNotFound));
   EXPECT_EQ(metrics_a_.write.errors.Value(), 1);
 
   // Once channel 2 finishes writing its chunk and releases the post, the
@@ -788,11 +782,11 @@ TEST_F(TcpChannelSessionTest, ControlOnlyReadAndDataOnlyReplyCompleteRead) {
       .op = Op::kRead,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
+  const Handle handle(next_handle_++);
   auto state = tracker_a_.AddInitiator(
-      peer_b_, read_reqs, req_infos, [&](Status s) { read_status = s; },
+      handle, peer_b_, read_reqs, req_infos, [&](Status s) { read_status = s; },
       /*start_mono_us=*/1, TraceContext{});
   ASSERT_TRUE(state.ok());
-  const Handle handle = (*state)->handle;
 
   auto read_post = std::make_shared<QueuedPost>();
   read_post->post.handle = handle;
@@ -837,11 +831,11 @@ TEST_F(TcpChannelSessionTest, FailureHeaderFailsInitiatorReadAndRecordsError) {
       .op = Op::kRead,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
+  const Handle handle(next_handle_++);
   auto state = tracker_a_.AddInitiator(
-      peer_b_, read_reqs, req_infos, [&](Status s) { read_status = s; },
+      handle, peer_b_, read_reqs, req_infos, [&](Status s) { read_status = s; },
       /*start_mono_us=*/1, TraceContext{});
   ASSERT_TRUE(state.ok());
-  const Handle handle = (*state)->handle;
 
   auto read_post = std::make_shared<QueuedPost>();
   read_post->post.handle = handle;
@@ -888,11 +882,12 @@ TEST_F(TcpChannelSessionTest, ResponderReadChunkMismatchSendsFailureHeader) {
       .op = Op::kRead,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
+  const Handle handle(next_handle_++);
   auto state = tracker_a_.AddInitiator(
-      peer_b_, read_reqs, valid_infos, [&](Status s) { read_status = s; },
+      handle, peer_b_, read_reqs, valid_infos,
+      [&](Status s) { read_status = s; },
       /*start_mono_us=*/1, TraceContext{});
   ASSERT_TRUE(state.ok());
-  const Handle handle = (*state)->handle;
 
   std::vector<RequestInfo> bad_infos = valid_infos;
   bad_infos[0].nchunks = 3;
@@ -914,11 +909,14 @@ TEST_F(TcpChannelSessionTest, ResponderReadChunkMismatchSendsFailureHeader) {
 TEST_F(TcpChannelSessionTest,
        FailureHeaderFromUnrelatedPeerDoesNotFailWriteOrRead) {
   std::vector<Byte> buf(256, 0);
-  auto write_qp = RegisterAndMakePost(tracker_a_, buf.data(), buf.data(),
-                                      buf.size(), /*on_complete=*/nullptr);
+  Status write_status = Status::kInProgress;
+  auto write_qp =
+      RegisterAndMakePost(tracker_a_, buf.data(), buf.data(), buf.size(),
+                          [&](Status s) { write_status = s; });
   const Handle write_handle = write_qp->post.handle;
-  write_qp.reset();  // Release TX pin so Poll checks failure state directly.
+  write_qp.reset();
 
+  Status read_status = Status::kInProgress;
   const std::vector<Request> read_reqs = {
       {.op = Op::kRead, .laddr = buf.data(), .len = buf.size()}};
   const std::vector<RequestInfo> read_infos = {RequestInfo{
@@ -929,11 +927,12 @@ TEST_F(TcpChannelSessionTest,
       .op = Op::kRead,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
+  const Handle read_handle(next_handle_++);
   auto read_state = tracker_a_.AddInitiator(
-      peer_b_, read_reqs, read_infos, /*on_complete=*/nullptr,
+      read_handle, peer_b_, read_reqs, read_infos,
+      [&](Status s) { read_status = s; },
       /*start_mono_us=*/1, TraceContext{});
   ASSERT_TRUE(read_state.ok());
-  const Handle read_handle = (*read_state)->handle;
   read_state->reset();
 
   // Connect a session for an unrelated peer and inject FailureHeaders targeting
@@ -955,9 +954,8 @@ TEST_F(TcpChannelSessionTest,
 
   bool has_more = false;
   ASSERT_TRUE(session_c.DriveRx(has_more));
-  EXPECT_THAT(tracker_a_.Poll(write_handle),
-              IsOkAndHolds(Status::kInProgress));
-  EXPECT_THAT(tracker_a_.Poll(read_handle), IsOkAndHolds(Status::kInProgress));
+  EXPECT_EQ(write_status, Status::kInProgress);
+  EXPECT_EQ(read_status, Status::kInProgress);
   EXPECT_EQ(metrics_a_.write.errors.Value(), 0);
   EXPECT_EQ(metrics_a_.read.errors.Value(), 0);
 }

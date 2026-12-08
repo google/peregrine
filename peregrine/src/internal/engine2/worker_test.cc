@@ -164,7 +164,7 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   absl::Notification done;
   Status final_status = Status::kInProgress;
   auto state1 = tracker_a.AddInitiator(
-      host_b.control_plane_listener, reqs, req_infos,
+      Handle(1), host_b.control_plane_listener, reqs, req_infos,
       [&](Status s) {
         final_status = s;
         done.Notify();
@@ -212,7 +212,7 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   absl::Notification done2;
   Status final_status2 = Status::kInProgress;
   auto state2 = tracker_a.AddInitiator(
-      host_b.control_plane_listener, reqs2, req_infos2,
+      Handle(2), host_b.control_plane_listener, reqs2, req_infos2,
       [&](Status s) {
         final_status2 = s;
         done2.Notify();
@@ -311,7 +311,7 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpuSet) {
   int running_cpu = -1;
   std::vector<int> worker_cpus;
   auto state = tracker_a.AddInitiator(
-      host_b.control_plane_listener, reqs, req_infos,
+      Handle(1), host_b.control_plane_listener, reqs, req_infos,
       [&](Status) {
         // Completion callback runs on the sender worker's epoll thread on ACK.
         running_cpu = ::sched_getcpu();

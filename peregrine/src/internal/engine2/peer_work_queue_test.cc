@@ -117,10 +117,10 @@ TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
       .op = Op::kWrite,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
-  auto init_state = tracker.AddInitiator(peer, reqs, write_infos, nullptr, 0,
+  const Handle h(1);
+  auto init_state = tracker.AddInitiator(h, peer, reqs, write_infos, nullptr, 0,
                                          TraceContext{});
   ASSERT_TRUE(init_state.ok());
-  const Handle h = (*init_state)->handle;
 
   const std::vector<RequestInfo> read_infos = {RequestInfo{
       .reqid = ReqId(1),
