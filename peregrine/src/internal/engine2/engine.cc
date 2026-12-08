@@ -38,10 +38,9 @@
 namespace peregrine::internal::engine2 {
 namespace {
 
-template <typename T>
-T RandomStart() {
+Handle::ValueType RandomStartHandle() {
   absl::BitGen bitgen;
-  return util::Random<T>(bitgen);
+  return util::Random<Handle::ValueType>(bitgen);
 }
 
 // Returns the next handle, skipping `kInvalidHandle` on wrap-around.
@@ -68,15 +67,6 @@ PostTracker::OnDone WrapCallback(TraceRecorder& tracer, const Handle handle,
       tracer.RecordCallbackDone(trace_ctx, handle, /*worker_id=*/0);
     }
   };
-}
-
-// Returns the next request ID, skipping `kInvalidReqId` on wrap-around.
-ReqId GenNextReqId(std::atomic<ReqId::ValueType>& next_req_id) {
-  ReqId::ValueType id = next_req_id.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (id == kInvalidReqId.value()) {
-    id = next_req_id.fetch_add(1, std::memory_order_relaxed) + 1;
-  }
-  return ReqId(id);
 }
 
 }  // namespace
@@ -125,8 +115,7 @@ Engine::Engine(const Config& config, const HostInfo& self,
                ResolveAddrCallback resolve_addr_callback)
     : config_(config),
       self_(self),
-      next_handle_(RandomStart<Handle::ValueType>()),
-      next_req_id_(RandomStart<ReqId::ValueType>()),
+      next_handle_(RandomStartHandle()),
       tracer_(TraceConfig{.sample_every_n = 0}),
       poll_table_(tracer_),
       tracker_(metrics_, tracer_, std::move(recv_post_callback),
@@ -149,7 +138,8 @@ absl::StatusOr<Handle> Engine::Enqueue(const PeerId& peer, Item item) {
   // Validate requests and build wire descriptors in a single pass.
   std::vector<RequestInfo> req_infos;
   req_infos.reserve(item.requests.size());
-  for (const Request& req : item.requests) {
+  for (size_t i = 0; i < item.requests.size(); ++i) {
+    const Request& req = item.requests[i];
     if (ABSL_PREDICT_FALSE(!req.IsValid())) {
       return absl::InvalidArgumentError("invalid post item");
     }
@@ -161,7 +151,7 @@ absl::StatusOr<Handle> Engine::Enqueue(const PeerId& peer, Item item) {
       return absl::InvalidArgumentError("request exceeds max chunk count");
     }
     req_infos.push_back(RequestInfo{
-        .reqid = GenNextReqId(next_req_id_),
+        .reqid = ReqId(static_cast<ReqId::ValueType>(i + 1)),
         .nchunks = static_cast<uint32_t>(nchunks),
         .raddr = addr_t(0),
         .total_len = req.len,

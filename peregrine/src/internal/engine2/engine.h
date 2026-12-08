@@ -18,7 +18,6 @@
 #include "peregrine/src/internal/base/config.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
-#include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
 #include "peregrine/src/internal/engine2/poll_table.h"
@@ -106,7 +105,6 @@ class Engine final {
   const HostInfo& self_;
 
   std::atomic<Handle::ValueType> next_handle_;
-  std::atomic<ReqId::ValueType> next_req_id_;
 
   EngineMetrics metrics_;
   TraceRecorder tracer_;

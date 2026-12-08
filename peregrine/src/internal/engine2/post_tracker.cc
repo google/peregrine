@@ -48,20 +48,21 @@ PostTracker::PostState::Req MakeReqState(Byte* const buf,
   };
 }
 
-// Validates wire descriptors (uniform op, chunk geometry, no chunk overflow,
-// and unique request IDs) before taking locks or calling user callbacks.
+// Validates wire descriptors (uniform op, dense 1-based request IDs, chunk
+// geometry, and no chunk overflow) before taking locks or calling user
+// callbacks.
 bool ValidateResponderReqs(const absl::Span<const RequestInfo> reqs,
                            Op* const op_out, uint32_t* const total_chunks_out) {
-  constexpr size_t kLinearDedupLimit = 8;
   const Op op = reqs[0].op;
   if (ABSL_PREDICT_FALSE(op != Op::kWrite && op != Op::kRead)) return false;
 
   uint64_t total_chunks = 0;
-  absl::flat_hash_set<ReqId> seen_reqids;
-  if (reqs.size() > kLinearDedupLimit) seen_reqids.reserve(reqs.size());
   for (size_t i = 0; i < reqs.size(); ++i) {
     const RequestInfo& req = reqs[i];
-    if (ABSL_PREDICT_FALSE(!req.IsValid() || req.op != op)) return false;
+    if (ABSL_PREDICT_FALSE(!req.IsValid() || req.op != op ||
+                           req.reqid.value() != i + 1)) {
+      return false;
+    }
     if (ABSL_PREDICT_FALSE(req.nchunks != ChunkCount(req.total_len))) {
       return false;
     }
@@ -69,15 +70,6 @@ bool ValidateResponderReqs(const absl::Span<const RequestInfo> reqs,
     if (ABSL_PREDICT_FALSE(total_chunks >
                            std::numeric_limits<uint32_t>::max())) {
       return false;
-    }
-    if (reqs.size() > kLinearDedupLimit) {
-      if (ABSL_PREDICT_FALSE(!seen_reqids.insert(req.reqid).second)) {
-        return false;
-      }
-    } else {
-      for (size_t j = 0; j < i; ++j) {
-        if (ABSL_PREDICT_FALSE(reqs[j].reqid == req.reqid)) return false;
-      }
     }
   }
   *op_out = op;
@@ -181,7 +173,8 @@ PostTracker::AddInitiator(const Handle handle, const PeerId& peer,
       const Request& req = reqs[i];
       const RequestInfo& info = req_infos[i];
       if (ABSL_PREDICT_FALSE(!req.IsValid() || req.op != op || info.op != op ||
-                             !info.IsValid() || info.total_len != req.len)) {
+                             !info.IsValid() || info.total_len != req.len ||
+                             info.reqid.value() != i + 1)) {
         return absl::InvalidArgumentError("invalid request descriptor");
       }
       if (ABSL_PREDICT_FALSE(info.nchunks != ChunkCount(info.total_len))) {
@@ -195,15 +188,9 @@ PostTracker::AddInitiator(const Handle handle, const PeerId& peer,
                              std::numeric_limits<uint32_t>::max())) {
         return absl::InvalidArgumentError("chunk count overflow");
       }
-      if (ABSL_PREDICT_FALSE(
-              !post->reqs
-                   .try_emplace(
-                       info.reqid,
-                       MakeReqState(op == Op::kRead ? req.laddr : nullptr,
-                                    info))
-                   .second)) {
-        return absl::InvalidArgumentError("duplicate request id");
-      }
+      post->reqs.emplace(
+          info.reqid,
+          MakeReqState(op == Op::kRead ? req.laddr : nullptr, info));
     }
     post->remaining_chunks = static_cast<uint32_t>(total_chunks);
   }

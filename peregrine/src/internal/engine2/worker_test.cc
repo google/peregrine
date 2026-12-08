@@ -201,7 +201,7 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
       .metadata = meta2,
   }};
   std::vector<RequestInfo> req_infos2 = {RequestInfo{
-      .reqid = ReqId(2),
+      .reqid = ReqId(1),
       .nchunks = 1,
       .raddr = addr_t(0),
       .total_len = src2.size(),

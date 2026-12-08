@@ -292,15 +292,21 @@ TEST_F(PostTrackerTest, ResponderWriteIdempotentAndResolutionFailureDedup) {
           .accepted);
   EXPECT_EQ(resolve_calls, 1);
   EXPECT_THAT(recv_statuses, ElementsAre(Status::kFailure));
-  // Malformed PostInfo with duplicate reqids is rejected before invoking
-  // resolve_cb_ or recv_cb_.
+  // Malformed PostInfo with non-sequential or duplicate reqids is rejected
+  // before invoking resolve_cb_ or recv_cb_.
   resolve_calls = 0;
   recv_statuses.clear();
   const std::vector<RequestInfo> dup_reqid = {
-      MakeReqInfo(ReqId(7), Op::kWrite, dst.size(), 1),
-      MakeReqInfo(ReqId(7), Op::kWrite, dst.size(), 1),
+      MakeReqInfo(ReqId(1), Op::kWrite, dst.size(), 1),
+      MakeReqInfo(ReqId(1), Op::kWrite, dst.size(), 1),
   };
   EXPECT_FALSE(tracker.AddResponder(peer_a_, Handle(12), dup_reqid, {},
+                                    util::MonoNowUs())
+                   .accepted);
+  const std::vector<RequestInfo> non_dense_reqid = {
+      MakeReqInfo(ReqId(2), Op::kWrite, dst.size(), 1),
+  };
+  EXPECT_FALSE(tracker.AddResponder(peer_a_, Handle(13), non_dense_reqid, {},
                                     util::MonoNowUs())
                    .accepted);
   EXPECT_EQ(resolve_calls, 0);
@@ -538,9 +544,15 @@ TEST_F(PostTrackerTest, AddInitiatorValidationAndOpcodeRoutesCollidingHandles) {
   const std::vector<Request> valid_write = {
       {.op = Op::kWrite, .laddr = buf.data(), .len = buf.size()}};
 
-  // AddInitiator rejects invalid handle and null write buffers.
+  // AddInitiator rejects invalid handle, non-dense reqid, and null write
+  // buffers.
   EXPECT_THAT(tracker.AddInitiator(kInvalidHandle, peer_a_, valid_write,
                                    write_infos, nullptr, 0, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  const std::vector<RequestInfo> bad_reqid_infos = {
+      MakeReqInfo(ReqId(2), Op::kWrite, buf.size(), 1)};
+  EXPECT_THAT(tracker.AddInitiator(Handle(1), peer_a_, valid_write,
+                                   bad_reqid_infos, nullptr, 0, {}),
               StatusIs(absl::StatusCode::kInvalidArgument));
   const std::vector<Request> null_write = {
       {.op = Op::kWrite, .laddr = nullptr, .len = buf.size()}};
