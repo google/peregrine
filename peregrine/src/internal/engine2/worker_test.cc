@@ -79,6 +79,14 @@ class SocketPairChannel final : public Channel {
     return -1;
   }
 
+  ssize_t Discard(size_t len) override {
+    std::vector<Byte> buf(std::min<size_t>(len, 64 * 1024));
+    const ssize_t n = ::read(fd_, buf.data(), buf.size());
+    if (n >= 0) return n;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+    return -1;
+  }
+
   void Shutdown() override {
     if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
   }

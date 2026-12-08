@@ -53,7 +53,6 @@ ssize_t MemStreamChannel::Write(IoVecCursor& iovecs) {
 bool MemStreamChannel::hasIncomingData() const { return in_pipe_->HasData(); }
 
 ssize_t MemStreamChannel::read(Byte* const buf, const size_t len) {
-  DCHECK_NE(buf, nullptr);
   DCHECK_GE(len, 1);
 
   absl::MutexLock lock(in_pipe_->mu);
@@ -82,12 +81,16 @@ ssize_t MemStreamChannel::read(Byte* const buf, const size_t len) {
     if (size == 0) {
       continue;
     } else if (size <= left) {
-      std::memcpy(ptr, iov_ptr, size);
-      ptr += size;
+      if (ptr != nullptr) {
+        std::memcpy(ptr, iov_ptr, size);
+        ptr += size;
+      }
       left -= size;
       rcvd += size;
     } else {
-      std::memcpy(ptr, iov_ptr, left);
+      if (ptr != nullptr) {
+        std::memcpy(ptr, iov_ptr, left);
+      }
       const void* const p = iov_ptr + left;
       const IoVec v(const_cast<void*>(p), size - left);
       OwnedIoVec iov = TestOnly_Linearize({v});
@@ -98,6 +101,10 @@ ssize_t MemStreamChannel::read(Byte* const buf, const size_t len) {
     }
   }
   return rcvd;
+}
+
+ssize_t MemStreamChannel::Discard(const size_t len) {
+  return read(/*buf=*/nullptr, len);
 }
 
 ssize_t MemStreamChannel::Read(IoVecCursor& iovecs) {

@@ -69,6 +69,13 @@ class TcpChannel final : public Channel {
     return socket_->Recv(iovecs);
   }
 
+  // Discards `len` bytes (blocking) or up to `len` bytes (non-blocking) from
+  // the TCP stream without copying payload bytes into user space.
+  ssize_t Discard(size_t len) override {
+    DCHECK_GE(len, 1);
+    return socket_->Discard(len);
+  }
+
   // Shuts down the channel. After the channel is shutdown, write calls will
   // return -1, so no more data can be injected into the channel. Read calls
   // will continue to read the remaining data in the channel, if any.

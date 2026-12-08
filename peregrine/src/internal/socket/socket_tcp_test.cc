@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
@@ -137,6 +138,60 @@ TEST_P(TcpSocketTest, ScatterGather) {
 
   // Check that the recv buffer matches the send buffer.
   EXPECT_THAT(recv_buf, Pointwise(Eq(), send_buf));
+}
+
+TEST_P(TcpSocketTest, Discard) {
+  constexpr size_t kDiscardSize = 512UL << 10;
+  constexpr size_t kTailSize = 4UL << 10;
+  std::vector<Byte> send_buf(kDiscardSize + kTailSize);
+  std::vector<Byte> tail_buf(kTailSize, 0x00);
+  util::RandomNonZero(absl::MakeSpan(send_buf));
+
+  absl::Notification server_ready;
+  absl::Notification client_done;
+  util::Thread server([&]() {
+    CHECK(!listener_->Listen(local_));
+    server_ready.Notify();
+    const int ret = listener_->Accept(cfg_.blocking);
+    CHECK_GE(ret, 0);
+
+    auto new_socket = TcpSocket::Create(fd_t(ret), cfg_.family, cfg_.blocking);
+    size_t remaining = kDiscardSize;
+    while (remaining > 0) {
+      const ssize_t n = new_socket->Discard(remaining);
+      CHECK_GE(n, 0);
+      remaining -= static_cast<size_t>(n);
+      if (n == 0) absl::SleepFor(absl::Milliseconds(1));
+    }
+
+    auto iovs = CreateIoVecCursor(tail_buf, /*splits=*/1);
+    while (iovs->RemainingBytes() > 0) {
+      const ssize_t n = new_socket->Recv(*iovs);
+      CHECK_GE(n, 0);
+      if (n == 0) absl::SleepFor(absl::Milliseconds(1));
+    }
+
+    client_done.WaitForNotification();
+    CHECK_EQ(new_socket->Discard(64), 0);
+  });
+
+  util::Thread client([&]() {
+    server_ready.WaitForNotification();
+    const Endpoint local_ip(local_.GetIpAddr(), 0);
+    CHECK(!connector_->Bind(local_ip));
+    CHECK(!connector_->Connect(local_));
+    auto iovs = CreateIoVecCursor(send_buf, /*splits=*/2);
+    CHECK_EQ(connector_->Send(*iovs), static_cast<ssize_t>(send_buf.size()));
+    connector_->Shutdown();
+    client_done.Notify();
+  });
+
+  client.join();
+  server.join();
+
+  const std::vector<Byte> expected_tail(send_buf.begin() + kDiscardSize,
+                                        send_buf.end());
+  EXPECT_THAT(tail_buf, Pointwise(Eq(), expected_tail));
 }
 
 TEST_P(TcpSocketTest, TcpNoDelay) {

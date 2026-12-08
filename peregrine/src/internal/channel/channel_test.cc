@@ -209,6 +209,66 @@ TEST_P(ChannelTest, NonBlockingReadWrite) {
   LOG(INFO) << *rcvr;
 }
 
+TEST_P(ChannelTest, DiscardStream) {
+  if (p_.type != kTcp && p_.type != kMemStream) {
+    GTEST_SKIP() << "Skipping stream discard test for message channel.";
+    return;
+  }
+
+  const auto chs = CreateTestChannelPair(p_);
+  Channel* sndr = chs.sndr.get();
+  Channel* rcvr = chs.rcvr.get();
+
+  const size_t discard_bytes = 3 * part_;
+  std::vector<Byte> tail(part_, 0);
+
+  util::Thread writer([&]() {
+    const auto poller =
+        p_.blocking ? nullptr : CreateEventPoller(*sndr, EPOLLOUT);
+    IoVecCursor cursor(siovs_);
+    while (cursor.RemainingBytes() > 0) {
+      if (poller != nullptr) {
+        const uint32_t events = WaitForEvents(*poller, *sndr);
+        CHECK_NE(events, 0u);
+      }
+      const ssize_t n = sndr->Write(cursor);
+      CHECK_GE(n, 0);
+    }
+  });
+
+  util::Thread reader([&]() {
+    const auto poller =
+        p_.blocking ? nullptr : CreateEventPoller(*rcvr, EPOLLIN | EPOLLRDHUP);
+    size_t remaining = discard_bytes;
+    while (remaining > 0) {
+      if (poller != nullptr) {
+        const uint32_t events = WaitForEvents(*poller, *rcvr);
+        CHECK_NE(events, 0u);
+      }
+      const ssize_t n = rcvr->Discard(remaining);
+      CHECK_GE(n, 0);
+      remaining -= static_cast<size_t>(n);
+    }
+    const std::array<IoVec, 1> tail_iov = {IoVec{tail.data(), tail.size()}};
+    IoVecCursor cursor(tail_iov);
+    while (cursor.RemainingBytes() > 0) {
+      if (poller != nullptr) {
+        const uint32_t events = WaitForEvents(*poller, *rcvr);
+        CHECK_NE(events, 0u);
+      }
+      const ssize_t n = rcvr->Read(cursor);
+      CHECK_GE(n, 0);
+    }
+  });
+
+  writer.join();
+  reader.join();
+
+  const std::vector<Byte> expected_tail(src_.begin() + discard_bytes,
+                                        src_.end());
+  EXPECT_THAT(tail, Pointwise(Eq(), expected_tail));
+}
+
 TEST(UnreliableMessageChannelTest, ErrorRate) {
   const bool kBlocking = true;
   constexpr int kErrorRate = 30;  // percentage

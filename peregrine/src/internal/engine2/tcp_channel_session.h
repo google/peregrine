@@ -190,8 +190,6 @@ class TcpChannelSession final {
 
     std::variant<ReadingHeader, ReadingPostInfo, ReadingData, Draining> phase;
     std::optional<IoVecCursor> cursor;
-    // Lazily allocated scratch buffer used only in `Draining`.
-    std::vector<Byte> drain_buf;
   };
 
   // Stages the next outgoing frame to send. Returns false if idle.
@@ -206,6 +204,11 @@ class TcpChannelSession final {
 
   // Stages a `Data` chunk frame for `claim`, optionally prepending `PostInfo`.
   void prepareChunkTx(const ChunkClaim& claim, bool include_post_info);
+
+  // Runs one `Discard` (in `Draining`) or `Read` (in all other RX phases) for
+  // the active phase, writing bytes left in the phase to `remaining`.
+  // Returns bytes consumed (>= 0) or -1 on error.
+  ssize_t readOrDiscard(size_t& remaining);
 
   // Sets up the receive cursor for the active receive phase.
   void prepareRxCursor();

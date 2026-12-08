@@ -46,9 +46,6 @@ constexpr int kWriteBudget = 16;
 // = 16 header+payload frames, matching `kWriteBudget`).
 constexpr int kReadBudget = 32;
 
-// Scratch buffer size used when discarding unwanted chunk payloads.
-constexpr size_t kDrainBufSize = 64 * 1024;
-
 // Stamps receiver timings into `chunk.trace` before ACK serialization.
 void StampRxTrace(DataHeader& chunk, int rx_worker_id, ChunkStatus status,
                   uint64_t t_start_us, uint64_t t_acquired_us) {
@@ -116,23 +113,22 @@ bool TcpChannelSession::DriveTx(bool& has_more) {
 bool TcpChannelSession::DriveRx(bool& has_more, const bool peer_closed) {
   has_more = false;
   for (int steps = 0; steps < kReadBudget; ++steps) {
-    if (!rx_.cursor.has_value()) prepareRxCursor();
-
-    const ssize_t n = channel_->Read(*rx_.cursor);
+    size_t remaining = 0;
+    const ssize_t n = readOrDiscard(remaining);
     if (ABSL_PREDICT_FALSE(n < 0)) {
       LOG(WARNING) << "worker #" << worker_id_ << " read failed on "
                    << *channel_;
       return false;
     }
     // Partial read / EAGAIN, or EOF once no more buffered bytes remain.
-    if (rx_.cursor->RemainingBytes() > 0) {
+    if (remaining > 0) {
       if (peer_closed) {
         if (n == 0) {
           LOG(INFO) << "worker #" << worker_id_ << " peer closed " << *channel_;
           return false;
         }
-        // `TcpSocket::Recv` returns `n > 0` when EOF follows partial bytes;
-        // re-read so EOF is observed instead of stalling under EPOLLET.
+        // `TcpSocket::Recv`/`Discard` returns `n > 0` when EOF follows partial
+        // bytes; re-read so EOF is observed instead of stalling under EPOLLET.
         continue;
       }
       return true;
@@ -149,6 +145,20 @@ bool TcpChannelSession::DriveRx(bool& has_more, const bool peer_closed) {
   // Hit fairness budget before EAGAIN; caller must re-drive without sleeping.
   has_more = true;
   return true;
+}
+
+ssize_t TcpChannelSession::readOrDiscard(size_t& remaining) {
+  if (auto* drain = std::get_if<RxState::Draining>(&rx_.phase)) {
+    DCHECK_GT(drain->remaining, 0);
+    const ssize_t n = channel_->Discard(drain->remaining);
+    if (n > 0) drain->remaining -= static_cast<size_t>(n);
+    remaining = drain->remaining;
+    return n;
+  }
+  if (!rx_.cursor.has_value()) prepareRxCursor();
+  const ssize_t n = channel_->Read(*rx_.cursor);
+  remaining = rx_.cursor->RemainingBytes();
+  return n;
 }
 
 void TcpChannelSession::abortInFlight() {
@@ -270,17 +280,12 @@ void TcpChannelSession::prepareRxCursor() {
     // Pre-sized serialized `RequestInfo` payload.
     dst = info->payload.data();
     len = info->payload.size();
-  } else if (auto* data = std::get_if<RxState::ReadingData>(&rx_.phase)) {
-    // Zero-copy read directly into the resolved user destination buffer.
-    DCHECK_NE(data->dst, nullptr);
-    dst = data->dst;
-    len = data->header.len;
   } else {
-    // Discard unwanted payload bytes into the lazily allocated scratch buffer.
-    auto& drain = std::get<RxState::Draining>(rx_.phase);
-    if (rx_.drain_buf.empty()) rx_.drain_buf.resize(kDrainBufSize);
-    dst = rx_.drain_buf.data();
-    len = std::min(drain.remaining, kDrainBufSize);
+    // Zero-copy read directly into the resolved user destination buffer.
+    auto& data = std::get<RxState::ReadingData>(rx_.phase);
+    DCHECK_NE(data.dst, nullptr);
+    dst = data.dst;
+    len = data.header.len;
   }
   const std::array<IoVec, 1> iov = {IoVec{dst, len}};
   rx_.cursor.emplace(iov);
@@ -432,9 +437,6 @@ void TcpChannelSession::onPayload() {
     tx_.control.AppendAck(chunk);
     return;
   } else if (auto* drain = std::get_if<RxState::Draining>(&rx_.phase)) {
-    // Advance drain counter; re-ACK if this was a completed duplicate chunk.
-    drain->remaining -= std::min(drain->remaining, kDrainBufSize);
-    if (drain->remaining > 0) return;
     if (drain->ack_after) {
       StampRxTrace(drain->header, traceRxWorkerId(), ChunkStatus::kDone,
                    drain->t_start_us, drain->t_acquired_us);

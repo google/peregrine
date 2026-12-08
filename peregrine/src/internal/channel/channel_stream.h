@@ -48,6 +48,10 @@ class MemStreamChannel final : public Channel {
   // Returns -1 on error.
   ssize_t Read(IoVecCursor& iovecs) override;
 
+  // Discards `len` bytes (blocking) or up to `len` bytes (non-blocking) from
+  // the channel without copying payload bytes.
+  ssize_t Discard(size_t len) override;
+
   // Shuts down the channel. After the channel is shutdown, write calls will
   // return -1, so no more data can be injected into the channel. Read calls
   // will continue to read the remaining data in the channel, if any.

@@ -70,6 +70,12 @@ class TcpSocket final : public SocketBase {
   // `Recv()` can continue from where the previous call left off.
   ssize_t Recv(IoVecCursor& iovs) const;
 
+  // Discards `len` bytes (blocking) or up to `len` bytes (non-blocking) from
+  // the socket without copying payload data into user space.
+  // Returns the number of discarded bytes (>= 0) on success (0 on EOF or
+  // EAGAIN), or -1 on error.
+  ssize_t Discard(size_t len) const;
+
   // Returns a self/peer address pair string of the socket.
   std::string ToString() const;
 

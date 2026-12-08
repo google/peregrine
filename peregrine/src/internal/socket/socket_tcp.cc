@@ -8,6 +8,8 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstddef>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -259,6 +261,40 @@ ssize_t TcpSocket::Recv(IoVecCursor& iovs) const {
   DCHECK((IsBlocking() && rcvd == all) ||
          (IsNonBlocking() && 0 <= rcvd && rcvd <= all));
   return rcvd;
+}
+
+ssize_t TcpSocket::Discard(const size_t len) const {
+  DCHECK(invariant());
+  DCHECK(IsNonBlocking() || IsBlocking());
+  DCHECK_GE(len, 1);
+  DCHECK_LE(len, static_cast<size_t>(std::numeric_limits<ssize_t>::max()));
+
+  ssize_t discarded = 0;
+  size_t remaining = len;
+  while (remaining > 0) {
+    // MSG_TRUNC on SOCK_STREAM discards directly in the kernel without copying
+    // payload bytes into user space.
+    const ssize_t bytes =
+        ::recv(fd_.value(), /*buf=*/nullptr, remaining, MSG_TRUNC);
+    if ABSL_PREDICT_TRUE (bytes > 0) {
+      DCHECK_LE(static_cast<size_t>(bytes), remaining);
+      discarded += bytes;
+      remaining -= static_cast<size_t>(bytes);
+    } else if (bytes == 0) {  // peer closed connection
+      LOG(INFO) << ioMsg("recv discard eof", 0);
+      return discarded;
+    } else {
+      const Errno err(errno);
+      if (Interrupted(err)) continue;
+      if (WouldBlock(err)) break;
+      LOG(WARNING) << errMsg("recv discard", err);
+      return -1;
+    }
+  }
+  DCHECK((IsBlocking() && discarded == static_cast<ssize_t>(len)) ||
+         (IsNonBlocking() && 0 <= discarded &&
+          discarded <= static_cast<ssize_t>(len)));
+  return discarded;
 }
 
 std::string TcpSocket::ToString() const {

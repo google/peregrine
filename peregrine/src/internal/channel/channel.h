@@ -1,6 +1,7 @@
 #ifndef PEREGRINE_SRC_INTERNAL_CHANNEL_CHANNEL_H_
 #define PEREGRINE_SRC_INTERNAL_CHANNEL_CHANNEL_H_
 
+#include <cstddef>
 #include <ostream>
 #include <string>
 
@@ -52,6 +53,12 @@ class Channel {
   // For message channel, returns 0 if the received packet has no payload.
   // Returns -1 on error, which means the channel should not be used anymore.
   virtual ssize_t Read(IoVecCursor& iovecs) = 0;
+
+  // Discards `len` bytes (blocking) or up to `len` bytes (non-blocking) from a
+  // stream channel without returning the payload.
+  // Returns the number of discarded bytes (>= 0) on success, 0 on EAGAIN or
+  // EOF, or -1 on error (or if unsupported by this channel type).
+  virtual ssize_t Discard(size_t len) { return -1; }
 
   // Shuts down the channel. After the channel is shutdown, write calls will
   // return -1, so no more data can be injected into the channel. Read calls

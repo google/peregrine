@@ -105,6 +105,14 @@ class FakeStreamChannel final : public Channel {
     return static_cast<ssize_t>(read_bytes);
   }
 
+  ssize_t Discard(size_t len) override {
+    if (pipe_->fail_read) return -1;
+    std::deque<Byte>& in = is_a_ ? pipe_->b_to_a : pipe_->a_to_b;
+    const size_t n = std::min({len, pipe_->max_read, in.size()});
+    in.erase(in.begin(), in.begin() + static_cast<ptrdiff_t>(n));
+    return static_cast<ssize_t>(n);
+  }
+
   void Shutdown() override {}
   std::string ToString() const override { return "fake_stream"; }
 
@@ -1130,6 +1138,45 @@ TEST_F(TcpChannelSessionTest, DrainsDuplicateFailedPostInfoAndSendsFailure) {
   FailureHeader failure = {};
   ASSERT_TRUE(HeaderUtil::Deserialize(failure_wire, failure));
   EXPECT_EQ(failure.handle, handle);
+}
+
+TEST_F(TcpChannelSessionTest, DrainingClosesOnTruncatedEof) {
+  std::vector<Byte> dst(64, 0);
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst);
+      });
+
+  const Handle handle(1001);
+  const std::vector<RequestInfo> infos = {RequestInfo{
+      .reqid = ReqId(1),
+      .nchunks = 1,
+      .raddr = addr_t(0),
+      .total_len = dst.size(),
+      .op = Op::kWrite,
+      .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+  }};
+  ASSERT_TRUE(
+      tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0).accepted);
+
+  PostInfoHeader dup_hdr = {};
+  dup_hdr.opcode = Opcode::kPostInfo;
+  dup_hdr.handle = handle;
+  dup_hdr.len = kSerializedRequestInfoSize;
+  dup_hdr.peer = peer_a_;
+  const std::string hdr_wire = HeaderUtil::Serialize(dup_hdr);
+
+  auto pipe = std::make_shared<Pipe>();
+  pipe->a_to_b.insert(pipe->a_to_b.end(), hdr_wire.begin(), hdr_wire.end());
+  // Only half of the duplicate PostInfo payload arrives before EOF.
+  pipe->a_to_b.insert(pipe->a_to_b.end(), dup_hdr.len / 2, 0xAB);
+
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
+                             tracer_b_, /*worker_id=*/4);
+  bool has_more = false;
+  EXPECT_FALSE(receiver.DriveRx(has_more, /*peer_closed=*/true));
 }
 
 }  // namespace
