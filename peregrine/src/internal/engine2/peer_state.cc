@@ -22,8 +22,8 @@ PeerState::PeerState(const PeerId peer) : peer_(peer) {}
 
 void PeerState::Enqueue(std::shared_ptr<QueuedPost> post,
                         const OnNeedSetupFn on_need_setup) {
-  const Handle handle = post->post.handle;
-  const TraceContext trace_ctx = post->post.trace_ctx;
+  const Handle handle = post->state->handle();
+  const TraceContext trace_ctx = post->state->trace_ctx();
   absl::InlinedVector<Worker*, 16> to_wake;
   bool need_setup = false;
   {

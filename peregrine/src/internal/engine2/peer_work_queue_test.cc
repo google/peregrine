@@ -25,20 +25,32 @@ namespace peregrine::internal::engine2 {
 namespace {
 
 std::shared_ptr<QueuedPost> MakePost(Handle handle,
-                                     std::vector<uint32_t> chunks_per_req) {
-  auto qp = std::make_shared<QueuedPost>();
-  qp->post.handle = handle;
+                                     std::vector<uint32_t> chunks_per_req,
+                                     bool is_rx = false) {
+  static Byte kDummyBuf = 0;
+  std::vector<RequestInfo> infos;
+  std::vector<Byte*> bufs;
+  infos.reserve(chunks_per_req.size());
+  bufs.reserve(chunks_per_req.size());
   for (size_t i = 0; i < chunks_per_req.size(); ++i) {
-    const uint64_t len = static_cast<uint64_t>(chunks_per_req[i]) * kChunkSize;
-    qp->post.requests.push_back(Request{.op = Op::kWrite, .len = len});
-    qp->req_infos.push_back(RequestInfo{
-        .reqid = ReqId(i + 1),
+    infos.push_back(RequestInfo{
+        .reqid = ReqId(static_cast<ReqId::ValueType>(i + 1)),
         .nchunks = chunks_per_req[i],
-        .total_len = len,
-        .op = Op::kWrite,
+        .total_len = static_cast<uint64_t>(chunks_per_req[i]) * kChunkSize,
+        .op = is_rx ? Op::kRead : Op::kWrite,
         .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
     });
+    bufs.push_back(&kDummyBuf);
   }
+  const ActivePost::Info info{
+      .handle = handle,
+      .op = is_rx ? Op::kRead : Op::kWrite,
+      .is_initiator = true,
+  };
+  auto qp = std::make_shared<QueuedPost>();
+  qp->state = is_rx ? ActivePost::CreateRx(info, infos, bufs)
+                    : ActivePost::CreateTx(info, infos, bufs);
+  if (is_rx) qp->post_info.push_back(0x01);
   return qp;
 }
 
@@ -49,25 +61,25 @@ TEST(PeerWorkQueueTest, TryPullSlicesPostsInOrder) {
 
   auto c0 = queue.TryPull();
   ASSERT_TRUE(c0.has_value());
-  EXPECT_EQ(c0->post->post.handle, Handle(1));
+  EXPECT_EQ(c0->post->state->handle(), Handle(1));
   EXPECT_EQ(c0->request_index, 0);
   EXPECT_EQ(c0->chunk_index, 0);
 
   auto c1 = queue.TryPull();
   ASSERT_TRUE(c1.has_value());
-  EXPECT_EQ(c1->post->post.handle, Handle(1));
+  EXPECT_EQ(c1->post->state->handle(), Handle(1));
   EXPECT_EQ(c1->request_index, 0);
   EXPECT_EQ(c1->chunk_index, 1);
 
   auto c2 = queue.TryPull();
   ASSERT_TRUE(c2.has_value());
-  EXPECT_EQ(c2->post->post.handle, Handle(1));
+  EXPECT_EQ(c2->post->state->handle(), Handle(1));
   EXPECT_EQ(c2->request_index, 1);
   EXPECT_EQ(c2->chunk_index, 0);
 
   auto c3 = queue.TryPull();
   ASSERT_TRUE(c3.has_value());
-  EXPECT_EQ(c3->post->post.handle, Handle(2));
+  EXPECT_EQ(c3->post->state->handle(), Handle(2));
   EXPECT_EQ(c3->request_index, 0);
   EXPECT_EQ(c3->chunk_index, 0);
 
@@ -82,7 +94,7 @@ TEST(PeerWorkQueueTest, PurgeDropsMatchingHandle) {
 
   auto c = queue.TryPull();
   ASSERT_TRUE(c.has_value());
-  EXPECT_EQ(c->post->post.handle, Handle(2));
+  EXPECT_EQ(c->post->state->handle(), Handle(2));
   EXPECT_EQ(queue.TryPull(), std::nullopt);
 }
 
@@ -93,8 +105,8 @@ TEST(PeerWorkQueueTest, DrainClearsQueue) {
 
   const std::vector<std::shared_ptr<QueuedPost>> drained = queue.Drain();
   ASSERT_EQ(drained.size(), 2);
-  EXPECT_EQ(drained[0]->post.handle, Handle(1));
-  EXPECT_EQ(drained[1]->post.handle, Handle(2));
+  EXPECT_EQ(drained[0]->state->handle(), Handle(1));
+  EXPECT_EQ(drained[1]->state->handle(), Handle(2));
   EXPECT_EQ(queue.TryPull(), std::nullopt);
 }
 
@@ -130,16 +142,14 @@ TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
       .op = Op::kRead,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
-  auto resp_res = tracker.AddResponder(peer, h, read_infos, {}, 0);
-  ASSERT_TRUE(resp_res.accepted && resp_res.read_reply.has_value());
-  std::shared_ptr<ActivePost> resp_state =
-      std::move(resp_res.read_reply->state);
+  auto resp_state = tracker.AddResponder(peer, h, read_infos, {}, 0);
+  ASSERT_TRUE(resp_state.ok());
 
   PeerWorkQueue queue;
-  auto init_qp = MakePost(h, {1});
+  auto init_qp = std::make_shared<QueuedPost>();
   init_qp->state = *init_state;
-  auto resp_qp = MakePost(h, {1});
-  resp_qp->state = resp_state;
+  auto resp_qp = std::make_shared<QueuedPost>();
+  resp_qp->state = *resp_state;
   queue.Enqueue(std::move(init_qp));
   queue.Enqueue(std::move(resp_qp));
 
@@ -155,14 +165,12 @@ TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
 
 TEST(PeerWorkQueueTest, ControlOnlyPostYieldsSingleClaim) {
   PeerWorkQueue queue;
-  auto qp = MakePost(Handle(7), {3, 2});
-  qp->control_only = true;
-  queue.Enqueue(std::move(qp));
+  queue.Enqueue(MakePost(Handle(7), {3, 2}, /*is_rx=*/true));
 
   auto c = queue.TryPull();
   ASSERT_TRUE(c.has_value());
-  EXPECT_TRUE(c->post->control_only);
-  EXPECT_EQ(c->post->post.handle, Handle(7));
+  EXPECT_TRUE(c->post->state->is_rx());
+  EXPECT_EQ(c->post->state->handle(), Handle(7));
   EXPECT_EQ(queue.TryPull(), std::nullopt);
 }
 

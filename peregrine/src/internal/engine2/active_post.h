@@ -50,6 +50,15 @@ class ActivePost final {
     TraceContext trace_ctx;
   };
 
+  // Immutable per-request buffer bounds and slice into flat chunk storage.
+  struct Req {
+    // Destination buffer for receiving posts; source buffer for sending posts.
+    Byte* buf = nullptr;
+    uint64_t total_len = 0;
+    uint32_t chunk_base = 0;  // Starting offset in the flat chunk array.
+    uint32_t nchunks = 0;
+  };
+
   // Outcome of attempting to claim an incoming chunk for receiving.
   struct AcquireResult {
     ChunkState state = ChunkState::kInvalid;
@@ -71,11 +80,12 @@ class ActivePost final {
       Info info, absl::Span<const RequestInfo> req_infos,
       absl::Span<Byte* const> rx_bufs, OnDone on_done = nullptr);
 
-  // Creates a sending post that tracks incoming chunk acknowledgments. Returns
-  // nullptr if request descriptors are invalid.
+  // Creates a sending post with one source buffer per request that tracks
+  // incoming chunk acknowledgments. Returns nullptr if request descriptors or
+  // buffers are invalid.
   static std::shared_ptr<ActivePost> CreateTx(
       Info info, absl::Span<const RequestInfo> req_infos,
-      OnDone on_done = nullptr);
+      absl::Span<Byte* const> tx_bufs, OnDone on_done = nullptr);
 
   DISALLOW_COPY(ActivePost);
   DISALLOW_MOVE(ActivePost);
@@ -86,8 +96,10 @@ class ActivePost final {
   const PeerId& peer() const { return info_.peer; }
   Op op() const { return info_.op; }
   bool is_initiator() const { return info_.is_initiator; }
+  bool is_rx() const { return is_rx_; }
   uint64_t start_mono_us() const { return info_.start_mono_us; }
   const TraceContext& trace_ctx() const { return info_.trace_ctx; }
+  absl::Span<const Req> reqs() const { return reqs_; }
 
   // Sets the completion callback invoked once when the post is destroyed after
   // reaching a terminal state.
@@ -118,26 +130,18 @@ class ActivePost final {
  private:
   static constexpr uint32_t kBitsPerWord = 64;
 
-  // Per-request buffer bounds and slice into the post's flat chunk storage.
-  struct Req {
-    // Destination buffer for incoming payload bytes; null for outgoing posts.
-    Byte* rx_buf = nullptr;
-    uint64_t total_len = 0;
-    uint32_t chunk_base = 0;  // Starting offset in the flat chunk array.
-    uint32_t nchunks = 0;
-  };
-
  private:
   ActivePost(Info info, std::vector<Req> reqs, bool is_rx, OnDone on_done);
 
   static std::optional<std::vector<Req>> buildReqs(
-      absl::Span<const RequestInfo> req_infos, absl::Span<Byte* const> rx_bufs);
+      absl::Span<const RequestInfo> req_infos, absl::Span<Byte* const> bufs);
   static bool isValidRxChunk(const Req& req, const DataHeader& chunk);
   const Req* findReq(ReqId reqid) const;
   std::optional<uint32_t> chunkIndex(const DataHeader& chunk) const;
 
  private:
   const Info info_;
+  const bool is_rx_;
   const std::vector<Req> reqs_;  // Dense 1-based requests stored at reqid - 1.
 
   mutable absl::Mutex mu_;

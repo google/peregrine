@@ -108,12 +108,18 @@ TEST(ActivePostTest, RxAcquireRollbackCompleteAndDeferCallback) {
 }
 
 TEST(ActivePostTest, TxMultiWordBitsetDuplicatesAndTracing) {
+  std::vector<Byte> small_buf(16, 0x11);
+  std::vector<Byte> multi_buf(2 * kChunkSize + 16, 0x22);
   std::vector<RequestInfo> infos;
+  std::vector<Byte*> bufs;
   infos.reserve(65);
+  bufs.reserve(65);
   for (uint32_t i = 0; i < 64; ++i) {
-    infos.push_back(MakeReqInfo(ReqId(i + 1), Op::kWrite, 16, 1));
+    infos.push_back(MakeReqInfo(ReqId(i + 1), Op::kWrite, small_buf.size(), 1));
+    bufs.push_back(small_buf.data());
   }
-  infos.push_back(MakeReqInfo(ReqId(65), Op::kWrite, 2 * kChunkSize + 16, 3));
+  infos.push_back(MakeReqInfo(ReqId(65), Op::kWrite, multi_buf.size(), 3));
+  bufs.push_back(multi_buf.data());
 
   Status done_status = Status::kInProgress;
   auto post = ActivePost::CreateTx(
@@ -122,7 +128,8 @@ TEST(ActivePostTest, TxMultiWordBitsetDuplicatesAndTracing) {
                        .op = Op::kWrite,
                        .is_initiator = true,
                        .trace_ctx = TraceContext(/*is_traced=*/true)},
-      infos, [&](Status s) { done_status = s; });
+      infos, bufs, [&](Status s) { done_status = s; });
+  ASSERT_NE(post, nullptr);
 
   // Invalid reqid / index ignored.
   EXPECT_FALSE(
@@ -157,21 +164,25 @@ TEST(ActivePostTest, TxMultiWordBitsetDuplicatesAndTracing) {
 }
 
 TEST(ActivePostTest, FailOnceAndNonTerminalDropSilent) {
+  std::vector<Byte> buf(64, 0);
   const std::vector<RequestInfo> infos = {
-      MakeReqInfo(ReqId(1), Op::kWrite, 64, 1)};
+      MakeReqInfo(ReqId(1), Op::kWrite, buf.size(), 1)};
+  const std::vector<Byte*> bufs = {buf.data()};
 
   int silent_callbacks = 0;
   {
     auto non_terminal = ActivePost::CreateTx(
-        ActivePost::Info{.handle = Handle(3), .op = Op::kWrite}, infos,
+        ActivePost::Info{.handle = Handle(3), .op = Op::kWrite}, infos, bufs,
         [&](Status) { ++silent_callbacks; });
+    ASSERT_NE(non_terminal, nullptr);
   }
   EXPECT_EQ(silent_callbacks, 0);
 
   Status status = Status::kInProgress;
   auto post = ActivePost::CreateTx(
-      ActivePost::Info{.handle = Handle(4), .op = Op::kWrite}, infos,
+      ActivePost::Info{.handle = Handle(4), .op = Op::kWrite}, infos, bufs,
       [&](Status s) { status = s; });
+  ASSERT_NE(post, nullptr);
   EXPECT_TRUE(post->TryFail());
   EXPECT_FALSE(post->TryFail());
   EXPECT_FALSE(post->AckTx(MakeChunk(Handle(4), ReqId(1), 0, 0, 0)).post_done);
@@ -185,12 +196,17 @@ TEST(ActivePostTest, RejectsInvalidCreationAndRoleMismatches) {
   const std::vector<RequestInfo> one_req = {
       MakeReqInfo(ReqId(1), Op::kWrite, buf.size(), 1)};
 
-  // Empty requests, mismatched rx_bufs count, null rx_buf, non-dense reqid,
+  const std::vector<Byte*> one_buf = {buf.data()};
+
+  // Empty requests, mismatched bufs count, null/wrapping buf, non-dense reqid,
   // zero length, and mismatched chunk count all return nullptr.
-  EXPECT_EQ(ActivePost::CreateTx(ActivePost::Info{.handle = Handle(5)}, {}),
+  EXPECT_EQ(ActivePost::CreateTx(ActivePost::Info{.handle = Handle(5)}, {}, {}),
             nullptr);
   EXPECT_EQ(ActivePost::CreateRx(ActivePost::Info{.handle = Handle(5)}, one_req,
                                  /*rx_bufs=*/{}),
+            nullptr);
+  EXPECT_EQ(ActivePost::CreateTx(ActivePost::Info{.handle = Handle(5)}, one_req,
+                                 /*tx_bufs=*/{}),
             nullptr);
   EXPECT_EQ(ActivePost::CreateRx(ActivePost::Info{.handle = Handle(5)}, one_req,
                                  std::vector<Byte*>{nullptr}),
@@ -200,17 +216,23 @@ TEST(ActivePostTest, RejectsInvalidCreationAndRoleMismatches) {
   EXPECT_EQ(ActivePost::CreateRx(ActivePost::Info{.handle = Handle(5)}, one_req,
                                  std::vector<Byte*>{wrapping_buf}),
             nullptr);
+  EXPECT_EQ(ActivePost::CreateTx(ActivePost::Info{.handle = Handle(5)}, one_req,
+                                 std::vector<Byte*>{wrapping_buf}),
+            nullptr);
   EXPECT_EQ(ActivePost::CreateTx(ActivePost::Info{.handle = Handle(5)},
                                  std::vector<RequestInfo>{MakeReqInfo(
-                                     ReqId(2), Op::kWrite, buf.size(), 1)}),
+                                     ReqId(2), Op::kWrite, buf.size(), 1)},
+                                 one_buf),
             nullptr);
   EXPECT_EQ(ActivePost::CreateTx(ActivePost::Info{.handle = Handle(5)},
                                  std::vector<RequestInfo>{
-                                     MakeReqInfo(ReqId(1), Op::kWrite, 0, 1)}),
+                                     MakeReqInfo(ReqId(1), Op::kWrite, 0, 1)},
+                                 one_buf),
             nullptr);
   EXPECT_EQ(ActivePost::CreateTx(ActivePost::Info{.handle = Handle(5)},
                                  std::vector<RequestInfo>{MakeReqInfo(
-                                     ReqId(1), Op::kWrite, buf.size(), 2)}),
+                                     ReqId(1), Op::kWrite, buf.size(), 2)},
+                                 one_buf),
             nullptr);
 
   // Total chunk count overflow returns nullptr for both RX and TX.
@@ -225,21 +247,21 @@ TEST(ActivePostTest, RejectsInvalidCreationAndRoleMismatches) {
                                  overflow_reqs, two_bufs),
             nullptr);
   EXPECT_EQ(ActivePost::CreateTx(ActivePost::Info{.handle = Handle(7)},
-                                 overflow_reqs),
+                                 overflow_reqs, two_bufs),
             nullptr);
 
   // Calling TX methods on an RX post and RX methods on a TX post are safe
   // no-ops.
   auto rx = ActivePost::CreateRx(ActivePost::Info{.handle = Handle(8)}, one_req,
-                                 std::vector<Byte*>{buf.data()});
+                                 one_buf);
   ASSERT_NE(rx, nullptr);
   const DataHeader chunk = MakeChunk(Handle(8), ReqId(1), 0, 0, 64);
   const ActivePost::AckResult rx_ack = rx->AckTx(chunk);
   EXPECT_FALSE(rx_ack.req_done);
   EXPECT_FALSE(rx_ack.post_done);
 
-  auto tx =
-      ActivePost::CreateTx(ActivePost::Info{.handle = Handle(9)}, one_req);
+  auto tx = ActivePost::CreateTx(ActivePost::Info{.handle = Handle(9)}, one_req,
+                                 one_buf);
   ASSERT_NE(tx, nullptr);
   EXPECT_EQ(tx->AcquireRx(chunk).state, ChunkState::kInvalid);
   EXPECT_FALSE(tx->CompleteRx(chunk));

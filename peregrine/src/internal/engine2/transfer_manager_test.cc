@@ -26,7 +26,6 @@
 #include "peregrine/src/internal/engine2/channel_manager.h"
 #include "peregrine/src/internal/engine2/connection_planner.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
-#include "peregrine/src/internal/engine2/post.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
 #include "peregrine/src/internal/trace/trace_context.h"
@@ -75,13 +74,7 @@ class TransferManagerTest : public ::testing::Test {
                                        /*start_mono_us=*/0, trace_ctx);
     EXPECT_TRUE(state.ok());
     if (!state.ok()) return kInvalidHandle;
-    tm.Submit(peer,
-              Post{
-                  .handle = handle,
-                  .requests = std::move(reqs),
-                  .trace_ctx = trace_ctx,
-              },
-              std::move(req_infos), std::move(*state));
+    tm.Submit(std::move(*state), Metadata{}, req_infos);
     return handle;
   }
 

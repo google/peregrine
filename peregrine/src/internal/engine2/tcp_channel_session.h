@@ -35,8 +35,8 @@ namespace peregrine::internal::engine2 {
 class TcpChannelSession final {
  public:
   // Invoked when a new incoming remote read is accepted, transferring its
-  // resolved reply descriptors and pre-acquired TX pin to the caller.
-  using OnReadReplyFn = absl::AnyInvocable<void(PostTracker::ReadReply)>;
+  // pre-acquired TX pin to the caller.
+  using OnReadReplyFn = absl::AnyInvocable<void(std::shared_ptr<ActivePost>)>;
 
   // Creates a session over the given channel to the remote peer. The work
   // queue, tracker, metrics, and tracer must outlive the session.

@@ -42,12 +42,12 @@ bool IsValidReqInfo(const RequestInfo& info, const size_t index, const Op op) {
 }
 
 // Validates initiator requests and descriptors, checking for chunk-count
-// overflow and returning RX destination buffers when `op == Op::kRead`.
+// overflow and returning each request's local buffer pointer.
 absl::StatusOr<std::vector<Byte*>> ValidateInitiatorReqs(
     const Op op, const absl::Span<const Request> reqs,
     const absl::Span<const RequestInfo> req_infos) {
-  std::vector<Byte*> rx_bufs;
-  if (op == Op::kRead) rx_bufs.reserve(reqs.size());
+  std::vector<Byte*> bufs;
+  bufs.reserve(reqs.size());
   uint64_t total_chunks = 0;
   for (size_t i = 0; i < req_infos.size(); ++i) {
     const Request& req = reqs[i];
@@ -65,9 +65,9 @@ absl::StatusOr<std::vector<Byte*>> ValidateInitiatorReqs(
                            std::numeric_limits<uint32_t>::max())) {
       return absl::InvalidArgumentError("chunk count overflow");
     }
-    if (op == Op::kRead) rx_bufs.push_back(req.laddr);
+    bufs.push_back(req.laddr);
   }
-  return rx_bufs;
+  return bufs;
 }
 
 // Validates incoming wire descriptors (uniform op, dense 1-based request IDs,
@@ -101,30 +101,6 @@ std::vector<Metadata> CollectReqMetadata(
   return metas;
 }
 
-PostTracker::ReadReply BuildReadReply(const absl::Span<const RequestInfo> reqs,
-                                      const absl::Span<Byte* const> bufs,
-                                      std::shared_ptr<ActivePost> state) {
-  PostTracker::ReadReply reply;
-  reply.state = std::move(state);
-  reply.reqs.reserve(reqs.size());
-  reply.req_infos.reserve(reqs.size());
-  for (size_t i = 0; i < reqs.size(); ++i) {
-    const RequestInfo& req = reqs[i];
-    reply.reqs.push_back(Request{
-        .op = Op::kWrite,
-        .laddr = bufs[i],
-        .raddr = nullptr,
-        .len = req.total_len,
-        .metadata = req.metadata,
-    });
-    RequestInfo reply_info = req;
-    reply_info.op = Op::kWrite;
-    reply_info.raddr = addr_t(0);
-    reply.req_infos.push_back(reply_info);
-  }
-  return reply;
-}
-
 }  // namespace
 
 PostTracker::PostTracker(EngineMetrics& metrics, TraceRecorder& tracer,
@@ -155,9 +131,9 @@ absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddInitiator(
     return absl::InvalidArgumentError("unsupported op");
   }
 
-  absl::StatusOr<std::vector<Byte*>> rx_bufs =
+  absl::StatusOr<std::vector<Byte*>> bufs =
       ValidateInitiatorReqs(op, reqs, req_infos);
-  if (ABSL_PREDICT_FALSE(!rx_bufs.ok())) return rx_bufs.status();
+  if (ABSL_PREDICT_FALSE(!bufs.ok())) return bufs.status();
 
   const ActivePost::Info info{
       .handle = handle,
@@ -169,9 +145,9 @@ absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddInitiator(
   };
   std::shared_ptr<ActivePost> post =
       op == Op::kRead
-          ? ActivePost::CreateRx(info, req_infos, *rx_bufs,
-                                 std::move(on_complete))
-          : ActivePost::CreateTx(info, req_infos, std::move(on_complete));
+          ? ActivePost::CreateRx(info, req_infos, *bufs, std::move(on_complete))
+          : ActivePost::CreateTx(info, req_infos, *bufs,
+                                 std::move(on_complete));
   if (ABSL_PREDICT_FALSE(post == nullptr)) {
     return absl::InvalidArgumentError("invalid post descriptors");
   }
@@ -199,24 +175,31 @@ PostTracker::ResponderStatus PostTracker::LookupResponder(
   return ResponderStatus::kUnknown;
 }
 
-PostTracker::ResponderResult PostTracker::AddResponder(
+absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddResponder(
     const PeerId& peer, const Handle handle,
     const absl::Span<const RequestInfo> reqs, const Metadata& metadata,
     const uint64_t start_us) {
   if (ABSL_PREDICT_FALSE(!peer.HasNonzeroIpPort() || handle == kInvalidHandle ||
                          reqs.empty())) {
-    return {};
+    return absl::InvalidArgumentError("invalid responder post header");
   }
   const std::optional<Op> op = ValidateResponderReqs(reqs);
-  if (ABSL_PREDICT_FALSE(!op.has_value())) return {};
+  if (ABSL_PREDICT_FALSE(!op.has_value())) {
+    return absl::InvalidArgumentError("invalid responder request descriptors");
+  }
 
   const ResponderKey key{peer, handle};
-  std::optional<ReadReply> read_reply;
+  std::shared_ptr<ActivePost> post;
   bool notify_failure = false;
   {
     absl::MutexLock lock(responder_mu_);
-    if (responder_posts_.contains(key)) return {.accepted = true};
-    if (failed_responders_.contains(key)) return {};
+    if (responder_posts_.contains(key)) {
+      return absl::AlreadyExistsError("responder handle already active");
+    }
+    if (failed_responders_.contains(key)) {
+      return absl::FailedPreconditionError(
+          "responder registration previously failed");
+    }
 
     if (std::optional<std::vector<Byte*>> bufs =
             resolveResponderBuffers(metadata, reqs);
@@ -233,15 +216,13 @@ PostTracker::ResponderResult PostTracker::AddResponder(
         on_done = [this, metadata, req_metas = CollectReqMetadata(reqs)](
                       Status s) { recv_cb_(s, metadata, req_metas); };
       }
-      std::shared_ptr<ActivePost> post =
-          *op == Op::kWrite
-              ? ActivePost::CreateRx(info, reqs, *bufs, std::move(on_done))
-              : ActivePost::CreateTx(info, reqs, std::move(on_done));
-      if (ABSL_PREDICT_FALSE(post == nullptr)) return {};
-      if (*op == Op::kRead) {
-        read_reply = BuildReadReply(reqs, *bufs, post);
+      post = *op == Op::kWrite
+                 ? ActivePost::CreateRx(info, reqs, *bufs, std::move(on_done))
+                 : ActivePost::CreateTx(info, reqs, *bufs, std::move(on_done));
+      if (ABSL_PREDICT_FALSE(post == nullptr)) {
+        return absl::InvalidArgumentError("invalid responder post descriptors");
       }
-      responder_posts_.emplace(key, std::move(post));
+      responder_posts_.emplace(key, post);
     } else {
       if (failed_responders_.size() >= kMaxFailedResponders) {
         failed_responders_.clear();
@@ -255,9 +236,9 @@ PostTracker::ResponderResult PostTracker::AddResponder(
     if (recv_cb_ != nullptr) {
       recv_cb_(Status::kFailure, metadata, CollectReqMetadata(reqs));
     }
-    return {};
+    return absl::FailedPreconditionError("failed to resolve responder buffers");
   }
-  return {.accepted = true, .read_reply = std::move(read_reply)};
+  return post;
 }
 
 PostTracker::AcquireRxResult PostTracker::AcquireRxChunk(

@@ -12,29 +12,24 @@
 #include "absl/container/inlined_vector.h"
 #include "absl/synchronization/mutex.h"
 #include "peregrine/src/api/transport_types.h"
-#include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
 #include "peregrine/src/internal/engine2/active_post.h"
-#include "peregrine/src/internal/engine2/post.h"
 #include "peregrine/src/util/macro.h"
 
 namespace peregrine::internal::engine2 {
 
-// A post queued for transfer along with its request descriptors.
+// A post queued for transfer along with its optional pre-serialized header.
 struct QueuedPost {
-  Post post;
-  std::vector<RequestInfo> req_infos;
-  // Pre-serialized post-info frame shared read-only across channels; inline
-  // capacity covers up to 4-request posts without extra heap allocation.
+  // Shared tracker state; carries post identity, tracing, and request buffers,
+  // and keeps completion/failure callbacks deferred until TX finishes or is
+  // drained.
+  std::shared_ptr<ActivePost> state;
+  // Pre-serialized post-info frame shared read-only across channels; empty for
+  // data-only responder read replies. Inline capacity covers up to 4-request
+  // posts without extra heap allocation.
   static constexpr size_t kInlinePostInfoBytes =
       HeaderUtil::kSize + 4 * HeaderUtil::kRequestInfoSize;
   absl::InlinedVector<Byte, kInlinePostInfoBytes> post_info;
-  // When true, send only the pre-serialized post-info frame once (no data
-  // chunks), used for initiator read requests.
-  bool control_only = false;
-  // Shared tracker state; holding this reference keeps completion/failure
-  // callbacks deferred until TX finishes or is drained.
-  std::shared_ptr<ActivePost> state;
 
   QueuedPost() = default;
   DISALLOW_COPY(QueuedPost);

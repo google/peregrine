@@ -37,7 +37,6 @@ size_t NumBitsetWords(const uint32_t total_chunks,
 std::shared_ptr<ActivePost> ActivePost::CreateRx(
     Info info, const absl::Span<const RequestInfo> req_infos,
     const absl::Span<Byte* const> rx_bufs, OnDone on_done) {
-  if (ABSL_PREDICT_FALSE(req_infos.size() != rx_bufs.size())) return nullptr;
   std::optional<std::vector<Req>> reqs = buildReqs(req_infos, rx_bufs);
   if (ABSL_PREDICT_FALSE(!reqs.has_value())) return nullptr;
   return std::shared_ptr<ActivePost>(
@@ -46,8 +45,9 @@ std::shared_ptr<ActivePost> ActivePost::CreateRx(
 }
 
 std::shared_ptr<ActivePost> ActivePost::CreateTx(
-    Info info, const absl::Span<const RequestInfo> req_infos, OnDone on_done) {
-  std::optional<std::vector<Req>> reqs = buildReqs(req_infos, /*rx_bufs=*/{});
+    Info info, const absl::Span<const RequestInfo> req_infos,
+    const absl::Span<Byte* const> tx_bufs, OnDone on_done) {
+  std::optional<std::vector<Req>> reqs = buildReqs(req_infos, tx_bufs);
   if (ABSL_PREDICT_FALSE(!reqs.has_value())) return nullptr;
   return std::shared_ptr<ActivePost>(
       new ActivePost(std::move(info), std::move(*reqs),
@@ -57,6 +57,7 @@ std::shared_ptr<ActivePost> ActivePost::CreateTx(
 ActivePost::ActivePost(Info info, std::vector<Req> reqs, const bool is_rx,
                        OnDone on_done)
     : info_(std::move(info)),
+      is_rx_(is_rx),
       reqs_(std::move(reqs)),
       remaining_chunks_(
           reqs_.empty() ? 0 : reqs_.back().chunk_base + reqs_.back().nchunks),
@@ -64,7 +65,7 @@ ActivePost::ActivePost(Info info, std::vector<Req> reqs, const bool is_rx,
   // Initialize RX chunk states for receiving posts, or a TX ACK bitset (plus
   // per-request remaining counts when tracing initiator writes) for sending
   // posts.
-  if (is_rx) {
+  if (is_rx_) {
     rx_chunks_.assign(remaining_chunks_, ChunkState::kEmpty);
   } else {
     tx_acked_bits_.assign(NumBitsetWords(remaining_chunks_, kBitsPerWord), 0);
@@ -91,6 +92,7 @@ void ActivePost::SetOnDone(OnDone cb) {
 }
 
 ActivePost::AcquireResult ActivePost::AcquireRx(const DataHeader& chunk) {
+  if (ABSL_PREDICT_FALSE(!is_rx_)) return {};
   const Req* const req = findReq(chunk.reqid);
   if (ABSL_PREDICT_FALSE(req == nullptr || !isValidRxChunk(*req, chunk))) {
     return {};
@@ -106,10 +108,11 @@ ActivePost::AcquireResult ActivePost::AcquireRx(const DataHeader& chunk) {
   if (ABSL_PREDICT_FALSE(slot != ChunkState::kEmpty)) return {.state = slot};
 
   slot = ChunkState::kBusy;
-  return {.state = ChunkState::kEmpty, .dst = req->rx_buf + chunk.byte_offset};
+  return {.state = ChunkState::kEmpty, .dst = req->buf + chunk.byte_offset};
 }
 
 bool ActivePost::CompleteRx(const DataHeader& chunk) {
+  if (ABSL_PREDICT_FALSE(!is_rx_)) return false;
   const std::optional<uint32_t> flat_idx = chunkIndex(chunk);
   if (ABSL_PREDICT_FALSE(!flat_idx.has_value())) return false;
 
@@ -128,6 +131,7 @@ bool ActivePost::CompleteRx(const DataHeader& chunk) {
 }
 
 void ActivePost::AbortRx(const DataHeader& chunk) {
+  if (ABSL_PREDICT_FALSE(!is_rx_)) return;
   const std::optional<uint32_t> flat_idx = chunkIndex(chunk);
   if (ABSL_PREDICT_FALSE(!flat_idx.has_value())) return;
 
@@ -140,6 +144,7 @@ void ActivePost::AbortRx(const DataHeader& chunk) {
 }
 
 ActivePost::AckResult ActivePost::AckTx(const DataHeader& chunk) {
+  if (ABSL_PREDICT_FALSE(is_rx_)) return {};
   const std::optional<uint32_t> flat_idx = chunkIndex(chunk);
   if (ABSL_PREDICT_FALSE(!flat_idx.has_value())) return {};
 
@@ -178,23 +183,26 @@ bool ActivePost::TryFail() {
 
 std::optional<std::vector<ActivePost::Req>> ActivePost::buildReqs(
     const absl::Span<const RequestInfo> req_infos,
-    const absl::Span<Byte* const> rx_bufs) {
-  if (ABSL_PREDICT_FALSE(req_infos.empty())) return std::nullopt;
+    const absl::Span<Byte* const> bufs) {
+  if (ABSL_PREDICT_FALSE(req_infos.empty() ||
+                         req_infos.size() != bufs.size())) {
+    return std::nullopt;
+  }
   std::vector<Req> reqs;
   reqs.reserve(req_infos.size());
   uint64_t chunk_base = 0;
   for (size_t i = 0; i < req_infos.size(); ++i) {
     const RequestInfo& info = req_infos[i];
-    Byte* const rx_buf = rx_bufs.empty() ? nullptr : rx_bufs[i];
-    if (ABSL_PREDICT_FALSE(
-            info.reqid.value() != i + 1 || info.total_len == 0 ||
-            info.nchunks != ChunkCount(info.total_len) ||
-            (!rx_bufs.empty() && !IsValidBufferRange(rx_buf, info.total_len)) ||
-            chunk_base + info.nchunks > std::numeric_limits<uint32_t>::max())) {
+    Byte* const buf = bufs[i];
+    if (ABSL_PREDICT_FALSE(info.reqid.value() != i + 1 || info.total_len == 0 ||
+                           info.nchunks != ChunkCount(info.total_len) ||
+                           !IsValidBufferRange(buf, info.total_len) ||
+                           chunk_base + info.nchunks >
+                               std::numeric_limits<uint32_t>::max())) {
       return std::nullopt;
     }
     reqs.push_back(Req{
-        .rx_buf = rx_buf,
+        .buf = buf,
         .total_len = info.total_len,
         .chunk_base = static_cast<uint32_t>(chunk_base),
         .nchunks = info.nchunks,
@@ -208,7 +216,7 @@ std::optional<std::vector<ActivePost::Req>> ActivePost::buildReqs(
 // was already overflow-validated at registration time.
 bool ActivePost::isValidRxChunk(const Req& req, const DataHeader& chunk) {
   const uint32_t idx = chunk.index.value();
-  if (ABSL_PREDICT_FALSE(idx >= req.nchunks || req.rx_buf == nullptr)) {
+  if (ABSL_PREDICT_FALSE(idx >= req.nchunks || req.buf == nullptr)) {
     return false;
   }
   const uint64_t expected_offset = uint64_t{idx} * kChunkSize;

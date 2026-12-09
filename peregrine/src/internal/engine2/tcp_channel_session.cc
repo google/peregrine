@@ -17,6 +17,8 @@
 #include "absl/base/optimization.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/types.h"
@@ -173,13 +175,9 @@ void TcpChannelSession::abortInFlight() {
   if (tx_.post != nullptr) {
     std::shared_ptr<const QueuedPost> post = std::move(tx_.post);
     tx_.ResetFrame();
-    if (const std::shared_ptr<ActivePost>& state = post->state;
-        state != nullptr) {
-      tracker_.Fail(state->peer(), state->handle(), state->is_initiator());
-      work_queue_.Purge(state->handle(), state->is_initiator());
-    } else {
-      work_queue_.Purge(post->post.handle);
-    }
+    const ActivePost& state = *post->state;
+    tracker_.Fail(state.peer(), state.handle(), state.is_initiator());
+    work_queue_.Purge(state.handle(), state.is_initiator());
   }
 }
 
@@ -195,13 +193,13 @@ bool TcpChannelSession::prepareNextTx() {
   std::optional<ChunkClaim> claim = work_queue_.TryPull();
   if (!claim.has_value()) return false;
 
-  if (ABSL_PREDICT_FALSE(claim->post->control_only)) {
+  if (ABSL_PREDICT_FALSE(claim->post->state->is_rx())) {
     prepareStandalonePostInfoTx(*claim);
     return true;
   }
   // Prepend the post header once per channel unless this is a data-only reply
   // whose handle is already registered on the peer.
-  const Handle handle = claim->post->post.handle;
+  const Handle handle = claim->post->state->handle();
   const bool need_post_info =
       !claim->post->post_info.empty() && handle != tx_.last_post_info_handle;
   if (need_post_info) tx_.last_post_info_handle = handle;
@@ -223,25 +221,22 @@ void TcpChannelSession::prepareStandalonePostInfoTx(const ChunkClaim& claim) {
 void TcpChannelSession::prepareChunkTx(const ChunkClaim& claim,
                                        const bool include_post_info) {
   const QueuedPost& post = *claim.post;
-  const RequestInfo& info = post.req_infos[claim.request_index];
-  const Request& req = post.post.requests[claim.request_index];
+  const ActivePost& state = *post.state;
+  const ActivePost::Req& req = state.reqs()[claim.request_index];
   const uint64_t offset = uint64_t{claim.chunk_index} * kChunkSize;
-  DCHECK_LT(offset, info.total_len);
-  const size_t len = std::min<uint64_t>(kChunkSize, info.total_len - offset);
+  DCHECK_LT(offset, req.total_len);
+  const size_t len = std::min<uint64_t>(kChunkSize, req.total_len - offset);
 
-  // Serialize the DataHeader and pin `post` so `req.laddr` stays alive.
-  const bool is_read_reply =
-      post.state != nullptr && post.state->op() == Op::kRead;
+  // Serialize the DataHeader and pin `post` so `req.buf` stays alive.
   DataHeader chunk = {};
-  chunk.opcode = is_read_reply ? Opcode::kReadData : Opcode::kData;
-  chunk.handle = post.post.handle;
+  chunk.opcode = state.op() == Op::kRead ? Opcode::kReadData : Opcode::kData;
+  chunk.handle = state.handle();
   chunk.len = static_cast<uint32_t>(len);
-  chunk.reqid = info.reqid;
+  chunk.reqid = ReqId(static_cast<ReqId::ValueType>(claim.request_index + 1));
   chunk.index = chunk_t(claim.chunk_index);
   chunk.byte_offset = offset;
-  chunk.raddr =
-      info.raddr.value() == 0 ? addr_t(0) : addr_t(info.raddr.value() + offset);
-  if (ABSL_PREDICT_FALSE(post.post.trace_ctx.is_traced)) {
+  chunk.raddr = addr_t(0);
+  if (ABSL_PREDICT_FALSE(state.trace_ctx().is_traced)) {
     chunk.trace.SetTraced();
     tracer_.RecordWorkerDequeued(chunk, traceTxWorkerId());
     tx_.traced_chunk = chunk;
@@ -256,13 +251,13 @@ void TcpChannelSession::prepareChunkTx(const ChunkClaim& claim,
     const std::array<IoVec, 3> iovs = {
         IoVec{const_cast<Byte*>(post.post_info.data()), post.post_info.size()},
         IoVec{tx_.header.data(), tx_.header.size()},
-        IoVec{const_cast<Byte*>(req.laddr + offset), len},
+        IoVec{req.buf + offset, len},
     };
     tx_.cursor.emplace(iovs);
   } else {
     const std::array<IoVec, 2> iovs = {
         IoVec{tx_.header.data(), tx_.header.size()},
-        IoVec{const_cast<Byte*>(req.laddr + offset), len},
+        IoVec{req.buf + offset, len},
     };
     tx_.cursor.emplace(iovs);
   }
@@ -407,19 +402,22 @@ void TcpChannelSession::onPayload() {
         LOG(WARNING) << "worker #" << worker_id_
                      << " invalid post info payload";
         tx_.control.AppendFailure(info->header.handle);
-      } else if (PostTracker::ResponderResult res = tracker_.AddResponder(
-                     remote_peer_, info->header.handle, reqs,
-                     info->header.metadata, util::MonoNowUs());
-                 !res.accepted) {
-        tx_.control.AppendFailure(info->header.handle);
-      } else if (res.read_reply.has_value()) {
-        if (on_read_reply_ != nullptr) {
-          on_read_reply_(std::move(*res.read_reply));
-        } else {
-          tracker_.Fail(remote_peer_, info->header.handle,
-                        /*is_initiator=*/false);
-          tx_.control.AppendFailure(info->header.handle);
+      } else if (absl::StatusOr<std::shared_ptr<ActivePost>> post =
+                     tracker_.AddResponder(remote_peer_, info->header.handle,
+                                           reqs, info->header.metadata,
+                                           util::MonoNowUs());
+                 post.ok()) {
+        if ((*post)->op() == Op::kRead) {
+          if (on_read_reply_ != nullptr) {
+            on_read_reply_(std::move(*post));
+          } else {
+            tracker_.Fail(remote_peer_, info->header.handle,
+                          /*is_initiator=*/false);
+            tx_.control.AppendFailure(info->header.handle);
+          }
         }
+      } else if (!absl::IsAlreadyExists(post.status())) {
+        tx_.control.AppendFailure(info->header.handle);
       }
     }
   } else if (auto* data = std::get_if<RxState::ReadingData>(&rx_.phase)) {

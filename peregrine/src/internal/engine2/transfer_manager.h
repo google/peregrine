@@ -14,6 +14,7 @@
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/internal/base/config.h"
 #include "peregrine/src/internal/base/endpoint.h"
@@ -25,7 +26,6 @@
 #include "peregrine/src/internal/engine2/peer_discovery.h"
 #include "peregrine/src/internal/engine2/peer_state.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
-#include "peregrine/src/internal/engine2/post.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/engine2/worker.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
@@ -64,8 +64,8 @@ class TransferManager final {
   // pre-pinned tracked state) for transfer without blocking. Adopts ownership
   // of the caller's TX pin on `state`. Wakes active workers if channels are
   // ready, and triggers asynchronous peer setup if needed.
-  void Submit(const PeerId& peer, Post post, std::vector<RequestInfo> req_infos,
-              std::shared_ptr<ActivePost> state);
+  void Submit(std::shared_ptr<ActivePost> state, const Metadata& metadata,
+              absl::Span<const RequestInfo> req_infos);
 
   // Cancels queued work for a handle to a peer (optionally scoped by role).
   void Cancel(const PeerId& peer, Handle handle,
@@ -123,7 +123,7 @@ class TransferManager final {
                        int32_t remote_rail_id, absl::Status status);
 
   // Enqueues a data-only reply for a remote read directly on the peer's state.
-  void submitReadReply(PeerState& peer_state, PostTracker::ReadReply reply);
+  void submitReadReply(PeerState& peer_state, std::shared_ptr<ActivePost> post);
 
   // Marks every drained post failed in the tracker and releases its pin.
   void failPosts(std::vector<std::shared_ptr<QueuedPost>> posts);

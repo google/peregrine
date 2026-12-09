@@ -181,14 +181,10 @@ class TcpChannelSessionTest : public ::testing::Test {
     EXPECT_TRUE(state.ok());
     auto qp = std::make_shared<QueuedPost>();
     if (!state.ok()) return qp;
-    qp->post.handle = (*state)->handle();
-    qp->post.trace_ctx = trace_ctx;
-    qp->post.requests = std::move(reqs);
-    qp->req_infos = std::move(req_infos);
     qp->post_info.resize(
-        HeaderUtil::PostInfoFrameSize(qp->req_infos.size()).value());
-    EXPECT_TRUE(HeaderUtil::SerializePostInfo(qp->post.handle, local_peer,
-                                              qp->post.metadata, qp->req_infos,
+        HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
+    EXPECT_TRUE(HeaderUtil::SerializePostInfo((*state)->handle(), local_peer,
+                                              Metadata{}, req_infos,
                                               absl::MakeSpan(qp->post_info)));
     qp->state = std::move(*state);
     return qp;
@@ -227,7 +223,7 @@ TEST_F(TcpChannelSessionTest, MultiChunkWriteTransfersDataAndEvictsIncoming) {
   Status done_status = Status::kInProgress;
   auto qp = RegisterAndMakePost(tracker_a_, src.data(), dst.data(), len,
                                 [&](Status s) { done_status = s; });
-  const Handle handle = qp->post.handle;
+  const Handle handle = qp->state->handle();
   queue_a_.Enqueue(std::move(qp));
 
   Pump(sender, receiver, *pipe);
@@ -345,7 +341,7 @@ TEST_F(TcpChannelSessionTest, DrainsChunkExceedingRequestTotalLenSafely) {
   }};
   ASSERT_TRUE(
       tracker_b_.AddResponder(peer_a_, Handle(5), reqs, {}, /*start_us=*/0)
-          .accepted);
+          .ok());
 
   // Malicious chunk claims len=32 (> total_len=16). Must be drained, not
   // written.
@@ -450,7 +446,7 @@ TEST_F(TcpChannelSessionTest, TracedChunkRecordsTxRxAndAckStages) {
   auto qp = RegisterAndMakePost(
       tracker_a_, src.data(), dst.data(), src.size(),
       [&](Status s) { done_status = s; }, TraceContext(/*is_traced=*/true));
-  const Handle handle = qp->post.handle;
+  const Handle handle = qp->state->handle();
   queue_a_.Enqueue(std::move(qp));
 
   Pump(sender, receiver, *pipe);
@@ -500,7 +496,7 @@ TEST_F(TcpChannelSessionTest, TracedDuplicateChunkStampsDoneStatusInReAck) {
   }};
   ASSERT_TRUE(
       tracker_b_.AddResponder(peer_a_, Handle(66), reqs, {}, /*start_us=*/0)
-          .accepted);
+          .ok());
 
   // Mark chunk 1 (64 bytes) already completed so an incoming chunk 1 is a
   // duplicate.
@@ -759,15 +755,12 @@ TEST_F(TcpChannelSessionTest, ControlOnlyReadAndDataOnlyReplyCompleteRead) {
   TcpChannelSession session_b(std::make_unique<FakeStreamChannel>(pipe, false),
                               peer_a_, queue_b, tracker_b, metrics_b_,
                               tracer_b_, /*worker_id=*/0,
-                              [&](PostTracker::ReadReply reply) {
-                                ASSERT_EQ(reply.reqs.size(), 1);
+                              [&](std::shared_ptr<ActivePost> post) {
+                                ASSERT_EQ(post->reqs().size(), 1);
                                 auto qp = std::make_shared<QueuedPost>();
-                                qp->post.handle = reply.state->handle();
-                                qp->post.requests = std::move(reply.reqs);
-                                qp->req_infos = std::move(reply.req_infos);
                                 // Leave `post_info` empty to exercise data-only
                                 // TX.
-                                qp->state = std::move(reply.state);
+                                qp->state = std::move(post);
                                 queue_b.Enqueue(std::move(qp));
                               });
 
@@ -789,15 +782,11 @@ TEST_F(TcpChannelSessionTest, ControlOnlyReadAndDataOnlyReplyCompleteRead) {
   ASSERT_TRUE(state.ok());
 
   auto read_post = std::make_shared<QueuedPost>();
-  read_post->post.handle = handle;
-  read_post->post.requests = std::move(read_reqs);
-  read_post->req_infos = std::move(req_infos);
-  read_post->control_only = true;
   read_post->post_info.resize(
-      HeaderUtil::PostInfoFrameSize(read_post->req_infos.size()).value());
-  ASSERT_TRUE(HeaderUtil::SerializePostInfo(
-      handle, peer_a_, read_post->post.metadata, read_post->req_infos,
-      absl::MakeSpan(read_post->post_info)));
+      HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
+  ASSERT_TRUE(
+      HeaderUtil::SerializePostInfo(handle, peer_a_, Metadata{}, req_infos,
+                                    absl::MakeSpan(read_post->post_info)));
   read_post->state = std::move(*state);
   queue_a_.Enqueue(std::move(read_post));
 
@@ -838,15 +827,11 @@ TEST_F(TcpChannelSessionTest, FailureHeaderFailsInitiatorReadAndRecordsError) {
   ASSERT_TRUE(state.ok());
 
   auto read_post = std::make_shared<QueuedPost>();
-  read_post->post.handle = handle;
-  read_post->post.requests = std::move(read_reqs);
-  read_post->req_infos = std::move(req_infos);
-  read_post->control_only = true;
   read_post->post_info.resize(
-      HeaderUtil::PostInfoFrameSize(read_post->req_infos.size()).value());
-  ASSERT_TRUE(HeaderUtil::SerializePostInfo(
-      handle, peer_a_, read_post->post.metadata, read_post->req_infos,
-      absl::MakeSpan(read_post->post_info)));
+      HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
+  ASSERT_TRUE(
+      HeaderUtil::SerializePostInfo(handle, peer_a_, Metadata{}, req_infos,
+                                    absl::MakeSpan(read_post->post_info)));
   read_post->state = std::move(*state);
   queue_a_.Enqueue(std::move(read_post));
 
@@ -913,7 +898,7 @@ TEST_F(TcpChannelSessionTest,
   auto write_qp =
       RegisterAndMakePost(tracker_a_, buf.data(), buf.data(), buf.size(),
                           [&](Status s) { write_status = s; });
-  const Handle write_handle = write_qp->post.handle;
+  const Handle write_handle = write_qp->state->handle();
   write_qp.reset();
 
   Status read_status = Status::kInProgress;
@@ -990,7 +975,7 @@ TEST_F(TcpChannelSessionTest, DrainsDuplicatePostInfoWithoutDeserializing) {
     });
   }
   ASSERT_TRUE(
-      tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0).accepted);
+      tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0).ok());
   EXPECT_EQ(resolve_calls, static_cast<int>(kNumReqs));
 
   // Build a duplicate PostInfo frame whose payload is deliberately corrupted
@@ -1081,7 +1066,7 @@ TEST_F(TcpChannelSessionTest,
 
   // Sibling channel commits registration before channel 2 receives the payload.
   ASSERT_TRUE(
-      tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0).accepted);
+      tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0).ok());
 
   pipe->a_to_b.insert(pipe->a_to_b.end(), hdr.len, 0xFF);
   ASSERT_TRUE(receiver.DriveRx(has_more));
@@ -1107,7 +1092,7 @@ TEST_F(TcpChannelSessionTest, DrainsDuplicateFailedPostInfoAndSendsFailure) {
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
   ASSERT_FALSE(
-      tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0).accepted);
+      tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0).ok());
   EXPECT_EQ(recv_failures, 1);
 
   PostInfoHeader hdr = {};
@@ -1156,7 +1141,7 @@ TEST_F(TcpChannelSessionTest, DrainingClosesOnTruncatedEof) {
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
   ASSERT_TRUE(
-      tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0).accepted);
+      tracker_b.AddResponder(peer_a_, handle, infos, Metadata{}, 0).ok());
 
   PostInfoHeader dup_hdr = {};
   dup_hdr.opcode = Opcode::kPostInfo;

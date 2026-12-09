@@ -49,23 +49,6 @@ class PostTracker final {
     kFailed,       // Previously failed responder registration.
   };
 
-  // Resolved write-reply descriptors and post state returned when a remote read
-  // is registered. Holding `state` keeps the responder callback deferred until
-  // TX finishes.
-  struct ReadReply {
-    std::shared_ptr<ActivePost> state;
-    std::vector<Request> reqs;
-    std::vector<RequestInfo> req_infos;
-  };
-
-  // Result of registering a responder post from an incoming `PostInfo` frame.
-  struct ResponderResult {
-    bool accepted = false;
-    // Set iff a new remote read was registered (empty for writes and
-    // duplicates).
-    std::optional<ReadReply> read_reply;
-  };
-
   // Outcome of attempting to claim an incoming chunk for receiving.
   struct AcquireRxResult {
     ChunkState state = ChunkState::kInvalid;
@@ -102,14 +85,14 @@ class PostTracker final {
   ResponderStatus LookupResponder(const PeerId& peer, Handle handle) const
       ABSL_LOCKS_EXCLUDED(responder_mu_);
 
-  // Validates and registers a responder post from an incoming PostInfo frame
-  // (idempotent across channels). Resolves buffers and, on failure, notifies
-  // the receive callback once outside locks and returns `accepted = false` so
-  // the caller sends a failure header. Remote reads return a `ReadReply`
-  // carrying `state` to keep completion deferred until TX finishes.
-  ResponderResult AddResponder(const PeerId& peer, Handle handle,
-                               absl::Span<const RequestInfo> reqs,
-                               const Metadata& metadata, uint64_t start_us)
+  // Validates and registers a responder post from an incoming PostInfo frame.
+  // Returns the newly created post on success (holding the returned pointer
+  // defers completion until dropped), `AlreadyExists` if `(peer, handle)` is
+  // already registered, or another error on validation/resolution failure
+  // (notifying the receive callback once outside locks on resolution failure).
+  absl::StatusOr<std::shared_ptr<ActivePost>> AddResponder(
+      const PeerId& peer, Handle handle, absl::Span<const RequestInfo> reqs,
+      const Metadata& metadata, uint64_t start_us)
       ABSL_LOCKS_EXCLUDED(responder_mu_);
 
   // Claims an incoming chunk and destination buffer for a data header, routing

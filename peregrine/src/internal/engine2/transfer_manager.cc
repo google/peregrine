@@ -34,7 +34,6 @@
 #include "peregrine/src/internal/engine2/peer_discovery.h"
 #include "peregrine/src/internal/engine2/peer_state.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
-#include "peregrine/src/internal/engine2/post.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/engine2/tcp_channel_session.h"
 #include "peregrine/src/internal/engine2/worker.h"
@@ -168,38 +167,32 @@ TransferManager::~TransferManager() {
   workers_.clear();
 }
 
-void TransferManager::Submit(const PeerId& peer, Post post,
-                             std::vector<RequestInfo> req_infos,
-                             std::shared_ptr<ActivePost> state) {
-  DCHECK(state != nullptr);
-  const bool control_only =
-      !post.requests.empty() && post.requests[0].op == Op::kRead;
+void TransferManager::Submit(std::shared_ptr<ActivePost> state,
+                             const Metadata& metadata,
+                             const absl::Span<const RequestInfo> req_infos) {
+  if (ABSL_PREDICT_FALSE(state == nullptr)) return;
 
   // 1. Store `state` on `queued` so dropping `queued` on early error releases
   // the TX reference outside locks.
+  const PeerId peer = state->peer();
+  const Handle handle = state->handle();
   auto queued = std::make_shared<QueuedPost>();
   queued->state = std::move(state);
-  queued->post = std::move(post);
-  queued->req_infos = std::move(req_infos);
-  queued->control_only = control_only;
 
   // 2. Serialize the post header.
   const std::optional<size_t> frame_size =
-      HeaderUtil::PostInfoFrameSize(queued->req_infos.size());
+      HeaderUtil::PostInfoFrameSize(req_infos.size());
   if (ABSL_PREDICT_FALSE(!frame_size.has_value())) {
-    if (const auto& s = queued->state; s != nullptr) {
-      tracker_.Fail(s->peer(), s->handle(), s->is_initiator());
-    }
+    const ActivePost& s = *queued->state;
+    tracker_.Fail(s.peer(), s.handle(), s.is_initiator());
     return;
   }
   queued->post_info.resize(*frame_size);
   if (ABSL_PREDICT_FALSE(!HeaderUtil::SerializePostInfo(
-          queued->post.handle, self_.control_plane_listener,
-          queued->post.metadata, queued->req_infos,
+          handle, self_.control_plane_listener, metadata, req_infos,
           absl::MakeSpan(queued->post_info)))) {
-    if (const auto& s = queued->state; s != nullptr) {
-      tracker_.Fail(s->peer(), s->handle(), s->is_initiator());
-    }
+    const ActivePost& s = *queued->state;
+    tracker_.Fail(s.peer(), s.handle(), s.is_initiator());
     return;
   }
 
@@ -305,8 +298,8 @@ void TransferManager::onChannelReady(const PeerId& peer,
   }
   auto session = std::make_unique<TcpChannelSession>(
       std::move(ch), peer, peer_state.work_queue(), tracker_, metrics_, tracer_,
-      worker->id(), [this, &peer_state](PostTracker::ReadReply reply) {
-        submitReadReply(peer_state, std::move(reply));
+      worker->id(), [this, &peer_state](std::shared_ptr<ActivePost> post) {
+        submitReadReply(peer_state, std::move(post));
       });
   worker->AddChannel(std::move(session), [this, &peer_state, worker]() {
     // TODO: Also fail already-sent, unacked outgoing posts when channels close
@@ -316,12 +309,9 @@ void TransferManager::onChannelReady(const PeerId& peer,
 }
 
 void TransferManager::submitReadReply(PeerState& peer_state,
-                                      PostTracker::ReadReply reply) {
+                                      std::shared_ptr<ActivePost> post) {
   auto queued = std::make_shared<QueuedPost>();
-  queued->post.handle = reply.state->handle();
-  queued->post.requests = std::move(reply.reqs);
-  queued->req_infos = std::move(reply.req_infos);
-  queued->state = std::move(reply.state);
+  queued->state = std::move(post);
   peer_state.Enqueue(std::move(queued), schedule_setup_);
 }
 

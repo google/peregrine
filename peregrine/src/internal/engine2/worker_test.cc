@@ -174,14 +174,10 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   ASSERT_TRUE(state1.ok());
 
   auto qp = std::make_shared<QueuedPost>();
-  qp->post.handle = (*state1)->handle();
-  qp->post.requests = std::move(reqs);
-  qp->req_infos = std::move(req_infos);
-  qp->post_info.resize(
-      HeaderUtil::PostInfoFrameSize(qp->req_infos.size()).value());
+  qp->post_info.resize(HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
-      qp->post.handle, host_a.control_plane_listener, qp->post.metadata,
-      qp->req_infos, absl::MakeSpan(qp->post_info)));
+      (*state1)->handle(), host_a.control_plane_listener, Metadata{}, req_infos,
+      absl::MakeSpan(qp->post_info)));
   qp->state = std::move(*state1);
   queue_a.Enqueue(std::move(qp));
   worker_a.Wake(host_b.control_plane_listener);
@@ -222,14 +218,11 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   ASSERT_TRUE(state2.ok());
 
   auto qp2 = std::make_shared<QueuedPost>();
-  qp2->post.handle = (*state2)->handle();
-  qp2->post.requests = std::move(reqs2);
-  qp2->req_infos = std::move(req_infos2);
   qp2->post_info.resize(
-      HeaderUtil::PostInfoFrameSize(qp2->req_infos.size()).value());
+      HeaderUtil::PostInfoFrameSize(req_infos2.size()).value());
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
-      qp2->post.handle, host_a.control_plane_listener, qp2->post.metadata,
-      qp2->req_infos, absl::MakeSpan(qp2->post_info)));
+      (*state2)->handle(), host_a.control_plane_listener, Metadata{},
+      req_infos2, absl::MakeSpan(qp2->post_info)));
   qp2->state = std::move(*state2);
   queue_a.Enqueue(std::move(qp2));
   worker_a.Wake(host_b.control_plane_listener);
@@ -323,14 +316,10 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpuSet) {
   ASSERT_TRUE(state.ok());
 
   auto qp = std::make_shared<QueuedPost>();
-  qp->post.handle = (*state)->handle();
-  qp->post.requests = std::move(reqs);
-  qp->req_infos = std::move(req_infos);
-  qp->post_info.resize(
-      HeaderUtil::PostInfoFrameSize(qp->req_infos.size()).value());
+  qp->post_info.resize(HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
-      qp->post.handle, host_a.control_plane_listener, qp->post.metadata,
-      qp->req_infos, absl::MakeSpan(qp->post_info)));
+      (*state)->handle(), host_a.control_plane_listener, Metadata{}, req_infos,
+      absl::MakeSpan(qp->post_info)));
   qp->state = std::move(*state);
   queue_a.Enqueue(std::move(qp));
   worker_a.Wake(host_b.control_plane_listener);

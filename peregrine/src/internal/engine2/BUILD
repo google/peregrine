@@ -217,7 +217,6 @@ cc_library(
         ":peer_discovery",
         ":peer_state",
         ":peer_work_queue",
-        ":post",
         ":post_tracker",
         ":tcp_channel_session",
         ":worker",
@@ -311,7 +310,6 @@ cc_test(
         ":channel_manager",
         ":connection_planner",
         ":peer_discovery",
-        ":post",
         ":post_tracker",
         ":transfer_manager",
         "//peregrine/src/api:transport_trace",
@@ -337,10 +335,6 @@ cc_test(
 cc_library(
     name = "post",
     hdrs = ["post.h"],
-    deps = [
-        "//peregrine/src/api:transport_types",
-        "//peregrine/src/internal/trace:trace_context",
-    ],
 )
 
 cc_library(
@@ -349,15 +343,14 @@ cc_library(
     hdrs = ["peer_work_queue.h"],
     deps = [
         ":active_post",
-        ":post",
         "//peregrine/src/api:transport_types",
-        "//peregrine/src/internal/chunk:header",
         "//peregrine/src/internal/chunk:header_flatbuf",
         "//peregrine/src/util:macro",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/container:inlined_vector",
         "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/types:span",
     ],
 )
 
@@ -406,6 +399,7 @@ cc_test(
     name = "peer_state_test",
     srcs = ["peer_state_test.cc"],
     deps = [
+        ":active_post",
         ":peer_state",
         ":peer_work_queue",
         ":post",
@@ -562,6 +556,8 @@ cc_library(
         "@abseil-cpp//absl/functional:any_invocable",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
     ],
 )
 

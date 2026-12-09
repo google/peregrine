@@ -13,6 +13,7 @@
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/post.h"
 #include "peregrine/src/internal/engine2/worker.h"
@@ -29,29 +30,35 @@ PeerId TestPeer() { return Endpoint::Create("127.0.0.1:20000"); }
 std::shared_ptr<QueuedPost> MakePost(Handle handle,
                                      std::vector<uint32_t> chunks_per_req,
                                      TraceContext trace_ctx = {}) {
-  auto qp = std::make_shared<QueuedPost>();
-  qp->post.handle = handle;
-  qp->post.trace_ctx = trace_ctx;
+  static Byte kDummyBuf = 0;
+  std::vector<RequestInfo> infos;
+  std::vector<Byte*> bufs;
+  infos.reserve(chunks_per_req.size());
+  bufs.reserve(chunks_per_req.size());
   for (size_t i = 0; i < chunks_per_req.size(); ++i) {
-    const uint64_t len = static_cast<uint64_t>(chunks_per_req[i]) * kChunkSize;
-    qp->post.requests.push_back(Request{.op = Op::kWrite, .len = len});
-    qp->req_infos.push_back(RequestInfo{
-        .reqid = ReqId(i + 1),
+    infos.push_back(RequestInfo{
+        .reqid = ReqId(static_cast<ReqId::ValueType>(i + 1)),
         .nchunks = chunks_per_req[i],
-        .total_len = len,
+        .total_len = static_cast<uint64_t>(chunks_per_req[i]) * kChunkSize,
         .op = Op::kWrite,
         .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
     });
+    bufs.push_back(&kDummyBuf);
   }
+  auto qp = std::make_shared<QueuedPost>();
+  qp->state = ActivePost::CreateTx(ActivePost::Info{.handle = handle,
+                                                    .op = Op::kWrite,
+                                                    .is_initiator = true,
+                                                    .trace_ctx = trace_ctx},
+                                   infos, bufs);
   return qp;
 }
 
 bool EnqueuePost(PeerState& state, std::shared_ptr<QueuedPost> post) {
   bool triggered = false;
-  state.Enqueue(std::move(post),
-                [&](const PeerId&, Handle, const TraceContext&) {
-                  triggered = true;
-                });
+  state.Enqueue(
+      std::move(post),
+      [&](const PeerId&, Handle, const TraceContext&) { triggered = true; });
   return triggered;
 }
 
@@ -60,7 +67,7 @@ std::vector<Handle> HandlesOf(
   std::vector<Handle> handles;
   handles.reserve(posts.size());
   for (const std::shared_ptr<QueuedPost>& qp : posts) {
-    handles.push_back(qp->post.handle);
+    handles.push_back(qp->state->handle());
   }
   return handles;
 }

@@ -175,15 +175,7 @@ absl::StatusOr<Handle> Engine::Enqueue(const PeerId& peer, Item item) {
   tracer_.RecordEngineEnqueued(item.trace_ctx, handle, start_mono_us,
                                item.requests.size(), op);
 
-  transfer_manager_->Submit(peer,
-                            Post{
-                                .handle = handle,
-                                .requests = std::vector<Request>(
-                                    item.requests.begin(), item.requests.end()),
-                                .metadata = item.metadata,
-                                .trace_ctx = item.trace_ctx,
-                            },
-                            std::move(req_infos), std::move(state));
+  transfer_manager_->Submit(std::move(state), item.metadata, req_infos);
   return handle;
 }
 
