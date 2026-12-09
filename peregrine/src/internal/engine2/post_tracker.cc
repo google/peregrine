@@ -31,21 +31,23 @@ namespace peregrine::internal::engine2 {
 namespace {
 
 constexpr size_t kMaxFailedResponders = 256;
+constexpr uint32_t kBitsPerWord = 64;
 
 bool IsValidBufferRange(const Byte* const buf, const uint64_t len) {
   const uintptr_t base = reinterpret_cast<uintptr_t>(buf);
   return base != 0 && base <= std::numeric_limits<uintptr_t>::max() - len;
 }
 
-PostTracker::PostState::Req MakeReqState(Byte* const buf,
-                                         const RequestInfo& info) {
-  return {
-      .buf = buf,
-      .total_len = info.total_len,
-      .remaining = info.nchunks,
-      .chunks = std::vector<PostTracker::ChunkState>(
-          info.nchunks, PostTracker::ChunkState::kEmpty),
-  };
+size_t NumBitsetWords(const uint32_t total_chunks) {
+  return static_cast<size_t>((uint64_t{total_chunks} + kBitsPerWord - 1) /
+                             kBitsPerWord);
+}
+
+const PostTracker::PostState::Req* FindReq(const PostTracker::PostState& post,
+                                           const ReqId reqid) {
+  const uint32_t id = reqid.value();
+  if (ABSL_PREDICT_FALSE(id == 0 || id > post.reqs.size())) return nullptr;
+  return &post.reqs[id - 1];
 }
 
 // Validates wire descriptors (uniform op, dense 1-based request IDs, chunk
@@ -102,7 +104,7 @@ absl::Span<Byte> ResolveCheckedBuffer(const ResolveAddrCallback& resolve_cb,
 bool IsValidRxChunk(const PostTracker::PostState::Req& req,
                     const DataHeader& chunk) {
   const uint32_t idx = chunk.index.value();
-  if (ABSL_PREDICT_FALSE(idx >= req.chunks.size() || req.buf == nullptr)) {
+  if (ABSL_PREDICT_FALSE(idx >= req.nchunks || req.rx_buf == nullptr)) {
     return false;
   }
   const uint64_t expected_offset = uint64_t{idx} * kChunkSize;
@@ -163,36 +165,54 @@ PostTracker::AddInitiator(const Handle handle, const PeerId& peer,
   post->is_initiator = true;
   post->start_mono_us = start_mono_us;
   post->trace_ctx = trace_ctx;
+  post->reqs.reserve(req_infos.size());
 
+  uint64_t total_chunks = 0;
+  for (size_t i = 0; i < req_infos.size(); ++i) {
+    const Request& req = reqs[i];
+    const RequestInfo& info = req_infos[i];
+    if (ABSL_PREDICT_FALSE(!req.IsValid() || req.op != op || info.op != op ||
+                           !info.IsValid() || info.total_len != req.len ||
+                           info.reqid.value() != i + 1)) {
+      return absl::InvalidArgumentError("invalid request descriptor");
+    }
+    if (ABSL_PREDICT_FALSE(info.nchunks != ChunkCount(info.total_len))) {
+      return absl::InvalidArgumentError("chunk count mismatch");
+    }
+    if (ABSL_PREDICT_FALSE(!IsValidBufferRange(req.laddr, info.total_len))) {
+      return absl::InvalidArgumentError("invalid request buffer range");
+    }
+    const uint32_t chunk_base = static_cast<uint32_t>(total_chunks);
+    total_chunks += info.nchunks;
+    if (ABSL_PREDICT_FALSE(total_chunks >
+                           std::numeric_limits<uint32_t>::max())) {
+      return absl::InvalidArgumentError("chunk count overflow");
+    }
+    post->reqs.push_back(PostState::Req{
+        .rx_buf = op == Op::kRead ? req.laddr : nullptr,
+        .total_len = info.total_len,
+        .chunk_base = chunk_base,
+        .nchunks = info.nchunks,
+    });
+  }
+
+  // Initialize RX chunk states for reads, or a TX ACK bitset (plus per-request
+  // remaining counts when traced) for writes.
   {
     absl::MutexLock post_lock(post->mu);
     post->on_done = std::move(on_complete);
-    uint64_t total_chunks = 0;
-    post->reqs.reserve(req_infos.size());
-    for (size_t i = 0; i < req_infos.size(); ++i) {
-      const Request& req = reqs[i];
-      const RequestInfo& info = req_infos[i];
-      if (ABSL_PREDICT_FALSE(!req.IsValid() || req.op != op || info.op != op ||
-                             !info.IsValid() || info.total_len != req.len ||
-                             info.reqid.value() != i + 1)) {
-        return absl::InvalidArgumentError("invalid request descriptor");
-      }
-      if (ABSL_PREDICT_FALSE(info.nchunks != ChunkCount(info.total_len))) {
-        return absl::InvalidArgumentError("chunk count mismatch");
-      }
-      if (ABSL_PREDICT_FALSE(!IsValidBufferRange(req.laddr, info.total_len))) {
-        return absl::InvalidArgumentError("invalid request buffer range");
-      }
-      total_chunks += info.nchunks;
-      if (ABSL_PREDICT_FALSE(total_chunks >
-                             std::numeric_limits<uint32_t>::max())) {
-        return absl::InvalidArgumentError("chunk count overflow");
-      }
-      post->reqs.emplace(
-          info.reqid,
-          MakeReqState(op == Op::kRead ? req.laddr : nullptr, info));
-    }
     post->remaining_chunks = static_cast<uint32_t>(total_chunks);
+    if (op == Op::kRead) {
+      post->rx_chunks.assign(post->remaining_chunks, ChunkState::kEmpty);
+    } else {
+      post->tx_acked_bits.assign(NumBitsetWords(post->remaining_chunks), 0);
+      if (ABSL_PREDICT_FALSE(trace_ctx.is_traced)) {
+        post->tx_req_remaining.reserve(post->reqs.size());
+        for (const PostState::Req& req : post->reqs) {
+          post->tx_req_remaining.push_back(req.nchunks);
+        }
+      }
+    }
   }
 
   // 3. Publish into `initiator_posts_`.
@@ -251,26 +271,34 @@ PostTracker::ResponderResult PostTracker::AddResponder(
       post->peer = peer;
       post->op = op;
       post->start_mono_us = op == Op::kWrite ? start_us : 0;
-
-      absl::MutexLock post_lock(post->mu);
-      post->remaining_chunks = total_chunks;
       post->reqs.reserve(reqs.size());
+
       if (op == Op::kWrite) {
-        ok = addResponderWriteLocked(*post, metadata, reqs);
+        ok = addResponderWrite(*post, metadata, reqs);
       } else {
         read_reply.emplace();
-        ok = addResponderReadLocked(*post, metadata, reqs, *read_reply);
+        ok = addResponderRead(*post, metadata, reqs, *read_reply);
         if (ok) {
           read_reply->state = post;
         } else {
           read_reply.reset();
         }
       }
-      if (ok && recv_cb_ != nullptr) {
-        post->on_done = [this, metadata,
-                         req_metas = CollectReqMetadata(reqs)](Status s) {
-          recv_cb_(s, metadata, req_metas);
-        };
+      if (ok) {
+        // Initialize RX chunk states for writes, or a TX ACK bitset for reads.
+        absl::MutexLock post_lock(post->mu);
+        post->remaining_chunks = total_chunks;
+        if (op == Op::kWrite) {
+          post->rx_chunks.assign(total_chunks, ChunkState::kEmpty);
+        } else {
+          post->tx_acked_bits.assign(NumBitsetWords(total_chunks), 0);
+        }
+        if (recv_cb_ != nullptr) {
+          post->on_done = [this, metadata,
+                           req_metas = CollectReqMetadata(reqs)](Status s) {
+            recv_cb_(s, metadata, req_metas);
+          };
+        }
       }
     }
 
@@ -307,25 +335,22 @@ PostTracker::ChunkState PostTracker::AcquireRxChunk(
                          : findResponder(peer, chunk.handle, Op::kWrite);
   if (post == nullptr) return ChunkState::kInvalid;
 
+  const PostState::Req* const req = FindReq(*post, chunk.reqid);
+  if (ABSL_PREDICT_FALSE(req == nullptr || !IsValidRxChunk(*req, chunk))) {
+    return ChunkState::kInvalid;
+  }
+  const uint32_t flat_idx = req->chunk_base + chunk.index.value();
+
   {
     absl::MutexLock post_lock(post->mu);
     if (ABSL_PREDICT_FALSE(post->terminal_status != Status::kInProgress)) {
       return ChunkState::kInvalid;
     }
-    const auto req_it = post->reqs.find(chunk.reqid);
-    if (ABSL_PREDICT_FALSE(req_it == post->reqs.end())) {
-      return ChunkState::kInvalid;
-    }
-    PostState::Req& req = req_it->second;
-    if (ABSL_PREDICT_FALSE(!IsValidRxChunk(req, chunk))) {
-      return ChunkState::kInvalid;
-    }
-
-    ChunkState& slot = req.chunks[chunk.index.value()];
+    ChunkState& slot = post->rx_chunks[flat_idx];
     if (ABSL_PREDICT_FALSE(slot != ChunkState::kEmpty)) return slot;
 
     slot = ChunkState::kBusy;
-    if (dst_out != nullptr) *dst_out = req.buf + chunk.byte_offset;
+    if (dst_out != nullptr) *dst_out = req->rx_buf + chunk.byte_offset;
   }
   if (post_out != nullptr) *post_out = std::move(post);
   return ChunkState::kEmpty;
@@ -336,22 +361,22 @@ void PostTracker::ReleaseRxChunk(const DataHeader& chunk,
                                  const bool success) {
   if (ABSL_PREDICT_FALSE(post == nullptr)) return;
 
+  const PostState::Req* const req = FindReq(*post, chunk.reqid);
+  DCHECK(req != nullptr);
+  if (ABSL_PREDICT_FALSE(req == nullptr)) return;
+  const uint32_t idx = chunk.index.value();
+  DCHECK_LT(idx, req->nchunks);
+  const uint32_t flat_idx = req->chunk_base + idx;
+
   // 1. Update chunk/post progress.
   bool post_completed = false;
   {
     absl::MutexLock post_lock(post->mu);
-    const auto req_it = post->reqs.find(chunk.reqid);
-    DCHECK(req_it != post->reqs.end());
-    if (ABSL_PREDICT_FALSE(req_it == post->reqs.end())) return;
-    PostState::Req& req = req_it->second;
-    const uint32_t idx = chunk.index.value();
-    DCHECK_LT(idx, req.chunks.size());
-    DCHECK_EQ(req.chunks[idx], ChunkState::kBusy);
+    DCHECK_LT(flat_idx, post->rx_chunks.size());
+    DCHECK_EQ(post->rx_chunks[flat_idx], ChunkState::kBusy);
 
     if (success) {
-      req.chunks[idx] = ChunkState::kDone;
-      DCHECK_GT(req.remaining, 0);
-      --req.remaining;
+      post->rx_chunks[flat_idx] = ChunkState::kDone;
       DCHECK_GT(post->remaining_chunks, 0);
       if (--post->remaining_chunks == 0 &&
           post->terminal_status == Status::kInProgress) {
@@ -359,7 +384,7 @@ void PostTracker::ReleaseRxChunk(const DataHeader& chunk,
         post_completed = true;
       }
     } else {
-      req.chunks[idx] = ChunkState::kEmpty;
+      post->rx_chunks[flat_idx] = ChunkState::kEmpty;
     }
   }
 
@@ -383,6 +408,13 @@ bool PostTracker::AckTxChunk(const PeerId& peer, const DataHeader& chunk,
                          : findInitiator(peer, chunk.handle, Op::kWrite);
   if (post == nullptr) return false;
 
+  const PostState::Req* const req = FindReq(*post, chunk.reqid);
+  const uint32_t idx = chunk.index.value();
+  if (ABSL_PREDICT_FALSE(req == nullptr || idx >= req->nchunks)) return false;
+  const uint32_t flat_idx = req->chunk_base + idx;
+  const size_t word = flat_idx / kBitsPerWord;
+  const uint64_t mask = uint64_t{1} << (flat_idx % kBitsPerWord);
+
   bool req_done = false;
   bool post_completed = false;
   {
@@ -391,16 +423,16 @@ bool PostTracker::AckTxChunk(const PeerId& peer, const DataHeader& chunk,
                            post->remaining_chunks == 0)) {
       return false;
     }
-    const auto req_it = post->reqs.find(chunk.reqid);
-    if (ABSL_PREDICT_FALSE(req_it == post->reqs.end())) return false;
-    PostState::Req& req = req_it->second;
-    const uint32_t idx = chunk.index.value();
-    if (ABSL_PREDICT_FALSE(idx >= req.chunks.size())) return false;
-    if (req.chunks[idx] == ChunkState::kDone) return false;
+    // Duplicate ACK.
+    if ((post->tx_acked_bits[word] & mask) != 0) return false;
 
-    req.chunks[idx] = ChunkState::kDone;
-    DCHECK_GT(req.remaining, 0);
-    req_done = (--req.remaining == 0);
+    post->tx_acked_bits[word] |= mask;
+    // Non-empty only for traced initiator writes.
+    if (!post->tx_req_remaining.empty()) {
+      const uint32_t req_idx = chunk.reqid.value() - 1;
+      DCHECK_GT(post->tx_req_remaining[req_idx], 0);
+      req_done = (--post->tx_req_remaining[req_idx] == 0);
+    }
     DCHECK_GT(post->remaining_chunks, 0);
     if (--post->remaining_chunks == 0) {
       post->terminal_status = Status::kSuccess;
@@ -461,28 +493,43 @@ bool PostTracker::Fail(const PeerId& peer, const Handle handle,
   return true;
 }
 
-bool PostTracker::addResponderWriteLocked(
-    PostState& post, const Metadata& metadata,
-    const absl::Span<const RequestInfo> reqs) {
+bool PostTracker::addResponderWrite(PostState& post, const Metadata& metadata,
+                                    const absl::Span<const RequestInfo> reqs) {
+  uint32_t chunk_base = 0;
   for (const RequestInfo& req : reqs) {
     const absl::Span<Byte> buf =
         ResolveCheckedBuffer(resolve_cb_, metadata, req);
     if (ABSL_PREDICT_FALSE(buf.empty())) return false;
-    post.reqs.emplace(req.reqid, MakeReqState(buf.data(), req));
+    post.reqs.push_back(PostState::Req{
+        .rx_buf = buf.data(),
+        .total_len = req.total_len,
+        .chunk_base = chunk_base,
+        .nchunks = req.nchunks,
+    });
+    chunk_base += req.nchunks;
   }
   return true;
 }
 
-bool PostTracker::addResponderReadLocked(
-    PostState& post, const Metadata& metadata,
-    const absl::Span<const RequestInfo> reqs, ReadReply& reply) {
+bool PostTracker::addResponderRead(PostState& post, const Metadata& metadata,
+                                   const absl::Span<const RequestInfo> reqs,
+                                   ReadReply& reply) {
   reply.reqs.reserve(reqs.size());
   reply.req_infos.reserve(reqs.size());
+  uint32_t chunk_base = 0;
   for (const RequestInfo& req : reqs) {
     const absl::Span<Byte> buf =
         ResolveCheckedBuffer(resolve_cb_, metadata, req);
     if (ABSL_PREDICT_FALSE(buf.empty())) return false;
-    post.reqs.emplace(req.reqid, MakeReqState(/*buf=*/nullptr, req));
+    // Outgoing read reply: the tracker only tracks ACKs, while the resolved
+    // source buffer is placed into the reply request below for transmission.
+    post.reqs.push_back(PostState::Req{
+        .rx_buf = nullptr,
+        .total_len = req.total_len,
+        .chunk_base = chunk_base,
+        .nchunks = req.nchunks,
+    });
+    chunk_base += req.nchunks;
     reply.reqs.push_back(Request{
         .op = Op::kWrite,
         .laddr = buf.data(),

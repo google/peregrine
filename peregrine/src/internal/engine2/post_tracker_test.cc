@@ -702,5 +702,122 @@ TEST_F(PostTrackerTest, LookupResponderTracksUnknownRegisteredAndFailed) {
             PostTracker::ResponderStatus::kFailed);
 }
 
+TEST_F(PostTrackerTest, FlatStorageMultiWordTxBitsetAndMultiReqRxOffsets) {
+  PostTracker tracker(metrics_, tracer_);
+
+  // 1. TX write with 65 requests (64 single-chunk + 1 three-chunk = 67 chunks)
+  // crossing the 64-bit bitset word boundary.
+  std::vector<Byte> small_buf(16, 0xAB);
+  std::vector<Byte> multi_buf(2 * kChunkSize + 16, 0xCD);
+  std::vector<Request> tx_reqs;
+  std::vector<RequestInfo> tx_infos;
+  tx_reqs.reserve(65);
+  tx_infos.reserve(65);
+  for (uint32_t i = 0; i < 64; ++i) {
+    tx_reqs.push_back(
+        {.op = Op::kWrite, .laddr = small_buf.data(), .len = small_buf.size()});
+    tx_infos.push_back(
+        MakeReqInfo(ReqId(i + 1), Op::kWrite, small_buf.size(), 1));
+  }
+  tx_reqs.push_back(
+      {.op = Op::kWrite, .laddr = multi_buf.data(), .len = multi_buf.size()});
+  tx_infos.push_back(MakeReqInfo(ReqId(65), Op::kWrite, multi_buf.size(), 3));
+
+  Status tx_status = Status::kInProgress;
+  const Handle tx_h(200);
+  auto tx_post = tracker.AddInitiator(
+      tx_h, peer_a_, tx_reqs, tx_infos, [&](Status s) { tx_status = s; }, 0,
+      TraceContext(/*is_traced=*/true));
+  ASSERT_THAT(tx_post, IsOk());
+  tx_post->reset();
+
+  // Out-of-range reqids rejected.
+  EXPECT_FALSE(tracker.AckTxChunk(
+      peer_a_, MakeDataHeader(tx_h, kInvalidReqId, 0, 0, 0), /*worker_id=*/1));
+  EXPECT_FALSE(tracker.AckTxChunk(
+      peer_a_, MakeDataHeader(tx_h, ReqId(66), 0, 0, 0), /*worker_id=*/1));
+
+  // Ack requests 1..64 (word 0, bits 0..63), plus duplicate on bit 63.
+  for (uint32_t i = 1; i <= 64; ++i) {
+    EXPECT_FALSE(tracker.AckTxChunk(
+        peer_a_, MakeDataHeader(tx_h, ReqId(i), 0, 0, 0), /*worker_id=*/1));
+  }
+  EXPECT_FALSE(tracker.AckTxChunk(
+      peer_a_, MakeDataHeader(tx_h, ReqId(64), 0, 0, 0), /*worker_id=*/1));
+
+  // Ack request 65 chunks 0..2 (word 1, bits 64..66), plus duplicate on bit 64.
+  EXPECT_FALSE(tracker.AckTxChunk(
+      peer_a_, MakeDataHeader(tx_h, ReqId(65), 0, 0, 0), /*worker_id=*/1));
+  EXPECT_FALSE(tracker.AckTxChunk(
+      peer_a_, MakeDataHeader(tx_h, ReqId(65), 0, 0, 0), /*worker_id=*/1));
+  EXPECT_FALSE(tracker.AckTxChunk(
+      peer_a_, MakeDataHeader(tx_h, ReqId(65), 1, kChunkSize, 0),
+      /*worker_id=*/1));
+  EXPECT_TRUE(tracker.AckTxChunk(
+      peer_a_, MakeDataHeader(tx_h, ReqId(65), 2, 2 * kChunkSize, 0),
+      /*worker_id=*/1));
+  EXPECT_EQ(tx_status, Status::kSuccess);
+
+  int req_done_events = 0;
+  int all_done_events = 0;
+  for (const TraceEvent& ev : tracer_.Buffer().Snapshot()) {
+    if (ev.stage == TraceStage::kRequestDone) ++req_done_events;
+    if (ev.stage == TraceStage::kAllRequestsDone) ++all_done_events;
+  }
+  EXPECT_EQ(req_done_events, 65);
+  EXPECT_EQ(all_done_events, 1);
+
+  // 2. Multi-request RX read verifies per-request flat chunk_base isolation.
+  std::vector<Byte> rx_buf1(kChunkSize + 64, 0);
+  std::vector<Byte> rx_buf2(32, 0);
+  const std::vector<Request> rx_reqs = {
+      {.op = Op::kRead, .laddr = rx_buf1.data(), .len = rx_buf1.size()},
+      {.op = Op::kRead, .laddr = rx_buf2.data(), .len = rx_buf2.size()},
+  };
+  const std::vector<RequestInfo> rx_infos = {
+      MakeReqInfo(ReqId(1), Op::kRead, rx_buf1.size(), 2),
+      MakeReqInfo(ReqId(2), Op::kRead, rx_buf2.size(), 1),
+  };
+  Status rx_status = Status::kInProgress;
+  const Handle rx_h(201);
+  auto rx_post = tracker.AddInitiator(
+      rx_h, peer_a_, rx_reqs, rx_infos, [&](Status s) { rx_status = s; }, 0,
+      TraceContext{});
+  ASSERT_THAT(rx_post, IsOk());
+  rx_post->reset();
+
+  std::shared_ptr<PostTracker::PostState> p;
+  Byte* dst = nullptr;
+  EXPECT_EQ(
+      tracker.AcquireRxChunk(
+          peer_a_, MakeReadDataHeader(rx_h, kInvalidReqId, 0, 0, 32), &p, &dst),
+      PostTracker::ChunkState::kInvalid);
+  EXPECT_EQ(
+      tracker.AcquireRxChunk(
+          peer_a_, MakeReadDataHeader(rx_h, ReqId(3), 0, 0, 32), &p, &dst),
+      PostTracker::ChunkState::kInvalid);
+
+  const DataHeader r2c0 = MakeReadDataHeader(rx_h, ReqId(2), 0, 0, 32);
+  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, r2c0, &p, &dst),
+            PostTracker::ChunkState::kEmpty);
+  EXPECT_EQ(dst, rx_buf2.data());
+  tracker.ReleaseRxChunk(r2c0, std::move(p), /*success=*/true);
+  EXPECT_EQ(rx_status, Status::kInProgress);
+
+  const DataHeader r1c0 = MakeReadDataHeader(rx_h, ReqId(1), 0, 0, kChunkSize);
+  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, r1c0, &p, &dst),
+            PostTracker::ChunkState::kEmpty);
+  EXPECT_EQ(dst, rx_buf1.data());
+  tracker.ReleaseRxChunk(r1c0, std::move(p), /*success=*/true);
+  EXPECT_EQ(rx_status, Status::kInProgress);
+
+  const DataHeader r1c1 = MakeReadDataHeader(rx_h, ReqId(1), 1, kChunkSize, 64);
+  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, r1c1, &p, &dst),
+            PostTracker::ChunkState::kEmpty);
+  EXPECT_EQ(dst, rx_buf1.data() + kChunkSize);
+  tracker.ReleaseRxChunk(r1c1, std::move(p), /*success=*/true);
+  EXPECT_EQ(rx_status, Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::engine2

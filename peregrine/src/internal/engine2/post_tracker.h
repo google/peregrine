@@ -16,7 +16,6 @@
 #include "absl/types/span.h"
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/internal/base/endpoint.h"
-#include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
 #include "peregrine/src/internal/trace/trace_context.h"
@@ -59,16 +58,19 @@ class PostTracker final {
 
   using OnDone = absl::AnyInvocable<void(Status)>;
 
-  // Per-post state shared between the tracker, queued TX posts, and active RX
-  // reads. Dropping the last `shared_ptr<PostState>` after the post reaches a
-  // terminal state delivers `on_done` outside all tracker locks.
+  // Per-post progress and completion state shared by the tracker, queued TX
+  // posts, and active RX reads. Each post either receives payload bytes
+  // (initiator read or responder write) or sends payload bytes and tracks ACKs
+  // (initiator write or responder read). Dropping the last `shared_ptr` after
+  // reaching a terminal state invokes `on_done` outside all tracker locks.
   struct PostState {
-    // Per-request buffer bounds and chunk progress.
+    // Per-request buffer bounds and slice into the post's flat chunk storage.
     struct Req {
-      Byte* buf = nullptr;  // RX target base address (null for TX-only ops).
+      // Destination buffer for incoming payload bytes; null for outgoing posts.
+      Byte* rx_buf = nullptr;
       uint64_t total_len = 0;
-      uint32_t remaining = 0;  // Chunks not yet complete.
-      std::vector<ChunkState> chunks;
+      uint32_t chunk_base = 0;  // Starting offset in the flat chunk array.
+      uint32_t nchunks = 0;
     };
 
     ~PostState();
@@ -86,10 +88,18 @@ class PostTracker final {
     bool is_initiator = false;
     uint64_t start_mono_us = 0;
     TraceContext trace_ctx;
+    std::vector<Req> reqs;  // Indexed by reqid - 1.
 
     // Mutable per-post progress (never held across callbacks or table locks).
     mutable absl::Mutex mu;
-    absl::flat_hash_map<ReqId, Req> reqs ABSL_GUARDED_BY(mu);
+    // Per-chunk receive state for RX posts, indexed by `chunk_base + index`.
+    std::vector<ChunkState> rx_chunks ABSL_GUARDED_BY(mu);
+    // Per-chunk ACK bitset (1 bit/chunk) for TX posts, indexed by
+    // `chunk_base + index`.
+    std::vector<uint64_t> tx_acked_bits ABSL_GUARDED_BY(mu);
+    // Unacked chunks remaining per request (indexed by `reqid - 1`); populated
+    // only for traced initiator writes to emit `kRequestDone`.
+    std::vector<uint32_t> tx_req_remaining ABSL_GUARDED_BY(mu);
     uint32_t remaining_chunks ABSL_GUARDED_BY(mu) = 0;
     Status terminal_status ABSL_GUARDED_BY(mu) = Status::kInProgress;
     OnDone on_done ABSL_GUARDED_BY(mu);  // Invoked once from ~PostState().
@@ -178,13 +188,10 @@ class PostTracker final {
   using ResponderKey = std::pair<PeerId, Handle>;
 
  private:
-  bool addResponderWriteLocked(PostState& post, const Metadata& metadata,
-                               absl::Span<const RequestInfo> reqs)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(post.mu);
-  bool addResponderReadLocked(PostState& post, const Metadata& metadata,
-                              absl::Span<const RequestInfo> reqs,
-                              ReadReply& reply)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(post.mu);
+  bool addResponderWrite(PostState& post, const Metadata& metadata,
+                         absl::Span<const RequestInfo> reqs);
+  bool addResponderRead(PostState& post, const Metadata& metadata,
+                        absl::Span<const RequestInfo> reqs, ReadReply& reply);
   std::shared_ptr<PostState> findInitiator(const PeerId& peer, Handle handle,
                                            Op op)
       ABSL_LOCKS_EXCLUDED(initiator_mu_);
