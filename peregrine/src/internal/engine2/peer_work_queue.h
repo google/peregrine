@@ -69,9 +69,9 @@ class PeerWorkQueue final {
   void Purge(Handle handle, std::optional<bool> is_initiator = std::nullopt)
       ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Removes and returns all queued posts so callers can fail and release them
-  // outside queue locks.
-  std::vector<std::shared_ptr<QueuedPost>> Drain() ABSL_LOCKS_EXCLUDED(mu_);
+  // Removes all queued posts and returns their tracker states so callers can
+  // drop them outside locks.
+  std::vector<std::shared_ptr<ActivePost>> Drain() ABSL_LOCKS_EXCLUDED(mu_);
 
  private:
   // Queued post paired with the cursor of the next unclaimed chunk.

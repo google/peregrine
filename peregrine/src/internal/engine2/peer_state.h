@@ -7,10 +7,11 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
-#include "absl/functional/function_ref.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/synchronization/mutex.h"
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/internal/base/endpoint.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/worker.h"
 #include "peregrine/src/internal/trace/trace_context.h"
@@ -30,11 +31,22 @@ class PeerState final {
   };
 
   // Invoked outside the peer state lock when a queued post triggers cold-start
-  // peer setup.
-  using OnNeedSetupFn =
-      absl::FunctionRef<void(const PeerId&, Handle, const TraceContext&)>;
+  // peer setup. Must be thread-safe and outlive `PeerState`.
+  using OnNeedSetupFn = absl::AnyInvocable<void(const PeerId&, Handle,
+                                                const TraceContext&) const>;
 
-  explicit PeerState(PeerId peer);
+  // Invoked under the peer state lock when the peer transitions to dead (no
+  // active channels, setups, or pending connects remain) to evict and mark
+  // failed all active posts for the peer. Returned posts are dropped after the
+  // lock releases so `~ActivePost()` callbacks always run unlocked. Must be
+  // thread-safe and outlive `PeerState`.
+  using OnPeerDeadFn =
+      absl::AnyInvocable<std::vector<std::shared_ptr<ActivePost>>(const PeerId&)
+                             const>;
+
+ public:
+  explicit PeerState(PeerId peer, OnNeedSetupFn on_need_setup = nullptr,
+                     OnPeerDeadFn on_peer_dead = nullptr);
 
   DISALLOW_COPY(PeerState);
   DISALLOW_MOVE(PeerState);
@@ -46,20 +58,19 @@ class PeerState final {
   PeerWorkQueue& work_queue() { return work_queue_; }
 
   // Queues an outgoing post, then (outside the lock) wakes active workers
-  // serving this peer or invokes the setup callback if no channels, setups, or
-  // connects are active.
-  void Enqueue(std::shared_ptr<QueuedPost> post, OnNeedSetupFn on_need_setup)
-      ABSL_LOCKS_EXCLUDED(mu_);
+  // serving this peer or triggers cold-start peer setup if no channels, setups,
+  // or connects are active. Drops posts that already reached a terminal state
+  // without enqueuing or triggering setup.
+  void Enqueue(std::shared_ptr<QueuedPost> post) ABSL_LOCKS_EXCLUDED(mu_);
 
   // Finishes the in-flight setup phase and reserves outbound connects to start.
   // Returns false without starting connects if an active channel arrived during
   // setup.
   bool OnConnectsStarted(int count) ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Finishes a failed setup attempt. Drains and returns queued posts to fail if
-  // no active or pending paths remain.
-  std::vector<std::shared_ptr<QueuedPost>> AbortSetup()
-      ABSL_LOCKS_EXCLUDED(mu_);
+  // Finishes a failed setup attempt, draining queued posts and failing all
+  // active posts for the peer if no active or pending paths remain.
+  void AbortSetup() ABSL_LOCKS_EXCLUDED(mu_);
 
   // Records a ready channel on a worker (outbound or inbound). Returns the
   // active setup trace once if a traced cold-start setup was in progress.
@@ -67,16 +78,16 @@ class PeerState final {
                                            bool is_outbound = false)
       ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Records one failed outbound connect. Drains and returns queued posts to
-  // fail if no active channels, setups, or connects remain.
-  std::vector<std::shared_ptr<QueuedPost>> OnConnectFailed()
-      ABSL_LOCKS_EXCLUDED(mu_);
+  // Records one failed outbound connect, draining queued posts and failing all
+  // active posts for the peer if no active channels, setups, or connects
+  // remain.
+  void OnConnectFailed() ABSL_LOCKS_EXCLUDED(mu_);
 
   // Records a closed channel on a worker. Removes the worker once it no longer
-  // serves any channel to this peer, and drains queued posts if no active
-  // channels, setups, or connects remain.
-  std::vector<std::shared_ptr<QueuedPost>> OnChannelClosed(Worker* worker)
-      ABSL_LOCKS_EXCLUDED(mu_);
+  // serves any channel to this peer, and drains queued posts and fails all
+  // active posts for the peer if no active channels, setups, or connects
+  // remain.
+  void OnChannelClosed(Worker* worker) ABSL_LOCKS_EXCLUDED(mu_);
 
   // Drops queued posts matching the handle (and role when specified).
   // Already-claimed chunks are not affected.
@@ -90,13 +101,16 @@ class PeerState final {
   };
 
  private:
-  // Clears setup trace and drains queued posts iff no active channels,
-  // in-flight setups, or outbound connects remain.
-  std::vector<std::shared_ptr<QueuedPost>> drainIfDeadLocked()
+  // If no active channels, in-flight setups, or outbound connects remain,
+  // clears setup trace, drains queued posts, and fails all active posts,
+  // returning them so destructors run after the lock releases.
+  std::vector<std::shared_ptr<ActivePost>> drainIfDeadLocked()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
  private:
   const PeerId peer_;
+  const OnNeedSetupFn on_need_setup_;
+  const OnPeerDeadFn on_peer_dead_;
 
   // Outgoing chunk queue (internally synchronized).
   PeerWorkQueue work_queue_;

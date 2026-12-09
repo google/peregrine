@@ -103,10 +103,10 @@ TEST(PeerWorkQueueTest, DrainClearsQueue) {
   queue.Enqueue(MakePost(Handle(1), {1}));
   queue.Enqueue(MakePost(Handle(2), {1}));
 
-  const std::vector<std::shared_ptr<QueuedPost>> drained = queue.Drain();
+  const std::vector<std::shared_ptr<ActivePost>> drained = queue.Drain();
   ASSERT_EQ(drained.size(), 2);
-  EXPECT_EQ(drained[0]->state->handle(), Handle(1));
-  EXPECT_EQ(drained[1]->state->handle(), Handle(2));
+  EXPECT_EQ(drained[0]->handle(), Handle(1));
+  EXPECT_EQ(drained[1]->handle(), Handle(2));
   EXPECT_EQ(queue.TryPull(), std::nullopt);
 }
 

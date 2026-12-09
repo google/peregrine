@@ -70,12 +70,14 @@ void PeerWorkQueue::Purge(const Handle handle,
   }
 }
 
-std::vector<std::shared_ptr<QueuedPost>> PeerWorkQueue::Drain() {
+std::vector<std::shared_ptr<ActivePost>> PeerWorkQueue::Drain() {
   absl::MutexLock lock(mu_);
-  std::vector<std::shared_ptr<QueuedPost>> posts;
+  std::vector<std::shared_ptr<ActivePost>> posts;
   posts.reserve(queue_.size());
-  for (Entry& entry : queue_) {
-    posts.push_back(std::move(entry.post));
+  for (const Entry& entry : queue_) {
+    // Pin each ActivePost before clearing `queue_` so dropping `QueuedPost`
+    // under the lock never runs `~ActivePost()` completion callbacks.
+    posts.push_back(entry.post->state);
   }
   queue_.clear();
   return posts;

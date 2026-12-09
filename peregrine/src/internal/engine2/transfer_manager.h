@@ -11,7 +11,6 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
@@ -25,7 +24,6 @@
 #include "peregrine/src/internal/engine2/channel_manager.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
 #include "peregrine/src/internal/engine2/peer_state.h"
-#include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/engine2/worker.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
@@ -104,6 +102,11 @@ class TransferManager final {
   // Returns the state of a peer, or nullptr if none exists.
   PeerState* findPeer(const PeerId& peer) ABSL_LOCKS_EXCLUDED(peers_mu_);
 
+  // Queues an asynchronous cold-start setup request for the peer.
+  void scheduleSetup(const PeerId& peer, Handle handle,
+                     const TraceContext& trace_ctx)
+      ABSL_LOCKS_EXCLUDED(setup_mu_);
+
   // Background loop resolving host info and initiating async connects.
   void setupLoop();
 
@@ -124,9 +127,6 @@ class TransferManager final {
 
   // Enqueues a data-only reply for a remote read directly on the peer's state.
   void submitReadReply(PeerState& peer_state, std::shared_ptr<ActivePost> post);
-
-  // Marks every drained post failed in the tracker and releases its pin.
-  void failPosts(std::vector<std::shared_ptr<QueuedPost>> posts);
 
   // Picks the next worker for a local rail (round-robin), falling back to any
   // worker if that rail has none.
@@ -158,9 +158,6 @@ class TransferManager final {
   absl::Mutex setup_mu_;
   bool setup_stop_ ABSL_GUARDED_BY(setup_mu_) = false;
   std::deque<SetupRequest> setup_queue_ ABSL_GUARDED_BY(setup_mu_);
-  const absl::AnyInvocable<void(const PeerId&, Handle, const TraceContext&)
-                               const>
-      schedule_setup_;
   util::Jthread setup_thread_;
 };
 

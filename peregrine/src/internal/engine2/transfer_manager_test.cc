@@ -1,6 +1,9 @@
 #include "peregrine/src/internal/engine2/transfer_manager.h"
 
+#include <sys/types.h>
+
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -22,6 +25,7 @@
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/channel/channel.h"
 #include "peregrine/src/internal/chunk/header.h"
+#include "peregrine/src/internal/chunk/header_flatbuf.h"
 #include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/channel_manager.h"
 #include "peregrine/src/internal/engine2/connection_planner.h"
@@ -534,6 +538,69 @@ TEST_F(TransferManagerTest,
   absl::MutexLock lock(lookup_mu);
   EXPECT_EQ(lookup_count, 1);
   EXPECT_EQ(metrics_.write.errors.Value(), 0);
+}
+
+TEST_F(TransferManagerTest, FailsSentButUnackedPostWhenLastChannelCloses) {
+  Config cfg;
+  cfg.num_conns_per_peer = 1;
+  cfg.allowed_devices = {"lo"};
+
+  absl::Mutex peer_mu;
+  std::unique_ptr<Channel> peer_channel;
+  HostInfo peer_info;
+  peer_info.control_plane_listener = Endpoint::Create("127.0.0.1:20015");
+  auto peer_cm = ChannelManager::Create(cfg, peer_info, peer_metrics_);
+  ASSERT_THAT(peer_cm, NotNull());
+  peer_cm->Start(
+      [&](const PeerId&, int32_t, int32_t, bool, std::unique_ptr<Channel> ch) {
+        absl::MutexLock lock(peer_mu);
+        peer_channel = std::move(ch);
+      },
+      [](const PeerId&, int32_t, int32_t, absl::Status) {});
+
+  auto tm = TransferManager::Create(
+      cfg, self_, tracker_, metrics_, tracer_,
+      [&](const PeerId&) -> absl::StatusOr<HostInfo> { return peer_info; });
+  ASSERT_THAT(tm, NotNull());
+
+  absl::Notification failed;
+  Status status = Status::kInProgress;
+  SubmitWrite(*tm, peer_info.control_plane_listener, [&](Status s) {
+    status = s;
+    failed.Notify();
+  });
+
+  // Wait until the peer accepts the channel and receives all bytes of the
+  // sent write (PostInfo + DataHeader + payload) without sending an ACK.
+  const size_t expected_bytes = HeaderUtil::PostInfoFrameSize(1).value() +
+                                HeaderUtil::kSize + buf_.size();
+  {
+    absl::MutexLock lock(peer_mu);
+    const auto has_channel = [&]() {
+      peer_mu.AssertHeld();
+      return peer_channel != nullptr;
+    };
+    ASSERT_TRUE(
+        peer_mu.AwaitWithTimeout(absl::Condition(&has_channel), kWaitTimeout));
+    size_t received = 0;
+    const absl::Time deadline = absl::Now() + kWaitTimeout;
+    while (received < expected_bytes && absl::Now() < deadline) {
+      const ssize_t n = peer_channel->Discard(expected_bytes - received);
+      if (n > 0) {
+        received += static_cast<size_t>(n);
+      } else {
+        absl::SleepFor(absl::Milliseconds(5));
+      }
+    }
+    ASSERT_EQ(received, expected_bytes);
+    EXPECT_FALSE(failed.HasBeenNotified());
+    // Close the peer's only channel without ACKing the already-sent write.
+    peer_channel.reset();
+  }
+
+  ASSERT_TRUE(failed.WaitForNotificationWithTimeout(kWaitTimeout));
+  EXPECT_EQ(status, Status::kFailure);
+  EXPECT_EQ(metrics_.write.errors.Value(), 1);
 }
 
 TEST_F(TransferManagerTest, LoopbackWorkerCountIsCappedIndependentlyOfConns) {

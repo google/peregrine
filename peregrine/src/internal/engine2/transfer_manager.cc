@@ -110,18 +110,7 @@ TransferManager::TransferManager(
       metrics_(metrics),
       tracer_(tracer),
       get_peer_host_info_fn_(std::move(get_peer_host_info_fn)),
-      channel_manager_(std::move(channel_manager)),
-      schedule_setup_([this](const PeerId& peer, const Handle handle,
-                             const TraceContext& trace_ctx) {
-        absl::MutexLock lock(setup_mu_);
-        if (!setup_stop_) {
-          setup_queue_.push_back(SetupRequest{
-              .peer = peer,
-              .handle = handle,
-              .trace_ctx = trace_ctx,
-          });
-        }
-      }) {
+      channel_manager_(std::move(channel_manager)) {
   const bool is_loopback =
       self_.control_plane_listener.GetIpAddr().IsLoopback();
   const std::vector<int32_t> rails = ActiveRailIds(self_);
@@ -197,7 +186,7 @@ void TransferManager::Submit(std::shared_ptr<ActivePost> state,
   }
 
   // 3. Enqueue on the peer (wakes active workers or schedules cold setup).
-  getOrCreatePeer(peer).Enqueue(std::move(queued), schedule_setup_);
+  getOrCreatePeer(peer).Enqueue(std::move(queued));
 }
 
 void TransferManager::Cancel(const PeerId& peer, const Handle handle,
@@ -215,7 +204,15 @@ size_t TransferManager::NumWorkersForRail(const int32_t rail_id) const {
 PeerState& TransferManager::getOrCreatePeer(const PeerId& peer) {
   absl::MutexLock lock(peers_mu_);
   std::unique_ptr<PeerState>& peer_state = peers_[peer];
-  if (peer_state == nullptr) peer_state = std::make_unique<PeerState>(peer);
+  if (peer_state == nullptr) {
+    peer_state = std::make_unique<PeerState>(
+        peer,
+        [this](const PeerId& p, const Handle handle,
+               const TraceContext& trace_ctx) {
+          scheduleSetup(p, handle, trace_ctx);
+        },
+        [this](const PeerId& p) { return tracker_.FailPeer(p); });
+  }
   return *peer_state;
 }
 
@@ -223,6 +220,18 @@ PeerState* TransferManager::findPeer(const PeerId& peer) {
   absl::MutexLock lock(peers_mu_);
   const auto it = peers_.find(peer);
   return it == peers_.end() ? nullptr : it->second.get();
+}
+
+void TransferManager::scheduleSetup(const PeerId& peer, const Handle handle,
+                                    const TraceContext& trace_ctx) {
+  absl::MutexLock lock(setup_mu_);
+  if (!setup_stop_) {
+    setup_queue_.push_back(SetupRequest{
+        .peer = peer,
+        .handle = handle,
+        .trace_ctx = trace_ctx,
+    });
+  }
 }
 
 void TransferManager::setupLoop() {
@@ -253,13 +262,13 @@ void TransferManager::setupPeer(const SetupRequest& req) {
   if (!host_info.ok()) {
     LOG(WARNING) << "failed to get host info of peer " << req.peer << ": "
                  << host_info.status();
-    failPosts(peer_state->AbortSetup());
+    peer_state->AbortSetup();
     return;
   }
   if (host_info->control_plane_listener != req.peer) {
     LOG(WARNING) << "host info for peer " << req.peer << " names "
                  << host_info->control_plane_listener;
-    failPosts(peer_state->AbortSetup());
+    peer_state->AbortSetup();
     return;
   }
 
@@ -267,7 +276,7 @@ void TransferManager::setupPeer(const SetupRequest& req) {
       PlanConnections(config_, self_, *host_info);
   if (specs.empty()) {
     LOG(WARNING) << "no connection plan for peer " << req.peer;
-    failPosts(peer_state->AbortSetup());
+    peer_state->AbortSetup();
     return;
   }
   if (!peer_state->OnConnectsStarted(static_cast<int>(specs.size()))) {
@@ -301,10 +310,8 @@ void TransferManager::onChannelReady(const PeerId& peer,
       worker->id(), [this, &peer_state](std::shared_ptr<ActivePost> post) {
         submitReadReply(peer_state, std::move(post));
       });
-  worker->AddChannel(std::move(session), [this, &peer_state, worker]() {
-    // TODO: Also fail already-sent, unacked outgoing posts when channels close
-    // before ACKs arrive.
-    failPosts(peer_state.OnChannelClosed(worker));
+  worker->AddChannel(std::move(session), [&peer_state, worker]() {
+    peer_state.OnChannelClosed(worker);
   });
 }
 
@@ -312,7 +319,7 @@ void TransferManager::submitReadReply(PeerState& peer_state,
                                       std::shared_ptr<ActivePost> post) {
   auto queued = std::make_shared<QueuedPost>();
   queued->state = std::move(post);
-  peer_state.Enqueue(std::move(queued), schedule_setup_);
+  peer_state.Enqueue(std::move(queued));
 }
 
 void TransferManager::onConnectFailed(const PeerId& peer,
@@ -322,17 +329,7 @@ void TransferManager::onConnectFailed(const PeerId& peer,
   LOG(WARNING) << "failed to connect rail " << local_rail_id << " to rail "
                << remote_rail_id << " of peer " << peer << ": " << status;
   if (PeerState* peer_state = findPeer(peer); peer_state != nullptr) {
-    failPosts(peer_state->OnConnectFailed());
-  }
-}
-
-void TransferManager::failPosts(
-    std::vector<std::shared_ptr<QueuedPost>> posts) {
-  for (const std::shared_ptr<QueuedPost>& qp : posts) {
-    if (qp != nullptr && qp->state != nullptr) {
-      const ActivePost& state = *qp->state;
-      tracker_.Fail(state.peer(), state.handle(), state.is_initiator());
-    }
+    peer_state->OnConnectFailed();
   }
 }
 

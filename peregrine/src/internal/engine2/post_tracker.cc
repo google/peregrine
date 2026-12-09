@@ -337,6 +337,37 @@ bool PostTracker::Fail(const PeerId& peer, const Handle handle,
   return true;
 }
 
+std::vector<std::shared_ptr<ActivePost>> PostTracker::FailPeer(
+    const PeerId& peer) {
+  std::vector<std::shared_ptr<ActivePost>> evicted;
+  {
+    absl::MutexLock lock(initiator_mu_);
+    absl::erase_if(initiator_posts_, [&](auto& kv) {
+      if (kv.second->peer() != peer) return false;
+      evicted.push_back(std::move(kv.second));
+      return true;
+    });
+  }
+  {
+    absl::MutexLock lock(responder_mu_);
+    absl::erase_if(responder_posts_, [&](auto& kv) {
+      if (kv.first.first != peer) return false;
+      evicted.push_back(std::move(kv.second));
+      return true;
+    });
+    absl::erase_if(failed_responders_,
+                   [&](const ResponderKey& key) { return key.first == peer; });
+  }
+  for (const std::shared_ptr<ActivePost>& post : evicted) {
+    if (post->TryFail() && post->is_initiator()) {
+      auto& op_metrics =
+          post->op() == Op::kWrite ? metrics_.write : metrics_.read;
+      op_metrics.errors.Add(1);
+    }
+  }
+  return evicted;
+}
+
 std::optional<std::vector<Byte*>> PostTracker::resolveResponderBuffers(
     const Metadata& metadata, const absl::Span<const RequestInfo> reqs) const {
   if (ABSL_PREDICT_FALSE(resolve_cb_ == nullptr)) return std::nullopt;

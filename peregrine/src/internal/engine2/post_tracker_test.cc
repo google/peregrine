@@ -686,6 +686,100 @@ TEST_F(PostTrackerTest, LookupResponderTracksUnknownRegisteredAndFailed) {
             PostTracker::ResponderStatus::kFailed);
 }
 
+TEST_F(PostTrackerTest, FailPeerFailsOnlyTargetPeerPostsAndClearsDedup) {
+  std::vector<Byte> buf(256, 0x11);
+  bool allow_resolve = true;
+  std::vector<Status> recv_statuses;
+  PostTracker tracker(
+      metrics_, tracer_,
+      [&](Status s, const Metadata&, absl::Span<const Metadata>) {
+        recv_statuses.push_back(s);
+      },
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return allow_resolve ? absl::MakeSpan(buf) : absl::Span<Byte>{};
+      });
+
+  const std::vector<Request> write_reqs = {
+      {.op = Op::kWrite, .laddr = buf.data(), .len = buf.size()}};
+  const std::vector<RequestInfo> write_infos = {
+      MakeReqInfo(ReqId(1), Op::kWrite, buf.size(), 1)};
+  const std::vector<Request> read_reqs = {
+      {.op = Op::kRead, .laddr = buf.data(), .len = buf.size()}};
+  const std::vector<RequestInfo> read_infos = {
+      MakeReqInfo(ReqId(1), Op::kRead, buf.size(), 1)};
+
+  Status peer_a_write = Status::kInProgress;
+  Status peer_a_read = Status::kInProgress;
+  Status peer_b_write = Status::kInProgress;
+  auto init_a_write =
+      tracker.AddInitiator(Handle(1), peer_a_, write_reqs, write_infos,
+                           [&](Status s) { peer_a_write = s; }, 0, {});
+  auto init_a_read =
+      tracker.AddInitiator(Handle(2), peer_a_, read_reqs, read_infos,
+                           [&](Status s) { peer_a_read = s; }, 0, {});
+  auto init_b_write =
+      tracker.AddInitiator(Handle(3), peer_b_, write_reqs, write_infos,
+                           [&](Status s) { peer_b_write = s; }, 0, {});
+  ASSERT_THAT(init_a_write, IsOk());
+  ASSERT_THAT(init_a_read, IsOk());
+  ASSERT_THAT(init_b_write, IsOk());
+  init_a_write->reset();
+  init_a_read->reset();
+  init_b_write->reset();
+
+  auto resp_a_write =
+      tracker.AddResponder(peer_a_, Handle(10), write_infos, {}, 0);
+  auto resp_a_read =
+      tracker.AddResponder(peer_a_, Handle(11), read_infos, {}, 0);
+  auto resp_b_write =
+      tracker.AddResponder(peer_b_, Handle(10), write_infos, {}, 0);
+  ASSERT_THAT(resp_a_write, IsOk());
+  ASSERT_THAT(resp_a_read, IsOk());
+  ASSERT_THAT(resp_b_write, IsOk());
+  resp_a_write->reset();
+  resp_a_read->reset();
+  resp_b_write->reset();
+
+  // Record a failed responder registration for both peers.
+  allow_resolve = false;
+  EXPECT_THAT(tracker.AddResponder(peer_a_, Handle(20), write_infos, {}, 0),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(tracker.AddResponder(peer_b_, Handle(20), write_infos, {}, 0),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  recv_statuses.clear();
+
+  // FailPeer(peer_a_) evicts only peer_a_'s 4 active posts and clears only
+  // peer_a_'s failed_responders_ entry; callbacks wait until evicted drops.
+  std::vector<std::shared_ptr<ActivePost>> evicted = tracker.FailPeer(peer_a_);
+  EXPECT_EQ(evicted.size(), 4);
+  EXPECT_EQ(peer_a_write, Status::kInProgress);
+  EXPECT_EQ(peer_a_read, Status::kInProgress);
+  EXPECT_EQ(peer_b_write, Status::kInProgress);
+  EXPECT_TRUE(recv_statuses.empty());
+  EXPECT_EQ(metrics_.write.errors.Value(), 1);
+  EXPECT_EQ(metrics_.read.errors.Value(), 1);
+  EXPECT_EQ(tracker.LookupResponder(peer_a_, Handle(20)),
+            PostTracker::ResponderStatus::kUnknown);
+  EXPECT_EQ(tracker.LookupResponder(peer_b_, Handle(20)),
+            PostTracker::ResponderStatus::kFailed);
+
+  evicted.clear();
+  EXPECT_EQ(peer_a_write, Status::kFailure);
+  EXPECT_EQ(peer_a_read, Status::kFailure);
+  EXPECT_THAT(recv_statuses, ElementsAre(Status::kFailure, Status::kFailure));
+
+  // Peer B's active initiator and responder posts remain intact.
+  EXPECT_EQ(peer_b_write, Status::kInProgress);
+  EXPECT_EQ(tracker.LookupResponder(peer_b_, Handle(10)),
+            PostTracker::ResponderStatus::kRegistered);
+  EXPECT_TRUE(tracker.AckTxChunk(
+      peer_b_, MakeDataHeader(Handle(3), ReqId(1), 0, 0, 0), /*worker_id=*/1));
+  EXPECT_EQ(peer_b_write, Status::kSuccess);
+
+  // Subsequent FailPeer(peer_a_) is a no-op.
+  EXPECT_TRUE(tracker.FailPeer(peer_a_).empty());
+}
+
 TEST_F(PostTrackerTest, FlatStorageMultiWordTxBitsetAndMultiReqRxOffsets) {
   PostTracker tracker(metrics_, tracer_);
 

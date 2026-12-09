@@ -127,6 +127,9 @@ class ActivePost final {
   // call performed the transition, or false if the post was already terminal.
   bool TryFail() ABSL_LOCKS_EXCLUDED(mu_);
 
+  // Returns true iff the post has not yet completed or failed.
+  bool IsInProgress() const ABSL_LOCKS_EXCLUDED(mu_);
+
  private:
   static constexpr uint32_t kBitsPerWord = 64;
 

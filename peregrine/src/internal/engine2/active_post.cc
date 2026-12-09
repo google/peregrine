@@ -181,6 +181,11 @@ bool ActivePost::TryFail() {
   return true;
 }
 
+bool ActivePost::IsInProgress() const {
+  absl::MutexLock lock(mu_);
+  return terminal_status_ == Status::kInProgress;
+}
+
 std::optional<std::vector<ActivePost::Req>> ActivePost::buildReqs(
     const absl::Span<const RequestInfo> req_infos,
     const absl::Span<Byte* const> bufs) {

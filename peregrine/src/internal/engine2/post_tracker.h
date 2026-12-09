@@ -122,6 +122,13 @@ class PostTracker final {
   bool Fail(const PeerId& peer, Handle handle, bool is_initiator)
       ABSL_LOCKS_EXCLUDED(initiator_mu_, responder_mu_);
 
+  // Evicts and marks failed every active initiator and responder post for the
+  // peer, recording initiator error metrics and clearing responder failure
+  // dedup entries for that peer. Returns the evicted posts so callers holding
+  // outer locks can drop them after releasing those locks.
+  std::vector<std::shared_ptr<ActivePost>> FailPeer(const PeerId& peer)
+      ABSL_LOCKS_EXCLUDED(initiator_mu_, responder_mu_);
+
  private:
   using ResponderKey = std::pair<PeerId, Handle>;
 

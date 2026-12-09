@@ -198,9 +198,6 @@ class TcpChannelSession final {
 
   // Stages a standalone `PostInfo` frame with no data payload (used for
   // `Op::kRead`).
-  // TODO: Consider dedicated read-request / read-reply wire opcodes once wire
-  // compatibility with the legacy engine is no longer needed, so read RX
-  // routing and error handling do not share `PostInfo`/`Data` lookup paths.
   void prepareStandalonePostInfoTx(const ChunkClaim& claim);
 
   // Stages a `Data` chunk frame for `claim`, optionally prepending `PostInfo`.
