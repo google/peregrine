@@ -19,6 +19,7 @@
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/chunk/header.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
 #include "peregrine/src/internal/engine2/poll_table.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
@@ -96,9 +97,9 @@ class Engine final {
          RecvPostCallback recv_post_callback,
          ResolveAddrCallback resolve_addr_callback);
 
-  absl::StatusOr<std::pair<Handle, std::shared_ptr<PostTracker::PostState>>>
-  registerPost(const PeerId& peer, Item& item,
-               absl::Span<const RequestInfo> req_infos, uint64_t start_mono_us);
+  absl::StatusOr<std::pair<Handle, std::shared_ptr<ActivePost>>> registerPost(
+      const PeerId& peer, Item& item, absl::Span<const RequestInfo> req_infos,
+      uint64_t start_mono_us);
 
  private:
   const Config config_;

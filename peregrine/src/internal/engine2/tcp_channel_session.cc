@@ -24,6 +24,7 @@
 #include "peregrine/src/internal/chunk/chunk_tracker.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/assumptions.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/post.h"
@@ -56,13 +57,10 @@ void StampRxTrace(DataHeader& chunk, int rx_worker_id, ChunkStatus status,
 
 }  // namespace
 
-TcpChannelSession::TcpChannelSession(std::unique_ptr<Channel> channel,
-                                     PeerId remote_peer,
-                                     PeerWorkQueue& work_queue,
-                                     PostTracker& tracker,
-                                     EngineMetrics& metrics,
-                                     TraceRecorder& tracer, int worker_id,
-                                     OnReadReplyFn on_read_reply)
+TcpChannelSession::TcpChannelSession(
+    std::unique_ptr<Channel> channel, PeerId remote_peer,
+    PeerWorkQueue& work_queue, PostTracker& tracker, EngineMetrics& metrics,
+    TraceRecorder& tracer, int worker_id, OnReadReplyFn on_read_reply)
     : worker_id_(worker_id),
       remote_peer_(remote_peer),
       work_queue_(work_queue),
@@ -165,20 +163,20 @@ void TcpChannelSession::abortInFlight() {
   // Release any acquired incoming chunk slot so it doesn't stay stuck kBusy.
   if (auto* data = std::get_if<RxState::ReadingData>(&rx_.phase)) {
     const DataHeader chunk = data->header;
-    std::shared_ptr<PostTracker::PostState> post = std::move(data->post);
+    std::shared_ptr<ActivePost> post = std::move(data->post);
     rx_.phase.emplace<RxState::ReadingHeader>();
     rx_.cursor.reset();
-    tracker_.ReleaseRxChunk(chunk, std::move(post), /*success=*/false);
+    tracker_.AbortRxChunk(chunk, std::move(post));
   }
   // Fail any in-flight outgoing post and purge remaining queued chunks before
   // dropping our reference so completion fires once every worker drops it.
   if (tx_.post != nullptr) {
     std::shared_ptr<const QueuedPost> post = std::move(tx_.post);
     tx_.ResetFrame();
-    if (const std::shared_ptr<PostTracker::PostState>& state = post->state;
+    if (const std::shared_ptr<ActivePost>& state = post->state;
         state != nullptr) {
-      tracker_.Fail(state->peer, state->handle, state->is_initiator);
-      work_queue_.Purge(state->handle, state->is_initiator);
+      tracker_.Fail(state->peer(), state->handle(), state->is_initiator());
+      work_queue_.Purge(state->handle(), state->is_initiator());
     } else {
       work_queue_.Purge(post->post.handle);
     }
@@ -233,7 +231,7 @@ void TcpChannelSession::prepareChunkTx(const ChunkClaim& claim,
 
   // Serialize the DataHeader and pin `post` so `req.laddr` stays alive.
   const bool is_read_reply =
-      post.state != nullptr && post.state->op == Op::kRead;
+      post.state != nullptr && post.state->op() == Op::kRead;
   DataHeader chunk = {};
   chunk.opcode = is_read_reply ? Opcode::kReadData : Opcode::kData;
   chunk.handle = post.post.handle;
@@ -316,7 +314,7 @@ bool TcpChannelSession::onHeader(const RxState::ReadingHeader& hdr) {
 
 bool TcpChannelSession::onDataHeader(const DataHeader& chunk) {
   // Zero-length DataHeader is an ACK for one of our outgoing chunks.
-  // TODO: Cache recently accessed PostState weak_ptrs per session to bypass
+  // TODO: Cache recently accessed ActivePost weak_ptrs per session to bypass
   // tracker map lookups on consecutive chunks and ACKs.
   if (chunk.IsAck()) {
     tracer_.RecordTxAckRcvd(chunk);
@@ -339,27 +337,25 @@ bool TcpChannelSession::onDataHeader(const DataHeader& chunk) {
   const bool is_traced = chunk.trace.IsTraced();
   const uint64_t t_start_us = is_traced ? util::MonoNowUs() : 0;
 
-  std::shared_ptr<PostTracker::PostState> post;
-  Byte* dst = nullptr;
-  const PostTracker::ChunkState status =
-      tracker_.AcquireRxChunk(remote_peer_, chunk, &post, &dst);
+  PostTracker::AcquireRxResult acquired =
+      tracker_.AcquireRxChunk(remote_peer_, chunk);
   const uint64_t t_acquired_us = is_traced ? util::MonoNowUs() : 0;
-  if (ABSL_PREDICT_TRUE(status == PostTracker::ChunkState::kEmpty)) {
+  if (ABSL_PREDICT_TRUE(acquired.state == ChunkState::kEmpty)) {
     rx_.phase.emplace<RxState::ReadingData>(RxState::ReadingData{
         .header = chunk,
-        .dst = dst,
-        .post = std::move(post),
+        .dst = acquired.dst,
+        .post = std::move(acquired.post),
         .t_start_us = t_start_us,
         .t_acquired_us = t_acquired_us,
     });
   } else {
-    if (status == PostTracker::ChunkState::kInvalid) {
+    if (acquired.state == ChunkState::kInvalid) {
       LOG(WARNING) << "worker #" << worker_id_ << " invalid chunk " << chunk;
     }
     rx_.phase.emplace<RxState::Draining>(RxState::Draining{
         .header = chunk,
         .remaining = chunk.len,
-        .ack_after = status == PostTracker::ChunkState::kDone,
+        .ack_after = acquired.state == ChunkState::kDone,
         .t_start_us = t_start_us,
         .t_acquired_us = t_acquired_us,
     });
@@ -429,11 +425,11 @@ void TcpChannelSession::onPayload() {
   } else if (auto* data = std::get_if<RxState::ReadingData>(&rx_.phase)) {
     // Release chunk slot, update post completion, and queue ACK.
     DataHeader chunk = data->header;
-    std::shared_ptr<PostTracker::PostState> post = std::move(data->post);
+    std::shared_ptr<ActivePost> post = std::move(data->post);
     const uint64_t t_start_us = data->t_start_us;
     const uint64_t t_acquired_us = data->t_acquired_us;
     rx_.phase.emplace<RxState::ReadingHeader>();
-    tracker_.ReleaseRxChunk(chunk, std::move(post), /*success=*/true);
+    tracker_.CompleteRxChunk(chunk, std::move(post));
     StampRxTrace(chunk, traceRxWorkerId(), ChunkStatus::kEmpty, t_start_us,
                  t_acquired_us);
     tx_.control.AppendAck(chunk);

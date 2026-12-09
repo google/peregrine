@@ -12,11 +12,10 @@
 #include "absl/container/inlined_vector.h"
 #include "absl/synchronization/mutex.h"
 #include "peregrine/src/api/transport_types.h"
-#include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/post.h"
-#include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/util/macro.h"
 
 namespace peregrine::internal::engine2 {
@@ -35,7 +34,7 @@ struct QueuedPost {
   bool control_only = false;
   // Shared tracker state; holding this reference keeps completion/failure
   // callbacks deferred until TX finishes or is drained.
-  std::shared_ptr<PostTracker::PostState> state;
+  std::shared_ptr<ActivePost> state;
 
   QueuedPost() = default;
   DISALLOW_COPY(QueuedPost);

@@ -20,6 +20,7 @@
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/channel/channel.h"
 #include "peregrine/src/internal/chunk/header.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/channel_manager.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
 #include "peregrine/src/internal/engine2/peer_state.h"
@@ -64,7 +65,7 @@ class TransferManager final {
   // of the caller's TX pin on `state`. Wakes active workers if channels are
   // ready, and triggers asynchronous peer setup if needed.
   void Submit(const PeerId& peer, Post post, std::vector<RequestInfo> req_infos,
-              std::shared_ptr<PostTracker::PostState> state);
+              std::shared_ptr<ActivePost> state);
 
   // Cancels queued work for a handle to a peer (optionally scoped by role).
   void Cancel(const PeerId& peer, Handle handle,

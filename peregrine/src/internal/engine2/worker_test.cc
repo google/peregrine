@@ -29,6 +29,7 @@
 #include "peregrine/src/internal/channel/channel_type.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/post.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
@@ -173,7 +174,7 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   ASSERT_TRUE(state1.ok());
 
   auto qp = std::make_shared<QueuedPost>();
-  qp->post.handle = (*state1)->handle;
+  qp->post.handle = (*state1)->handle();
   qp->post.requests = std::move(reqs);
   qp->req_infos = std::move(req_infos);
   qp->post_info.resize(
@@ -221,7 +222,7 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   ASSERT_TRUE(state2.ok());
 
   auto qp2 = std::make_shared<QueuedPost>();
-  qp2->post.handle = (*state2)->handle;
+  qp2->post.handle = (*state2)->handle();
   qp2->post.requests = std::move(reqs2);
   qp2->req_infos = std::move(req_infos2);
   qp2->post_info.resize(
@@ -322,7 +323,7 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpuSet) {
   ASSERT_TRUE(state.ok());
 
   auto qp = std::make_shared<QueuedPost>();
-  qp->post.handle = (*state)->handle;
+  qp->post.handle = (*state)->handle();
   qp->post.requests = std::move(reqs);
   qp->req_infos = std::move(req_infos);
   qp->post_info.resize(

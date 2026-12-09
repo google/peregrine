@@ -18,6 +18,7 @@
 #include "peregrine/src/internal/channel/channel.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/lib/iovec_cursor.h"
@@ -172,7 +173,7 @@ class TcpChannelSession final {
       DataHeader header = {};
       Byte* dst = nullptr;
       // Acquired RX chunk owner; must be released on completion or abort.
-      std::shared_ptr<PostTracker::PostState> post;
+      std::shared_ptr<ActivePost> post;
       // Receiver timestamps (0 when untraced) piggybacked onto the ACK.
       uint64_t t_start_us = 0;
       uint64_t t_acquired_us = 0;

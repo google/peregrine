@@ -22,6 +22,7 @@
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/channel/channel.h"
 #include "peregrine/src/internal/chunk/header.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/channel_manager.h"
 #include "peregrine/src/internal/engine2/connection_planner.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
@@ -57,7 +58,7 @@ class TransferManagerTest : public ::testing::Test {
   }
 
   Handle SubmitWrite(TransferManager& tm, const PeerId& peer,
-                     PostTracker::OnDone on_complete = nullptr,
+                     ActivePost::OnDone on_complete = nullptr,
                      TraceContext trace_ctx = {}) {
     std::vector<Request> reqs = {
         {.op = Op::kWrite, .laddr = buf_.data(), .len = buf_.size()}};

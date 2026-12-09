@@ -19,6 +19,7 @@
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/post.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
 #include "peregrine/src/internal/trace/trace_context.h"
@@ -186,50 +187,48 @@ TEST_F(PostTrackerTest, InitiatorReadRxLifecycleAbortAndBounds) {
   ASSERT_THAT(post, IsOk());
   post->reset();
 
-  std::shared_ptr<PostTracker::PostState> acquired;
-  Byte* ptr = nullptr;
   // Wrong opcode, wrong peer, OOB, and truncated chunks rejected.
-  EXPECT_EQ(tracker.AcquireRxChunk(
-                peer_a_, MakeDataHeader(h, ReqId(1), 0, 0, kChunkSize),
-                &acquired, &ptr),
-            PostTracker::ChunkState::kInvalid);
-  EXPECT_EQ(tracker.AcquireRxChunk(
-                peer_b_, MakeReadDataHeader(h, ReqId(1), 0, 0, kChunkSize),
-                &acquired, &ptr),
-            PostTracker::ChunkState::kInvalid);
-  EXPECT_EQ(tracker.AcquireRxChunk(
-                peer_a_, MakeReadDataHeader(h, ReqId(1), 1, kChunkSize, 256),
-                &acquired, &ptr),
-            PostTracker::ChunkState::kInvalid);
+  EXPECT_EQ(tracker
+                .AcquireRxChunk(peer_a_,
+                                MakeDataHeader(h, ReqId(1), 0, 0, kChunkSize))
+                .state,
+            ChunkState::kInvalid);
+  EXPECT_EQ(tracker
+                .AcquireRxChunk(
+                    peer_b_, MakeReadDataHeader(h, ReqId(1), 0, 0, kChunkSize))
+                .state,
+            ChunkState::kInvalid);
+  EXPECT_EQ(tracker
+                .AcquireRxChunk(peer_a_, MakeReadDataHeader(h, ReqId(1), 1,
+                                                            kChunkSize, 256))
+                .state,
+            ChunkState::kInvalid);
   EXPECT_EQ(
-      tracker.AcquireRxChunk(peer_a_, MakeReadDataHeader(h, ReqId(1), 0, 0, 16),
-                             &acquired, &ptr),
-      PostTracker::ChunkState::kInvalid);
+      tracker.AcquireRxChunk(peer_a_, MakeReadDataHeader(h, ReqId(1), 0, 0, 16))
+          .state,
+      ChunkState::kInvalid);
 
   // Acquire chunk 0, verify duplicate sees kBusy, abort rolls back to kEmpty.
   const DataHeader c0 = MakeReadDataHeader(h, ReqId(1), 0, 0, kChunkSize);
-  EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c0, &acquired, &ptr),
-            PostTracker::ChunkState::kEmpty);
-  EXPECT_EQ(ptr, dst.data());
-  EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c0, /*post_out=*/nullptr,
-                                   /*dst_out=*/nullptr),
-            PostTracker::ChunkState::kBusy);
-  tracker.ReleaseRxChunk(c0, std::move(acquired), /*success=*/false);
+  auto acq0 = tracker.AcquireRxChunk(peer_a_, c0);
+  EXPECT_EQ(acq0.state, ChunkState::kEmpty);
+  EXPECT_EQ(acq0.dst, dst.data());
+  EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c0).state, ChunkState::kBusy);
+  tracker.AbortRxChunk(c0, std::move(acq0.post));
 
   // Re-acquire and complete chunk 0, verify duplicate sees kDone.
-  EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c0, &acquired, &ptr),
-            PostTracker::ChunkState::kEmpty);
-  tracker.ReleaseRxChunk(c0, std::move(acquired), /*success=*/true);
-  EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c0, &acquired, &ptr),
-            PostTracker::ChunkState::kDone);
+  acq0 = tracker.AcquireRxChunk(peer_a_, c0);
+  EXPECT_EQ(acq0.state, ChunkState::kEmpty);
+  tracker.CompleteRxChunk(c0, std::move(acq0.post));
+  EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c0).state, ChunkState::kDone);
   EXPECT_EQ(done_status, Status::kInProgress);
 
   // Complete chunk 1 -> fires callback and records read latency.
   const DataHeader c1 = MakeReadDataHeader(h, ReqId(1), 1, kChunkSize, 128);
-  EXPECT_EQ(tracker.AcquireRxChunk(peer_a_, c1, &acquired, &ptr),
-            PostTracker::ChunkState::kEmpty);
-  EXPECT_EQ(ptr, dst.data() + kChunkSize);
-  tracker.ReleaseRxChunk(c1, std::move(acquired), /*success=*/true);
+  auto acq1 = tracker.AcquireRxChunk(peer_a_, c1);
+  EXPECT_EQ(acq1.state, ChunkState::kEmpty);
+  EXPECT_EQ(acq1.dst, dst.data() + kChunkSize);
+  tracker.CompleteRxChunk(c1, std::move(acq1.post));
 
   EXPECT_EQ(done_status, Status::kSuccess);
   EXPECT_FALSE(tracker.Fail(peer_a_, h, /*is_initiator=*/true));
@@ -265,14 +264,12 @@ TEST_F(PostTrackerTest, ResponderWriteIdempotentAndResolutionFailureDedup) {
           .accepted);
   EXPECT_EQ(resolve_calls, 1);
 
-  std::shared_ptr<PostTracker::PostState> post;
-  Byte* ptr = nullptr;
   const DataHeader c0 = MakeDataHeader(Handle(10), ReqId(1), 0, 0,
                                        static_cast<uint32_t>(dst.size()));
-  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, c0, &post, &ptr),
-            PostTracker::ChunkState::kEmpty);
-  EXPECT_EQ(ptr, dst.data());
-  tracker.ReleaseRxChunk(c0, std::move(post), /*success=*/true);
+  auto acq = tracker.AcquireRxChunk(peer_a_, c0);
+  ASSERT_EQ(acq.state, ChunkState::kEmpty);
+  EXPECT_EQ(acq.dst, dst.data());
+  tracker.CompleteRxChunk(c0, std::move(acq.post));
   EXPECT_THAT(recv_statuses, ElementsAre(Status::kSuccess));
 
   TransportMetrics snap;
@@ -300,14 +297,16 @@ TEST_F(PostTrackerTest, ResponderWriteIdempotentAndResolutionFailureDedup) {
       MakeReqInfo(ReqId(1), Op::kWrite, dst.size(), 1),
       MakeReqInfo(ReqId(1), Op::kWrite, dst.size(), 1),
   };
-  EXPECT_FALSE(tracker.AddResponder(peer_a_, Handle(12), dup_reqid, {},
-                                    util::MonoNowUs())
-                   .accepted);
+  EXPECT_FALSE(
+      tracker
+          .AddResponder(peer_a_, Handle(12), dup_reqid, {}, util::MonoNowUs())
+          .accepted);
   const std::vector<RequestInfo> non_dense_reqid = {
       MakeReqInfo(ReqId(2), Op::kWrite, dst.size(), 1),
   };
-  EXPECT_FALSE(tracker.AddResponder(peer_a_, Handle(13), non_dense_reqid, {},
-                                    util::MonoNowUs())
+  EXPECT_FALSE(tracker
+                   .AddResponder(peer_a_, Handle(13), non_dense_reqid, {},
+                                 util::MonoNowUs())
                    .accepted);
   EXPECT_EQ(resolve_calls, 0);
   EXPECT_TRUE(recv_statuses.empty());
@@ -347,8 +346,8 @@ TEST_F(PostTrackerTest, ResponderReadsIsolatedFromPeersAndLocalPoll) {
   auto res_b = tracker.AddResponder(peer_b_, local_h, remote_read, {}, 0);
   ASSERT_TRUE(res_a.accepted && res_a.read_reply.has_value());
   ASSERT_TRUE(res_b.accepted && res_b.read_reply.has_value());
-  EXPECT_EQ(res_a.read_reply->state->peer, peer_a_);
-  EXPECT_EQ(res_b.read_reply->state->peer, peer_b_);
+  EXPECT_EQ(res_a.read_reply->state->peer(), peer_a_);
+  EXPECT_EQ(res_b.read_reply->state->peer(), peer_b_);
 
   // Duplicate remote read returns accepted without a second ReadReply.
   auto dup_a = tracker.AddResponder(peer_a_, local_h, remote_read, {}, 0);
@@ -419,8 +418,7 @@ TEST_F(PostTrackerTest, FailEnforcesPeerBindingAndDefersUntilAllRxPinsDrop) {
       MakeReqInfo(ReqId(1), Op::kRead, src.size(), 1)};
   auto resp_res = tracker.AddResponder(peer_a_, h, resp_read, {}, 0);
   ASSERT_TRUE(resp_res.accepted && resp_res.read_reply.has_value());
-  std::shared_ptr<PostTracker::PostState> resp_post =
-      std::move(resp_res.read_reply->state);
+  std::shared_ptr<ActivePost> resp_post = std::move(resp_res.read_reply->state);
 
   // Failing the responder post defers recv_cb_ until its TX ref drops, and
   // must not fail the initiator read or bump initiator error counters.
@@ -437,17 +435,13 @@ TEST_F(PostTrackerTest, FailEnforcesPeerBindingAndDefersUntilAllRxPinsDrop) {
   EXPECT_EQ(metrics_.read.errors.Value(), 0);
 
   // Acquire two concurrent RX chunks (simulating 2 sockets mid-Readv).
-  std::shared_ptr<PostTracker::PostState> p0;
-  std::shared_ptr<PostTracker::PostState> p1;
-  Byte* d0 = nullptr;
-  Byte* d1 = nullptr;
   const DataHeader c0 = MakeReadDataHeader(h, ReqId(1), 0, 0, kChunkSize);
   const DataHeader c1 =
       MakeReadDataHeader(h, ReqId(1), 1, kChunkSize, kChunkSize);
-  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, c0, &p0, &d0),
-            PostTracker::ChunkState::kEmpty);
-  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, c1, &p1, &d1),
-            PostTracker::ChunkState::kEmpty);
+  auto acq0 = tracker.AcquireRxChunk(peer_a_, c0);
+  auto acq1 = tracker.AcquireRxChunk(peer_a_, c1);
+  ASSERT_EQ(acq0.state, ChunkState::kEmpty);
+  ASSERT_EQ(acq1.state, ChunkState::kEmpty);
 
   // Failure arrives while both sockets hold RX refs: error counter increments
   // immediately, callback must be deferred until BOTH refs drop.
@@ -455,12 +449,12 @@ TEST_F(PostTrackerTest, FailEnforcesPeerBindingAndDefersUntilAllRxPinsDrop) {
   EXPECT_EQ(metrics_.read.errors.Value(), 1);
   EXPECT_EQ(read_callbacks, 0);
 
-  // Releasing chunk 0 still leaves chunk 1 referenced.
-  tracker.ReleaseRxChunk(c0, std::move(p0), /*success=*/true);
+  // Completing chunk 0 still leaves chunk 1 referenced.
+  tracker.CompleteRxChunk(c0, std::move(acq0.post));
   EXPECT_EQ(read_callbacks, 0);
 
-  // Releasing chunk 1 drops the last reference -> fires deferred kFailure.
-  tracker.ReleaseRxChunk(c1, std::move(p1), /*success=*/false);
+  // Aborting chunk 1 drops the last reference -> fires deferred kFailure.
+  tracker.AbortRxChunk(c1, std::move(acq1.post));
   EXPECT_EQ(read_callbacks, 1);
   EXPECT_EQ(read_status, Status::kFailure);
   EXPECT_EQ(errors_in_cb, 1);
@@ -500,15 +494,13 @@ TEST_F(PostTrackerTest, ConcurrentRxChunksAndFailNeverWriteAfterCallback) {
     for (uint32_t w = 0; w < 4; ++w) {
       workers.emplace_back([&, w]() {
         for (uint32_t c = w; c < kChunksPerPost; c += 4) {
-          std::shared_ptr<PostTracker::PostState> p;
-          Byte* dst = nullptr;
           const DataHeader hdr = MakeReadDataHeader(
               h, ReqId(1), c, uint64_t{c} * kChunkSize, kChunkSize);
-          if (tracker.AcquireRxChunk(peer_a_, hdr, &p, &dst) ==
-              PostTracker::ChunkState::kEmpty) {
+          if (auto acq = tracker.AcquireRxChunk(peer_a_, hdr);
+              acq.state == ChunkState::kEmpty) {
             EXPECT_FALSE(freed.load(std::memory_order_acquire));
-            dst[0] = static_cast<Byte>(c);
-            tracker.ReleaseRxChunk(hdr, std::move(p), /*success=*/true);
+            acq.dst[0] = static_cast<Byte>(c);
+            tracker.CompleteRxChunk(hdr, std::move(acq.post));
           }
         }
       });
@@ -609,22 +601,20 @@ TEST_F(PostTrackerTest, AddInitiatorValidationAndOpcodeRoutesCollidingHandles) {
   init_read->reset();
   ASSERT_TRUE(tracker.AddResponder(peer_a_, rh, write_infos, {}, 0).accepted);
 
-  std::shared_ptr<PostTracker::PostState> rx_post;
-  Byte* dst = nullptr;
   const DataHeader rd_chunk = MakeReadDataHeader(
       rh, ReqId(1), 0, 0, static_cast<uint32_t>(read_dst.size()));
-  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, rd_chunk, &rx_post, &dst),
-            PostTracker::ChunkState::kEmpty);
-  EXPECT_EQ(dst, read_dst.data());
-  tracker.ReleaseRxChunk(rd_chunk, std::move(rx_post), /*success=*/true);
+  auto rd_acq = tracker.AcquireRxChunk(peer_a_, rd_chunk);
+  ASSERT_EQ(rd_acq.state, ChunkState::kEmpty);
+  EXPECT_EQ(rd_acq.dst, read_dst.data());
+  tracker.CompleteRxChunk(rd_chunk, std::move(rd_acq.post));
   EXPECT_EQ(read_status, Status::kSuccess);
 
   const DataHeader wr_chunk =
       MakeDataHeader(rh, ReqId(1), 0, 0, static_cast<uint32_t>(buf.size()));
-  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, wr_chunk, &rx_post, &dst),
-            PostTracker::ChunkState::kEmpty);
-  EXPECT_EQ(dst, buf.data());
-  tracker.ReleaseRxChunk(wr_chunk, std::move(rx_post), /*success=*/true);
+  auto wr_acq = tracker.AcquireRxChunk(peer_a_, wr_chunk);
+  ASSERT_EQ(wr_acq.state, ChunkState::kEmpty);
+  EXPECT_EQ(wr_acq.dst, buf.data());
+  tracker.CompleteRxChunk(wr_chunk, std::move(wr_acq.post));
   EXPECT_THAT(recv_statuses, ElementsAre(Status::kSuccess, Status::kSuccess));
 
   // Concurrent AckTxChunk and TX ref drop must always record latency and evict
@@ -684,13 +674,11 @@ TEST_F(PostTrackerTest, LookupResponderTracksUnknownRegisteredAndFailed) {
             PostTracker::ResponderStatus::kUnknown);
 
   // Completing and evicting the post returns lookup to kUnknown.
-  std::shared_ptr<PostTracker::PostState> post;
-  Byte* dst = nullptr;
   const DataHeader chunk =
       MakeDataHeader(ok_handle, ReqId(1), 0, 0, buf.size());
-  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, chunk, &post, &dst),
-            PostTracker::ChunkState::kEmpty);
-  tracker.ReleaseRxChunk(chunk, std::move(post), /*success=*/true);
+  auto acq = tracker.AcquireRxChunk(peer_a_, chunk);
+  ASSERT_EQ(acq.state, ChunkState::kEmpty);
+  tracker.CompleteRxChunk(chunk, std::move(acq.post));
   EXPECT_EQ(tracker.LookupResponder(peer_a_, ok_handle),
             PostTracker::ResponderStatus::kUnknown);
 
@@ -786,36 +774,36 @@ TEST_F(PostTrackerTest, FlatStorageMultiWordTxBitsetAndMultiReqRxOffsets) {
   ASSERT_THAT(rx_post, IsOk());
   rx_post->reset();
 
-  std::shared_ptr<PostTracker::PostState> p;
-  Byte* dst = nullptr;
+  EXPECT_EQ(tracker
+                .AcquireRxChunk(
+                    peer_a_, MakeReadDataHeader(rx_h, kInvalidReqId, 0, 0, 32))
+                .state,
+            ChunkState::kInvalid);
   EXPECT_EQ(
-      tracker.AcquireRxChunk(
-          peer_a_, MakeReadDataHeader(rx_h, kInvalidReqId, 0, 0, 32), &p, &dst),
-      PostTracker::ChunkState::kInvalid);
-  EXPECT_EQ(
-      tracker.AcquireRxChunk(
-          peer_a_, MakeReadDataHeader(rx_h, ReqId(3), 0, 0, 32), &p, &dst),
-      PostTracker::ChunkState::kInvalid);
+      tracker
+          .AcquireRxChunk(peer_a_, MakeReadDataHeader(rx_h, ReqId(3), 0, 0, 32))
+          .state,
+      ChunkState::kInvalid);
 
   const DataHeader r2c0 = MakeReadDataHeader(rx_h, ReqId(2), 0, 0, 32);
-  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, r2c0, &p, &dst),
-            PostTracker::ChunkState::kEmpty);
-  EXPECT_EQ(dst, rx_buf2.data());
-  tracker.ReleaseRxChunk(r2c0, std::move(p), /*success=*/true);
+  auto acq = tracker.AcquireRxChunk(peer_a_, r2c0);
+  ASSERT_EQ(acq.state, ChunkState::kEmpty);
+  EXPECT_EQ(acq.dst, rx_buf2.data());
+  tracker.CompleteRxChunk(r2c0, std::move(acq.post));
   EXPECT_EQ(rx_status, Status::kInProgress);
 
   const DataHeader r1c0 = MakeReadDataHeader(rx_h, ReqId(1), 0, 0, kChunkSize);
-  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, r1c0, &p, &dst),
-            PostTracker::ChunkState::kEmpty);
-  EXPECT_EQ(dst, rx_buf1.data());
-  tracker.ReleaseRxChunk(r1c0, std::move(p), /*success=*/true);
+  acq = tracker.AcquireRxChunk(peer_a_, r1c0);
+  ASSERT_EQ(acq.state, ChunkState::kEmpty);
+  EXPECT_EQ(acq.dst, rx_buf1.data());
+  tracker.CompleteRxChunk(r1c0, std::move(acq.post));
   EXPECT_EQ(rx_status, Status::kInProgress);
 
   const DataHeader r1c1 = MakeReadDataHeader(rx_h, ReqId(1), 1, kChunkSize, 64);
-  ASSERT_EQ(tracker.AcquireRxChunk(peer_a_, r1c1, &p, &dst),
-            PostTracker::ChunkState::kEmpty);
-  EXPECT_EQ(dst, rx_buf1.data() + kChunkSize);
-  tracker.ReleaseRxChunk(r1c1, std::move(p), /*success=*/true);
+  acq = tracker.AcquireRxChunk(peer_a_, r1c1);
+  ASSERT_EQ(acq.state, ChunkState::kEmpty);
+  EXPECT_EQ(acq.dst, rx_buf1.data() + kChunkSize);
+  tracker.CompleteRxChunk(r1c1, std::move(acq.post));
   EXPECT_EQ(rx_status, Status::kSuccess);
 }
 

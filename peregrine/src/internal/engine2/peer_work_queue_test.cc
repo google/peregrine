@@ -14,6 +14,7 @@
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/post.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
@@ -131,7 +132,7 @@ TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
   }};
   auto resp_res = tracker.AddResponder(peer, h, read_infos, {}, 0);
   ASSERT_TRUE(resp_res.accepted && resp_res.read_reply.has_value());
-  std::shared_ptr<PostTracker::PostState> resp_state =
+  std::shared_ptr<ActivePost> resp_state =
       std::move(resp_res.read_reply->state);
 
   PeerWorkQueue queue;
@@ -148,7 +149,7 @@ TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
   auto c = queue.TryPull();
   ASSERT_TRUE(c.has_value());
   ASSERT_NE(c->post->state, nullptr);
-  EXPECT_FALSE(c->post->state->is_initiator);
+  EXPECT_FALSE(c->post->state->is_initiator());
   EXPECT_EQ(queue.TryPull(), std::nullopt);
 }
 

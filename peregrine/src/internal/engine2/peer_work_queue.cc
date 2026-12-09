@@ -59,7 +59,7 @@ void PeerWorkQueue::Purge(const Handle handle,
       if (entry.post->post.handle != handle) return false;
       if (is_initiator.has_value()) {
         const auto& state = entry.post->state;
-        if (state != nullptr && state->is_initiator != *is_initiator) {
+        if (state != nullptr && state->is_initiator() != *is_initiator) {
           return false;
         }
       }

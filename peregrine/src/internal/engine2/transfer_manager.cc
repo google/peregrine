@@ -27,6 +27,7 @@
 #include "peregrine/src/internal/channel/channel.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/assumptions.h"
 #include "peregrine/src/internal/engine2/channel_manager.h"
 #include "peregrine/src/internal/engine2/connection_planner.h"
@@ -169,7 +170,7 @@ TransferManager::~TransferManager() {
 
 void TransferManager::Submit(const PeerId& peer, Post post,
                              std::vector<RequestInfo> req_infos,
-                             std::shared_ptr<PostTracker::PostState> state) {
+                             std::shared_ptr<ActivePost> state) {
   DCHECK(state != nullptr);
   const bool control_only =
       !post.requests.empty() && post.requests[0].op == Op::kRead;
@@ -187,7 +188,7 @@ void TransferManager::Submit(const PeerId& peer, Post post,
       HeaderUtil::PostInfoFrameSize(queued->req_infos.size());
   if (ABSL_PREDICT_FALSE(!frame_size.has_value())) {
     if (const auto& s = queued->state; s != nullptr) {
-      tracker_.Fail(s->peer, s->handle, s->is_initiator);
+      tracker_.Fail(s->peer(), s->handle(), s->is_initiator());
     }
     return;
   }
@@ -197,7 +198,7 @@ void TransferManager::Submit(const PeerId& peer, Post post,
           queued->post.metadata, queued->req_infos,
           absl::MakeSpan(queued->post_info)))) {
     if (const auto& s = queued->state; s != nullptr) {
-      tracker_.Fail(s->peer, s->handle, s->is_initiator);
+      tracker_.Fail(s->peer(), s->handle(), s->is_initiator());
     }
     return;
   }
@@ -317,7 +318,7 @@ void TransferManager::onChannelReady(const PeerId& peer,
 void TransferManager::submitReadReply(PeerState& peer_state,
                                       PostTracker::ReadReply reply) {
   auto queued = std::make_shared<QueuedPost>();
-  queued->post.handle = reply.state->handle;
+  queued->post.handle = reply.state->handle();
   queued->post.requests = std::move(reply.reqs);
   queued->req_infos = std::move(reply.req_infos);
   queued->state = std::move(reply.state);
@@ -339,8 +340,8 @@ void TransferManager::failPosts(
     std::vector<std::shared_ptr<QueuedPost>> posts) {
   for (const std::shared_ptr<QueuedPost>& qp : posts) {
     if (qp != nullptr && qp->state != nullptr) {
-      const PostTracker::PostState& state = *qp->state;
-      tracker_.Fail(state.peer, state.handle, state.is_initiator);
+      const ActivePost& state = *qp->state;
+      tracker_.Fail(state.peer(), state.handle(), state.is_initiator());
     }
   }
 }

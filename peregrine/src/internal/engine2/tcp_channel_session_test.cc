@@ -23,6 +23,7 @@
 #include "peregrine/src/internal/chunk/chunk_tracker.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/post.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
@@ -159,7 +160,7 @@ class TcpChannelSessionTest : public ::testing::Test {
 
   std::shared_ptr<QueuedPost> RegisterAndMakePost(
       PostTracker& tracker, Byte* src, Byte* dst, size_t len,
-      PostTracker::OnDone on_complete = nullptr, TraceContext trace_ctx = {}) {
+      ActivePost::OnDone on_complete = nullptr, TraceContext trace_ctx = {}) {
     const uint32_t nchunks = static_cast<uint32_t>((len - 1) / kChunkSize + 1);
     std::vector<Request> reqs = {
         {.op = Op::kWrite, .laddr = src, .raddr = dst, .len = len}};
@@ -180,15 +181,15 @@ class TcpChannelSessionTest : public ::testing::Test {
     EXPECT_TRUE(state.ok());
     auto qp = std::make_shared<QueuedPost>();
     if (!state.ok()) return qp;
-    qp->post.handle = (*state)->handle;
+    qp->post.handle = (*state)->handle();
     qp->post.trace_ctx = trace_ctx;
     qp->post.requests = std::move(reqs);
     qp->req_infos = std::move(req_infos);
     qp->post_info.resize(
         HeaderUtil::PostInfoFrameSize(qp->req_infos.size()).value());
-    EXPECT_TRUE(HeaderUtil::SerializePostInfo(
-        qp->post.handle, local_peer, qp->post.metadata, qp->req_infos,
-        absl::MakeSpan(qp->post_info)));
+    EXPECT_TRUE(HeaderUtil::SerializePostInfo(qp->post.handle, local_peer,
+                                              qp->post.metadata, qp->req_infos,
+                                              absl::MakeSpan(qp->post_info)));
     qp->state = std::move(*state);
     return qp;
   }
@@ -511,11 +512,9 @@ TEST_F(TcpChannelSessionTest, TracedDuplicateChunkStampsDoneStatusInReAck) {
   dup.index = chunk_t(1);
   dup.byte_offset = kChunkSize;
   {
-    std::shared_ptr<PostTracker::PostState> post;
-    Byte* ptr = nullptr;
-    ASSERT_EQ(tracker_b_.AcquireRxChunk(peer_a_, dup, &post, &ptr),
-              PostTracker::ChunkState::kEmpty);
-    tracker_b_.ReleaseRxChunk(dup, std::move(post), /*success=*/true);
+    auto acq = tracker_b_.AcquireRxChunk(peer_a_, dup);
+    ASSERT_EQ(acq.state, ChunkState::kEmpty);
+    tracker_b_.CompleteRxChunk(dup, std::move(acq.post));
   }
 
   dup.trace.SetTraced();
@@ -757,19 +756,20 @@ TEST_F(TcpChannelSessionTest, ControlOnlyReadAndDataOnlyReplyCompleteRead) {
   TcpChannelSession session_a(std::make_unique<FakeStreamChannel>(pipe, true),
                               peer_b_, queue_a_, tracker_a_, metrics_a_,
                               tracer_a_, /*worker_id=*/0);
-  TcpChannelSession session_b(
-      std::make_unique<FakeStreamChannel>(pipe, false), peer_a_, queue_b,
-      tracker_b, metrics_b_, tracer_b_, /*worker_id=*/0,
-      [&](PostTracker::ReadReply reply) {
-        ASSERT_EQ(reply.reqs.size(), 1);
-        auto qp = std::make_shared<QueuedPost>();
-        qp->post.handle = reply.state->handle;
-        qp->post.requests = std::move(reply.reqs);
-        qp->req_infos = std::move(reply.req_infos);
-        // Leave `post_info` empty to exercise data-only TX.
-        qp->state = std::move(reply.state);
-        queue_b.Enqueue(std::move(qp));
-      });
+  TcpChannelSession session_b(std::make_unique<FakeStreamChannel>(pipe, false),
+                              peer_a_, queue_b, tracker_b, metrics_b_,
+                              tracer_b_, /*worker_id=*/0,
+                              [&](PostTracker::ReadReply reply) {
+                                ASSERT_EQ(reply.reqs.size(), 1);
+                                auto qp = std::make_shared<QueuedPost>();
+                                qp->post.handle = reply.state->handle();
+                                qp->post.requests = std::move(reply.reqs);
+                                qp->req_infos = std::move(reply.req_infos);
+                                // Leave `post_info` empty to exercise data-only
+                                // TX.
+                                qp->state = std::move(reply.state);
+                                queue_b.Enqueue(std::move(qp));
+                              });
 
   Status read_status = Status::kInProgress;
   std::vector<Request> read_reqs = {

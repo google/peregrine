@@ -54,10 +54,46 @@ cc_test(
 )
 
 cc_library(
+    name = "active_post",
+    srcs = ["active_post.cc"],
+    hdrs = ["active_post.h"],
+    deps = [
+        ":post",
+        "//peregrine/src/api:transport_types",
+        "//peregrine/src/internal/base:endpoint",
+        "//peregrine/src/internal/base:types",
+        "//peregrine/src/internal/chunk:header",
+        "//peregrine/src/internal/trace:trace_context",
+        "//peregrine/src/util:macro",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "active_post_test",
+    srcs = ["active_post_test.cc"],
+    deps = [
+        ":active_post",
+        ":post",
+        "//peregrine/src/api:transport_types",
+        "//peregrine/src/internal/base:endpoint",
+        "//peregrine/src/internal/base:types",
+        "//peregrine/src/internal/chunk:header",
+        "//peregrine/src/internal/trace:trace_context",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "post_tracker",
     srcs = ["post_tracker.cc"],
     hdrs = ["post_tracker.h"],
     deps = [
+        ":active_post",
         ":post",
         "//peregrine/src/api:transport_types",
         "//peregrine/src/internal/base:endpoint",
@@ -71,8 +107,6 @@ cc_library(
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/container:flat_hash_set",
-        "@abseil-cpp//absl/functional:any_invocable",
-        "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/synchronization",
@@ -84,6 +118,7 @@ cc_test(
     name = "post_tracker_test",
     srcs = ["post_tracker_test.cc"],
     deps = [
+        ":active_post",
         ":post",
         ":post_tracker",
         "//peregrine/src/api:transport_metrics",
@@ -110,6 +145,7 @@ cc_library(
     srcs = ["engine.cc"],
     hdrs = ["engine.h"],
     deps = [
+        ":active_post",
         ":assumptions",
         ":peer_discovery",
         ":poll_table",
@@ -174,6 +210,7 @@ cc_library(
     srcs = ["transfer_manager.cc"],
     hdrs = ["transfer_manager.h"],
     deps = [
+        ":active_post",
         ":assumptions",
         ":channel_manager",
         ":connection_planner",
@@ -239,6 +276,7 @@ cc_test(
     name = "worker_test",
     srcs = ["worker_test.cc"],
     deps = [
+        ":active_post",
         ":peer_work_queue",
         ":post",
         ":post_tracker",
@@ -269,6 +307,7 @@ cc_test(
     name = "transfer_manager_test",
     srcs = ["transfer_manager_test.cc"],
     deps = [
+        ":active_post",
         ":channel_manager",
         ":connection_planner",
         ":peer_discovery",
@@ -309,10 +348,9 @@ cc_library(
     srcs = ["peer_work_queue.cc"],
     hdrs = ["peer_work_queue.h"],
     deps = [
+        ":active_post",
         ":post",
-        ":post_tracker",
         "//peregrine/src/api:transport_types",
-        "//peregrine/src/internal/base:types",
         "//peregrine/src/internal/chunk:header",
         "//peregrine/src/internal/chunk:header_flatbuf",
         "//peregrine/src/util:macro",
@@ -327,6 +365,7 @@ cc_test(
     name = "peer_work_queue_test",
     srcs = ["peer_work_queue_test.cc"],
     deps = [
+        ":active_post",
         ":peer_work_queue",
         ":post",
         ":post_tracker",
@@ -501,6 +540,7 @@ cc_library(
     srcs = ["tcp_channel_session.cc"],
     hdrs = ["tcp_channel_session.h"],
     deps = [
+        ":active_post",
         ":assumptions",
         ":peer_work_queue",
         ":post",
@@ -529,6 +569,7 @@ cc_test(
     name = "tcp_channel_session_test",
     srcs = ["tcp_channel_session_test.cc"],
     deps = [
+        ":active_post",
         ":peer_work_queue",
         ":post",
         ":post_tracker",

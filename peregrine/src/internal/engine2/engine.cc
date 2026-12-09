@@ -23,6 +23,7 @@
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/chunk/header.h"
+#include "peregrine/src/internal/engine2/active_post.h"
 #include "peregrine/src/internal/engine2/assumptions.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
 #include "peregrine/src/internal/engine2/poll_table.h"
@@ -54,9 +55,9 @@ Handle GenNextHandle(std::atomic<Handle::ValueType>& next_handle) {
 }
 
 // Wraps `cb` to record callback completion when tracing is enabled.
-PostTracker::OnDone WrapCallback(TraceRecorder& tracer, const Handle handle,
-                                 const TraceContext& trace_ctx,
-                                 PostTracker::OnDone cb) {
+ActivePost::OnDone WrapCallback(TraceRecorder& tracer, const Handle handle,
+                                const TraceContext& trace_ctx,
+                                ActivePost::OnDone cb) {
   if (ABSL_PREDICT_TRUE(!trace_ctx.is_traced)) {
     return cb;
   }
@@ -186,7 +187,7 @@ absl::StatusOr<Handle> Engine::Enqueue(const PeerId& peer, Item item) {
   return handle;
 }
 
-absl::StatusOr<std::pair<Handle, std::shared_ptr<PostTracker::PostState>>>
+absl::StatusOr<std::pair<Handle, std::shared_ptr<ActivePost>>>
 Engine::registerPost(const PeerId& peer, Item& item,
                      const absl::Span<const RequestInfo> req_infos,
                      const uint64_t start_mono_us) {
@@ -198,12 +199,11 @@ Engine::registerPost(const PeerId& peer, Item& item,
         ABSL_PREDICT_FALSE(!poll_table_.Register(handle, item.trace_ctx))) {
       continue;
     }
-    absl::StatusOr<std::shared_ptr<PostTracker::PostState>> state =
-        tracker_.AddInitiator(handle, peer, item.requests, req_infos,
-                              /*on_complete=*/nullptr, start_mono_us,
-                              item.trace_ctx);
+    absl::StatusOr<std::shared_ptr<ActivePost>> state = tracker_.AddInitiator(
+        handle, peer, item.requests, req_infos,
+        /*on_complete=*/nullptr, start_mono_us, item.trace_ctx);
     if (ABSL_PREDICT_TRUE(state.ok())) {
-      // Attach completion callback while `state` keeps ~PostState() deferred.
+      // Attach completion callback while `state` keeps ~ActivePost() deferred.
       if (is_polled) {
         (*state)->SetOnDone([this, handle](const Status status) {
           poll_table_.Complete(handle, status);
