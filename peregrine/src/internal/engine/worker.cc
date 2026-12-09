@@ -115,7 +115,6 @@ void Worker::SendLoop() {
       const auto payload = chunk_entry.GenPayload();
       ok = Transfer::SendChunk(channel_.get(), chunk, payload);
       if (ok) {
-        metrics_.write.bytes.Add(payload.size());
         tracer_.RecordTxWriteDone(chunk, id_);
         if (channel_->Type().IsOneSidedChannel()) {
           // For one-sided RDMA channels, successful SendChunk completes the

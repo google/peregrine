@@ -205,6 +205,8 @@ class RequestTracker {
     bool failed = false;
     // True while a sender pins this entry against early finalization.
     bool pinned = false;
+    // True once completion metrics have been recorded.
+    bool completed = false;
 
     // Default constructor.
     PostTracker() = default;

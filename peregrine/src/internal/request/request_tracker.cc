@@ -261,8 +261,15 @@ void RequestTracker::Unpin(const Handle handle, const Endpoint& peer) {
     if (pt.failed) {
       status = Status::kFailure;
     } else if (isComplete(pt)) {
+      if (pt.completed) return;
+      pt.completed = true;
       status = Status::kSuccess;
       start_mono_us = pt.start_mono_us;
+      uint64_t total_bytes = 0;
+      for (const auto& [_, req] : pt.req_map) {
+        if (req != nullptr) total_bytes += req->total_len;
+      }
+      metrics_.write.bytes.Add(total_bytes);
     } else {
       return;
     }
@@ -348,7 +355,7 @@ void RequestTracker::Update(const Handle handle, const ReqId reqid,
     if ABSL_PREDICT_FALSE (it == trackers_.end()) return;
 
     PostTracker& pt = it->second;
-    if (ABSL_PREDICT_FALSE(pt.failed)) return;
+    if (ABSL_PREDICT_FALSE(pt.failed || pt.completed)) return;
     const auto req_it = pt.req_map.find(reqid);
     if ABSL_PREDICT_FALSE (req_it == pt.req_map.end() ||
                            req_it->second == nullptr) {
@@ -365,6 +372,13 @@ void RequestTracker::Update(const Handle handle, const ReqId reqid,
     tracer_.RecordAllRequestsDone(pt.trace_ctx, handle, reqid, index,
                                   worker_id);
     if (pt.pinned) return;
+    pt.completed = true;
+
+    uint64_t total_bytes = 0;
+    for (const auto& [_, req] : pt.req_map) {
+      if (req != nullptr) total_bytes += req->total_len;
+    }
+    metrics_.write.bytes.Add(total_bytes);
 
     start_mono_us = pt.start_mono_us;
     trace_ctx = pt.trace_ctx;

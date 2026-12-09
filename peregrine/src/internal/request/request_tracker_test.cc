@@ -1150,5 +1150,56 @@ TEST_F(RequestTrackerTest, FailFallsBackToInitiatorOnlyForMatchingPeer) {
   EXPECT_EQ(metrics_.read.errors.Value(), 0);
 }
 
+TEST_F(RequestTrackerTest, WriteBytesRecordedBeforeCompletionCallback) {
+  const Endpoint peer = Endpoint::Create("127.0.0.1:10001");
+  const RequestInfo reqs[] = {
+      {.reqid = kReqId,
+       .nchunks = 1,
+       .raddr = addr_t(0x1000),
+       .total_len = 64,
+       .op = Op::kWrite,
+       .recipe = {.type = RecipeType::kContiguous}},
+  };
+
+  uint64_t bytes_at_callback = 0;
+  ASSERT_TRUE(rt_.Add(
+      kHandle, util::MonoNowUs(),
+      [&](Status s) {
+        EXPECT_EQ(s, Status::kSuccess);
+        bytes_at_callback = metrics_.write.bytes.Value();
+      },
+      TraceContext{}));
+  ASSERT_TRUE(rt_.AddInitiatorReqs(kHandle, reqs, peer));
+
+  rt_.Update(kHandle, kReqId, chunk_t(0), /*worker_id=*/0);
+  EXPECT_EQ(bytes_at_callback, 64);
+
+  // Also verify the pinned completion path (Unpin).
+  const Handle pinned_handle(kHandle.value() + 1);
+  uint64_t bytes_at_unpin_callback = 0;
+  ASSERT_TRUE(rt_.Add(
+      pinned_handle, util::MonoNowUs(),
+      [&](Status s) {
+        EXPECT_EQ(s, Status::kSuccess);
+        bytes_at_unpin_callback = metrics_.write.bytes.Value();
+      },
+      TraceContext{}));
+  ASSERT_TRUE(rt_.AddInitiatorReqs(pinned_handle, reqs, peer));
+  rt_.Pin(pinned_handle);
+  rt_.Update(pinned_handle, kReqId, chunk_t(0), /*worker_id=*/0);
+  EXPECT_EQ(metrics_.write.bytes.Value(), 64);
+  rt_.Unpin(pinned_handle);
+  EXPECT_EQ(bytes_at_unpin_callback, 128);
+
+  // Duplicate ACKs on a polled handle must not double-count write bytes.
+  const Handle polled_handle(kHandle.value() + 2);
+  ASSERT_TRUE(rt_.Add(polled_handle, util::MonoNowUs(),
+                      /*on_complete=*/nullptr, TraceContext{}));
+  ASSERT_TRUE(rt_.AddInitiatorReqs(polled_handle, reqs, peer));
+  rt_.Update(polled_handle, kReqId, chunk_t(0), /*worker_id=*/0);
+  rt_.Update(polled_handle, kReqId, chunk_t(0), /*worker_id=*/0);
+  EXPECT_EQ(metrics_.write.bytes.Value(), 192);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::testing
