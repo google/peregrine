@@ -29,7 +29,7 @@ bazel_dep(name = "nanobind_bazel", version = "3.1.0.bcr.1")
 
 # Serialization
 bazel_dep(name = "flatbuffers", version = "25.12.19.bcr.1")
-bazel_dep(name = "protobuf", version = "36.2")
+bazel_dep(name = "protobuf", version = "37.0")
 
 # Testing/Benchmarking
 bazel_dep(name = "fuzztest", version = "20260629.0.bcr.1")
