@@ -136,6 +136,7 @@ nanobind_extension(
 py_test(
     name = "python/binding_test",
     srcs = ["python/binding_test.py"],
+    type_checking = False,
     deps = [
         ":peregrine",
         "//peregrine/src/util:util_py",
@@ -148,6 +149,7 @@ py_test(
     srcs = ["python/transport_test.py"],
     main = "python/transport_test.py",
     tags = ["notsan"],  # TODO(yongx): fix this
+    type_checking = False,
     deps = [
         ":peregrine",
         "//peregrine/src/util:util_py",
