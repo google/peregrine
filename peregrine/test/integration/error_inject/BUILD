@@ -13,6 +13,11 @@ cc_library(
 )
 
 cc_library(
+    name = "frame_util",
+    hdrs = ["frame_util.h"],
+)
+
+cc_library(
     name = "mid_chunk_disconnect",
     srcs = ["mid_chunk_disconnect.cc"],
     hdrs = ["mid_chunk_disconnect.h"],
@@ -22,6 +27,18 @@ cc_library(
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_library(
+    name = "send_disconnect",
+    srcs = ["send_disconnect.cc"],
+    hdrs = ["send_disconnect.h"],
+    deps = [
+        ":error_injector",
+        ":frame_util",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
     ],
 )
 

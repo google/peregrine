@@ -3,6 +3,7 @@
 
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 package(
     default_testonly = True,
@@ -148,5 +149,34 @@ cc_binary(
         ":runner",
         "@abseil-cpp//absl/flags:parse",
         "@abseil-cpp//absl/log:initialize",
+    ],
+)
+
+# Not run automatically: breaks live connections and is expected to fail until
+# the transport fails transfers on a disconnect.
+cc_test(
+    name = "fault_injection_test",
+    size = "medium",
+    srcs = ["fault_injection_test.cc"],
+    linkstatic = True,  # The syscall wrappers only apply to statically linked code.
+    tags = [
+        "manual",
+        "notap",
+    ],
+    deps = [
+        ":datapath-host",
+        ":metrics",
+        "//peregrine/src/api:transport_types",
+        "//peregrine/src/util",
+        "//peregrine/test/integration/error_inject:error_injector",
+        "//peregrine/test/integration/error_inject:frame_util",
+        "//peregrine/test/integration/error_inject:send_disconnect",
+        "//peregrine/test/integration/error_inject:syscall_wrap",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/types:span",
+        "@googletest//:gtest_main",
     ],
 )

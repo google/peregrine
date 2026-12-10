@@ -64,3 +64,13 @@ $ bazelisk run -c opt //peregrine/test/integration:main -- \
     --disconnect_on_chunk=0 \
     --disconnect_every_n_chunks=10
 ```
+
+### Fault Injection Test
+
+`fault_injection_test` runs a sender and a receiver over loopback, breaks a
+data connection while a frame is being sent, and checks that the
+transfer fails and that later transfers succeed.
+
+```bash
+$ bazelisk test -c opt //peregrine/test/integration:fault_injection_test
+```
