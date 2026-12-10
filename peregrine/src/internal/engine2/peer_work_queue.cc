@@ -1,5 +1,6 @@
 #include "peregrine/src/internal/engine2/peer_work_queue.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
