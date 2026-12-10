@@ -61,7 +61,7 @@ class PeerState final {
   // serving this peer or triggers cold-start peer setup if no channels, setups,
   // or connects are active. Drops posts that already reached a terminal state
   // without enqueuing or triggering setup.
-  void Enqueue(std::shared_ptr<QueuedPost> post) ABSL_LOCKS_EXCLUDED(mu_);
+  void Enqueue(std::shared_ptr<ActivePost> post) ABSL_LOCKS_EXCLUDED(mu_);
 
   // Finishes the in-flight setup phase and reserves outbound connects to start.
   // Returns false without starting connects if an active channel arrived during

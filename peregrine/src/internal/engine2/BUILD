@@ -344,10 +344,8 @@ cc_library(
     deps = [
         ":active_post",
         "//peregrine/src/api:transport_types",
-        "//peregrine/src/internal/chunk:header_flatbuf",
         "//peregrine/src/util:macro",
         "@abseil-cpp//absl/base:core_headers",
-        "@abseil-cpp//absl/container:inlined_vector",
         "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/types:span",

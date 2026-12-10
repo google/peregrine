@@ -125,9 +125,6 @@ class TransferManager final {
   void onConnectFailed(const PeerId& peer, int32_t local_rail_id,
                        int32_t remote_rail_id, absl::Status status);
 
-  // Enqueues a data-only reply for a remote read directly on the peer's state.
-  void submitReadReply(PeerState& peer_state, std::shared_ptr<ActivePost> post);
-
   // Picks the next worker for a local rail (round-robin), falling back to any
   // worker if that rail has none.
   Worker* pickWorker(int32_t local_rail_id);

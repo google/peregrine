@@ -38,7 +38,7 @@ class PeerStateTest : public ::testing::Test {
         [this](const PeerId& peer) { return FailActivePosts(peer); });
   }
 
-  std::shared_ptr<QueuedPost> MakePost(Handle handle,
+  std::shared_ptr<ActivePost> MakePost(Handle handle,
                                        std::vector<uint32_t> chunks_per_req,
                                        TraceContext trace_ctx = {}) {
     static Byte kDummyBuf = 0;
@@ -56,20 +56,20 @@ class PeerStateTest : public ::testing::Test {
       });
       bufs.push_back(&kDummyBuf);
     }
-    auto qp = std::make_shared<QueuedPost>();
-    qp->state = ActivePost::CreateTx(ActivePost::Info{.handle = handle,
-                                                      .op = Op::kWrite,
-                                                      .is_initiator = true,
-                                                      .trace_ctx = trace_ctx},
-                                     infos, bufs, [this, handle](Status s) {
-                                       if (s == Status::kFailure)
-                                         failed_handles_.push_back(handle);
-                                     });
-    active_posts_.push_back(qp->state);
-    return qp;
+    std::shared_ptr<ActivePost> post =
+        ActivePost::CreateTx(ActivePost::Info{.handle = handle,
+                                              .op = Op::kWrite,
+                                              .is_initiator = true,
+                                              .trace_ctx = trace_ctx},
+                             infos, bufs, [this, handle](Status s) {
+                               if (s == Status::kFailure)
+                                 failed_handles_.push_back(handle);
+                             });
+    active_posts_.push_back(post);
+    return post;
   }
 
-  bool EnqueuePost(PeerState& state, std::shared_ptr<QueuedPost> post) {
+  bool EnqueuePost(PeerState& state, std::shared_ptr<ActivePost> post) {
     const int before = setup_triggers_;
     state.Enqueue(std::move(post));
     return setup_triggers_ > before;
@@ -262,7 +262,7 @@ TEST_F(PeerStateTest, ChannelCloseFailsAlreadySentUnackedPostsAndQueuedPosts) {
   {
     std::optional<ChunkClaim> claim = state.work_queue().TryPull();
     ASSERT_TRUE(claim.has_value());
-    EXPECT_EQ(claim->post->state->handle(), Handle(1));
+    EXPECT_EQ(claim->post->handle(), Handle(1));
   }
   EXPECT_THAT(TakeFailedHandles(), IsEmpty());
 
@@ -275,7 +275,7 @@ TEST_F(PeerStateTest, ChannelCloseFailsAlreadySentUnackedPostsAndQueuedPosts) {
 
 TEST_F(PeerStateTest, EnqueueDropsAlreadyFailedPostWithoutTriggeringSetup) {
   PeerState state = MakePeerState();
-  std::shared_ptr<QueuedPost> post = MakePost(Handle(1), {1});
+  std::shared_ptr<ActivePost> post = MakePost(Handle(1), {1});
 
   // Simulate a concurrent peer disconnect failing the post between
   // registration and enqueue.

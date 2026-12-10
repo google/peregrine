@@ -142,7 +142,7 @@ class TcpChannelSession final {
 
     // Keeps caller's payload buffer and pre-serialized post info alive while
     // the transmit cursor points into them.
-    std::shared_ptr<const QueuedPost> post;
+    std::shared_ptr<const ActivePost> post;
     // Inline storage for the active data chunk header (avoids heap allocation).
     std::array<Byte, HeaderUtil::kSize> header = {};
     std::optional<IoVecCursor> cursor;
@@ -198,10 +198,10 @@ class TcpChannelSession final {
 
   // Stages a standalone `PostInfo` frame with no data payload (used for
   // `Op::kRead`).
-  void prepareStandalonePostInfoTx(const ChunkClaim& claim);
+  void prepareStandalonePostInfoTx(ChunkClaim claim);
 
   // Stages a `Data` chunk frame for `claim`, optionally prepending `PostInfo`.
-  void prepareChunkTx(const ChunkClaim& claim, bool include_post_info);
+  void prepareChunkTx(ChunkClaim claim, bool include_post_info);
 
   // Runs one `Discard` (in `Draining`) or `Read` (in all other RX phases) for
   // the active phase, writing bytes left in the phase to `remaining`.

@@ -27,16 +27,16 @@ PeerState::PeerState(const PeerId peer, OnNeedSetupFn on_need_setup,
       on_need_setup_(std::move(on_need_setup)),
       on_peer_dead_(std::move(on_peer_dead)) {}
 
-void PeerState::Enqueue(std::shared_ptr<QueuedPost> post) {
-  const Handle handle = post->state->handle();
-  const TraceContext trace_ctx = post->state->trace_ctx();
+void PeerState::Enqueue(std::shared_ptr<ActivePost> post) {
+  const Handle handle = post->handle();
+  const TraceContext trace_ctx = post->trace_ctx();
   absl::InlinedVector<Worker*, 16> to_wake;
   bool need_setup = false;
   {
     absl::MutexLock lock(mu_);
     // Skip posts that were already failed by a concurrent peer disconnect
     // between registration and enqueue; `post` drops after `mu_` releases.
-    if (ABSL_PREDICT_FALSE(!post->state->IsInProgress())) return;
+    if (ABSL_PREDICT_FALSE(!post->IsInProgress())) return;
     work_queue_.Enqueue(std::move(post));
     for (const WorkerEntry& entry : workers_) {
       to_wake.push_back(entry.worker);

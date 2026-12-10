@@ -24,7 +24,7 @@
 namespace peregrine::internal::engine2 {
 namespace {
 
-std::shared_ptr<QueuedPost> MakePost(Handle handle,
+std::shared_ptr<ActivePost> MakePost(Handle handle,
                                      std::vector<uint32_t> chunks_per_req,
                                      bool is_rx = false) {
   static Byte kDummyBuf = 0;
@@ -47,11 +47,11 @@ std::shared_ptr<QueuedPost> MakePost(Handle handle,
       .op = is_rx ? Op::kRead : Op::kWrite,
       .is_initiator = true,
   };
-  auto qp = std::make_shared<QueuedPost>();
-  qp->state = is_rx ? ActivePost::CreateRx(info, infos, bufs)
-                    : ActivePost::CreateTx(info, infos, bufs);
-  if (is_rx) qp->post_info.push_back(0x01);
-  return qp;
+  std::shared_ptr<ActivePost> post =
+      is_rx ? ActivePost::CreateRx(info, infos, bufs)
+            : ActivePost::CreateTx(info, infos, bufs);
+  if (is_rx) post->SetPostInfo(std::vector<Byte>{0x01});
+  return post;
 }
 
 TEST(PeerWorkQueueTest, TryPullSlicesPostsInOrder) {
@@ -61,25 +61,25 @@ TEST(PeerWorkQueueTest, TryPullSlicesPostsInOrder) {
 
   auto c0 = queue.TryPull();
   ASSERT_TRUE(c0.has_value());
-  EXPECT_EQ(c0->post->state->handle(), Handle(1));
+  EXPECT_EQ(c0->post->handle(), Handle(1));
   EXPECT_EQ(c0->request_index, 0);
   EXPECT_EQ(c0->chunk_index, 0);
 
   auto c1 = queue.TryPull();
   ASSERT_TRUE(c1.has_value());
-  EXPECT_EQ(c1->post->state->handle(), Handle(1));
+  EXPECT_EQ(c1->post->handle(), Handle(1));
   EXPECT_EQ(c1->request_index, 0);
   EXPECT_EQ(c1->chunk_index, 1);
 
   auto c2 = queue.TryPull();
   ASSERT_TRUE(c2.has_value());
-  EXPECT_EQ(c2->post->state->handle(), Handle(1));
+  EXPECT_EQ(c2->post->handle(), Handle(1));
   EXPECT_EQ(c2->request_index, 1);
   EXPECT_EQ(c2->chunk_index, 0);
 
   auto c3 = queue.TryPull();
   ASSERT_TRUE(c3.has_value());
-  EXPECT_EQ(c3->post->state->handle(), Handle(2));
+  EXPECT_EQ(c3->post->handle(), Handle(2));
   EXPECT_EQ(c3->request_index, 0);
   EXPECT_EQ(c3->chunk_index, 0);
 
@@ -94,7 +94,7 @@ TEST(PeerWorkQueueTest, PurgeDropsMatchingHandle) {
 
   auto c = queue.TryPull();
   ASSERT_TRUE(c.has_value());
-  EXPECT_EQ(c->post->state->handle(), Handle(2));
+  EXPECT_EQ(c->post->handle(), Handle(2));
   EXPECT_EQ(queue.TryPull(), std::nullopt);
 }
 
@@ -146,20 +146,16 @@ TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
   ASSERT_TRUE(resp_state.ok());
 
   PeerWorkQueue queue;
-  auto init_qp = std::make_shared<QueuedPost>();
-  init_qp->state = *init_state;
-  auto resp_qp = std::make_shared<QueuedPost>();
-  resp_qp->state = *resp_state;
-  queue.Enqueue(std::move(init_qp));
-  queue.Enqueue(std::move(resp_qp));
+  queue.Enqueue(std::move(*init_state));
+  queue.Enqueue(std::move(*resp_state));
 
   // Purging the initiator post must leave the responder post with the same
   // handle intact.
   queue.Purge(h, /*is_initiator=*/true);
   auto c = queue.TryPull();
   ASSERT_TRUE(c.has_value());
-  ASSERT_NE(c->post->state, nullptr);
-  EXPECT_FALSE(c->post->state->is_initiator());
+  ASSERT_NE(c->post, nullptr);
+  EXPECT_FALSE(c->post->is_initiator());
   EXPECT_EQ(queue.TryPull(), std::nullopt);
 }
 
@@ -169,8 +165,8 @@ TEST(PeerWorkQueueTest, ControlOnlyPostYieldsSingleClaim) {
 
   auto c = queue.TryPull();
   ASSERT_TRUE(c.has_value());
-  EXPECT_TRUE(c->post->state->is_rx());
-  EXPECT_EQ(c->post->state->handle(), Handle(7));
+  EXPECT_TRUE(c->post->is_rx());
+  EXPECT_EQ(c->post->handle(), Handle(7));
   EXPECT_EQ(queue.TryPull(), std::nullopt);
 }
 

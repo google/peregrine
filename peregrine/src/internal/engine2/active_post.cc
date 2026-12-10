@@ -86,6 +86,11 @@ ActivePost::~ActivePost() {
   }
 }
 
+void ActivePost::SetPostInfo(std::vector<Byte> post_info) {
+  DCHECK(post_info_.empty());
+  post_info_ = std::move(post_info);
+}
+
 void ActivePost::SetOnDone(OnDone cb) {
   absl::MutexLock lock(mu_);
   on_done_ = std::move(cb);

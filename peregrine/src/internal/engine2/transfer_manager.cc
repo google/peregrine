@@ -156,37 +156,31 @@ TransferManager::~TransferManager() {
   workers_.clear();
 }
 
-void TransferManager::Submit(std::shared_ptr<ActivePost> state,
+void TransferManager::Submit(std::shared_ptr<ActivePost> post,
                              const Metadata& metadata,
                              const absl::Span<const RequestInfo> req_infos) {
-  if (ABSL_PREDICT_FALSE(state == nullptr)) return;
+  if (ABSL_PREDICT_FALSE(post == nullptr)) return;
 
-  // 1. Store `state` on `queued` so dropping `queued` on early error releases
-  // the TX reference outside locks.
-  const PeerId peer = state->peer();
-  const Handle handle = state->handle();
-  auto queued = std::make_shared<QueuedPost>();
-  queued->state = std::move(state);
-
-  // 2. Serialize the post header.
+  // 1. Serialize the post header before enqueueing on the peer.
+  const PeerId peer = post->peer();
+  const Handle handle = post->handle();
   const std::optional<size_t> frame_size =
       HeaderUtil::PostInfoFrameSize(req_infos.size());
   if (ABSL_PREDICT_FALSE(!frame_size.has_value())) {
-    const ActivePost& s = *queued->state;
-    tracker_.Fail(s.peer(), s.handle(), s.is_initiator());
+    tracker_.Fail(peer, handle, post->is_initiator());
     return;
   }
-  queued->post_info.resize(*frame_size);
+  std::vector<Byte> post_info(*frame_size);
   if (ABSL_PREDICT_FALSE(!HeaderUtil::SerializePostInfo(
           handle, self_.control_plane_listener, metadata, req_infos,
-          absl::MakeSpan(queued->post_info)))) {
-    const ActivePost& s = *queued->state;
-    tracker_.Fail(s.peer(), s.handle(), s.is_initiator());
+          absl::MakeSpan(post_info)))) {
+    tracker_.Fail(peer, handle, post->is_initiator());
     return;
   }
+  post->SetPostInfo(std::move(post_info));
 
-  // 3. Enqueue on the peer (wakes active workers or schedules cold setup).
-  getOrCreatePeer(peer).Enqueue(std::move(queued));
+  // 2. Enqueue on the peer (wakes active workers or schedules cold setup).
+  getOrCreatePeer(peer).Enqueue(std::move(post));
 }
 
 void TransferManager::Cancel(const PeerId& peer, const Handle handle,
@@ -307,19 +301,12 @@ void TransferManager::onChannelReady(const PeerId& peer,
   }
   auto session = std::make_unique<TcpChannelSession>(
       std::move(ch), peer, peer_state.work_queue(), tracker_, metrics_, tracer_,
-      worker->id(), [this, &peer_state](std::shared_ptr<ActivePost> post) {
-        submitReadReply(peer_state, std::move(post));
+      worker->id(), [&peer_state](std::shared_ptr<ActivePost> post) {
+        peer_state.Enqueue(std::move(post));
       });
   worker->AddChannel(std::move(session), [&peer_state, worker]() {
     peer_state.OnChannelClosed(worker);
   });
-}
-
-void TransferManager::submitReadReply(PeerState& peer_state,
-                                      std::shared_ptr<ActivePost> post) {
-  auto queued = std::make_shared<QueuedPost>();
-  queued->state = std::move(post);
-  peer_state.Enqueue(std::move(queued));
 }
 
 void TransferManager::onConnectFailed(const PeerId& peer,

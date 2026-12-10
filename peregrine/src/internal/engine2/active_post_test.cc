@@ -268,5 +268,24 @@ TEST(ActivePostTest, RejectsInvalidCreationAndRoleMismatches) {
   tx->AbortRx(chunk);
 }
 
+TEST(ActivePostTest, SetPostInfoStoresWireBytes) {
+  std::vector<Byte> buf(64, 0);
+  const std::vector<RequestInfo> one_req = {
+      MakeReqInfo(ReqId(1), Op::kWrite, buf.size(), 1)};
+  const std::vector<Byte*> one_buf = {buf.data()};
+
+  auto post = ActivePost::CreateTx(ActivePost::Info{.handle = Handle(10)},
+                                   one_req, one_buf);
+  ASSERT_NE(post, nullptr);
+  EXPECT_TRUE(post->post_info().empty());
+
+  const std::vector<Byte> expected = {0x01, 0x02, 0x03, 0x04};
+  post->SetPostInfo(expected);
+  EXPECT_EQ(post->post_info().size(), expected.size());
+  EXPECT_EQ(
+      std::vector<Byte>(post->post_info().begin(), post->post_info().end()),
+      expected);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::engine2

@@ -16,10 +16,9 @@
 
 namespace peregrine::internal::engine2 {
 
-void PeerWorkQueue::Enqueue(std::shared_ptr<QueuedPost> post) {
+void PeerWorkQueue::Enqueue(std::shared_ptr<ActivePost> post) {
   DCHECK(post != nullptr);
-  DCHECK(post->state != nullptr);
-  DCHECK(!post->state->is_rx() || !post->post_info.empty());
+  DCHECK(!post->is_rx() || !post->post_info().empty());
 
   absl::MutexLock lock(mu_);
   queue_.push_back(Entry{.post = std::move(post)});
@@ -29,24 +28,26 @@ std::optional<ChunkClaim> PeerWorkQueue::TryPull() {
   absl::MutexLock lock(mu_);
   if (queue_.empty()) return std::nullopt;
   Entry& front = queue_.front();
-  if (ABSL_PREDICT_FALSE(front.post->state->is_rx())) {
+  if (ABSL_PREDICT_FALSE(front.post->is_rx())) {
     ChunkClaim claim = {.post = std::move(front.post)};
     queue_.pop_front();
     return claim;
   }
-  const absl::Span<const ActivePost::Req> reqs = front.post->state->reqs();
-  const uint32_t nchunks = reqs[front.next_request].nchunks;
+  const absl::Span<const ActivePost::Req> reqs = front.post->reqs();
+  const size_t req_idx = front.next_request;
+  const uint32_t chunk_idx = front.next_chunk++;
+  const bool done_req = front.next_chunk >= reqs[req_idx].nchunks;
+  const bool last_chunk = done_req && (req_idx + 1 >= reqs.size());
   ChunkClaim claim = {
-      .post = front.post,
-      .request_index = front.next_request,
-      .chunk_index = front.next_chunk++,
+      .post = last_chunk ? std::move(front.post) : front.post,
+      .request_index = req_idx,
+      .chunk_index = chunk_idx,
   };
-  if (front.next_chunk >= nchunks) {
+  if (last_chunk) {
+    queue_.pop_front();
+  } else if (done_req) {
     ++front.next_request;
     front.next_chunk = 0;
-    if (front.next_request >= reqs.size()) {
-      queue_.pop_front();
-    }
   }
   return claim;
 }
@@ -55,13 +56,13 @@ void PeerWorkQueue::Purge(const Handle handle,
                           const std::optional<bool> is_initiator) {
   // Drop removed posts after releasing `mu_` so deferred completion callbacks
   // never run under the queue lock.
-  std::vector<std::shared_ptr<QueuedPost>> removed;
+  std::vector<std::shared_ptr<ActivePost>> removed;
   {
     absl::MutexLock lock(mu_);
     std::erase_if(queue_, [handle, is_initiator, &removed](Entry& entry) {
-      const ActivePost& state = *entry.post->state;
-      if (state.handle() != handle) return false;
-      if (is_initiator.has_value() && state.is_initiator() != *is_initiator) {
+      const ActivePost& post = *entry.post;
+      if (post.handle() != handle) return false;
+      if (is_initiator.has_value() && post.is_initiator() != *is_initiator) {
         return false;
       }
       removed.push_back(std::move(entry.post));
@@ -74,10 +75,8 @@ std::vector<std::shared_ptr<ActivePost>> PeerWorkQueue::Drain() {
   absl::MutexLock lock(mu_);
   std::vector<std::shared_ptr<ActivePost>> posts;
   posts.reserve(queue_.size());
-  for (const Entry& entry : queue_) {
-    // Pin each ActivePost before clearing `queue_` so dropping `QueuedPost`
-    // under the lock never runs `~ActivePost()` completion callbacks.
-    posts.push_back(entry.post->state);
+  for (Entry& entry : queue_) {
+    posts.push_back(std::move(entry.post));
   }
   queue_.clear();
   return posts;

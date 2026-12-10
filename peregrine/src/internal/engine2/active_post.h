@@ -73,7 +73,6 @@ class ActivePost final {
     bool post_done = false;  // True if this ACK completed the entire post.
   };
 
- public:
   // Creates a receiving post with one destination buffer per request. Returns
   // nullptr if request descriptors or buffers are invalid.
   static std::shared_ptr<ActivePost> CreateRx(
@@ -100,6 +99,12 @@ class ActivePost final {
   uint64_t start_mono_us() const { return info_.start_mono_us; }
   const TraceContext& trace_ctx() const { return info_.trace_ctx; }
   absl::Span<const Req> reqs() const { return reqs_; }
+  absl::Span<const Byte> post_info() const { return post_info_; }
+
+  // Attaches the pre-serialized PostInfo wire frame shared read-only across
+  // channels. Must be called at most once before the post is enqueued for
+  // transmission.
+  void SetPostInfo(std::vector<Byte> post_info);
 
   // Sets the completion callback invoked once when the post is destroyed after
   // reaching a terminal state.
@@ -133,7 +138,6 @@ class ActivePost final {
  private:
   static constexpr uint32_t kBitsPerWord = 64;
 
- private:
   ActivePost(Info info, std::vector<Req> reqs, bool is_rx, OnDone on_done);
 
   static std::optional<std::vector<Req>> buildReqs(
@@ -142,10 +146,15 @@ class ActivePost final {
   const Req* findReq(ReqId reqid) const;
   std::optional<uint32_t> chunkIndex(const DataHeader& chunk) const;
 
- private:
   const Info info_;
   const bool is_rx_;
+  // TODO: Consider absl::InlinedVector for reqs_ / post_info_ / chunk state
+  // arrays if profiling shows per-post heap allocations matter for bounded
+  // request counts.
   const std::vector<Req> reqs_;  // Dense 1-based requests stored at reqid - 1.
+  // Pre-serialized PostInfo frame set once before enqueueing for TX; empty for
+  // data-only responder replies and incoming responder writes.
+  std::vector<Byte> post_info_;
 
   mutable absl::Mutex mu_;
   // Per-chunk receive state for incoming posts.

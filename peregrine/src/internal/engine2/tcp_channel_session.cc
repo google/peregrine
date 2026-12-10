@@ -173,11 +173,10 @@ void TcpChannelSession::abortInFlight() {
   // Fail any in-flight outgoing post and purge remaining queued chunks before
   // dropping our reference so completion fires once every worker drops it.
   if (tx_.post != nullptr) {
-    std::shared_ptr<const QueuedPost> post = std::move(tx_.post);
+    std::shared_ptr<const ActivePost> post = std::move(tx_.post);
     tx_.ResetFrame();
-    const ActivePost& state = *post->state;
-    tracker_.Fail(state.peer(), state.handle(), state.is_initiator());
-    work_queue_.Purge(state.handle(), state.is_initiator());
+    tracker_.Fail(post->peer(), post->handle(), post->is_initiator());
+    work_queue_.Purge(post->handle(), post->is_initiator());
   }
 }
 
@@ -193,63 +192,63 @@ bool TcpChannelSession::prepareNextTx() {
   std::optional<ChunkClaim> claim = work_queue_.TryPull();
   if (!claim.has_value()) return false;
 
-  if (ABSL_PREDICT_FALSE(claim->post->state->is_rx())) {
-    prepareStandalonePostInfoTx(*claim);
+  if (ABSL_PREDICT_FALSE(claim->post->is_rx())) {
+    prepareStandalonePostInfoTx(std::move(*claim));
     return true;
   }
   // Prepend the post header once per channel unless this is a data-only reply
   // whose handle is already registered on the peer.
-  const Handle handle = claim->post->state->handle();
+  const Handle handle = claim->post->handle();
   const bool need_post_info =
-      !claim->post->post_info.empty() && handle != tx_.last_post_info_handle;
+      !claim->post->post_info().empty() && handle != tx_.last_post_info_handle;
   if (need_post_info) tx_.last_post_info_handle = handle;
-  prepareChunkTx(*claim, need_post_info);
+  prepareChunkTx(std::move(*claim), need_post_info);
   return true;
 }
 
-void TcpChannelSession::prepareStandalonePostInfoTx(const ChunkClaim& claim) {
-  const QueuedPost& post = *claim.post;
-  DCHECK(!post.post_info.empty());
-  tx_.post = claim.post;
+void TcpChannelSession::prepareStandalonePostInfoTx(ChunkClaim claim) {
+  tx_.post = std::move(claim.post);
+  const absl::Span<const Byte> post_info = tx_.post->post_info();
+  DCHECK(!post_info.empty());
   tx_.payload_len = 0;
   const std::array<IoVec, 1> iovs = {
-      IoVec{const_cast<Byte*>(post.post_info.data()), post.post_info.size()},
+      IoVec{const_cast<Byte*>(post_info.data()), post_info.size()},
   };
   tx_.cursor.emplace(iovs);
 }
 
-void TcpChannelSession::prepareChunkTx(const ChunkClaim& claim,
+void TcpChannelSession::prepareChunkTx(ChunkClaim claim,
                                        const bool include_post_info) {
-  const QueuedPost& post = *claim.post;
-  const ActivePost& state = *post.state;
-  const ActivePost::Req& req = state.reqs()[claim.request_index];
+  tx_.post = std::move(claim.post);
+  const ActivePost& post = *tx_.post;
+  const ActivePost::Req& req = post.reqs()[claim.request_index];
   const uint64_t offset = uint64_t{claim.chunk_index} * kChunkSize;
   DCHECK_LT(offset, req.total_len);
   const size_t len = std::min<uint64_t>(kChunkSize, req.total_len - offset);
 
   // Serialize the DataHeader and pin `post` so `req.buf` stays alive.
   DataHeader chunk = {};
-  chunk.opcode = state.op() == Op::kRead ? Opcode::kReadData : Opcode::kData;
-  chunk.handle = state.handle();
+  chunk.opcode = post.op() == Op::kRead ? Opcode::kReadData : Opcode::kData;
+  chunk.handle = post.handle();
   chunk.len = static_cast<uint32_t>(len);
   chunk.reqid = ReqId(static_cast<ReqId::ValueType>(claim.request_index + 1));
   chunk.index = chunk_t(claim.chunk_index);
   chunk.byte_offset = offset;
   chunk.raddr = addr_t(0);
-  if (ABSL_PREDICT_FALSE(state.trace_ctx().is_traced)) {
+  if (ABSL_PREDICT_FALSE(post.trace_ctx().is_traced)) {
     chunk.trace.SetTraced();
     tracer_.RecordWorkerDequeued(chunk, traceTxWorkerId());
     tx_.traced_chunk = chunk;
   }
   HeaderUtil::Serialize(chunk, tx_.header);
-  tx_.post = claim.post;
   tx_.payload_len = len;
 
   // Coalesce [PostInfo, DataHeader, payload] into one writev on a new post.
   if (include_post_info) {
-    DCHECK(!post.post_info.empty());
+    const absl::Span<const Byte> post_info = post.post_info();
+    DCHECK(!post_info.empty());
     const std::array<IoVec, 3> iovs = {
-        IoVec{const_cast<Byte*>(post.post_info.data()), post.post_info.size()},
+        IoVec{const_cast<Byte*>(post_info.data()), post_info.size()},
         IoVec{tx_.header.data(), tx_.header.size()},
         IoVec{req.buf + offset, len},
     };

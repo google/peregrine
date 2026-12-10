@@ -173,13 +173,13 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
       /*start_mono_us=*/0, TraceContext{});
   ASSERT_TRUE(state1.ok());
 
-  auto qp = std::make_shared<QueuedPost>();
-  qp->post_info.resize(HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
+  std::vector<Byte> post_info(
+      HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
       (*state1)->handle(), host_a.control_plane_listener, Metadata{}, req_infos,
-      absl::MakeSpan(qp->post_info)));
-  qp->state = std::move(*state1);
-  queue_a.Enqueue(std::move(qp));
+      absl::MakeSpan(post_info)));
+  (*state1)->SetPostInfo(std::move(post_info));
+  queue_a.Enqueue(std::move(*state1));
   worker_a.Wake(host_b.control_plane_listener);
 
   ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));
@@ -217,14 +217,13 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
       /*start_mono_us=*/0, TraceContext{});
   ASSERT_TRUE(state2.ok());
 
-  auto qp2 = std::make_shared<QueuedPost>();
-  qp2->post_info.resize(
+  std::vector<Byte> post_info2(
       HeaderUtil::PostInfoFrameSize(req_infos2.size()).value());
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
       (*state2)->handle(), host_a.control_plane_listener, Metadata{},
-      req_infos2, absl::MakeSpan(qp2->post_info)));
-  qp2->state = std::move(*state2);
-  queue_a.Enqueue(std::move(qp2));
+      req_infos2, absl::MakeSpan(post_info2)));
+  (*state2)->SetPostInfo(std::move(post_info2));
+  queue_a.Enqueue(std::move(*state2));
   worker_a.Wake(host_b.control_plane_listener);
 
   ASSERT_TRUE(done2.WaitForNotificationWithTimeout(absl::Seconds(10)));
@@ -315,13 +314,13 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpuSet) {
       /*start_mono_us=*/0, TraceContext{});
   ASSERT_TRUE(state.ok());
 
-  auto qp = std::make_shared<QueuedPost>();
-  qp->post_info.resize(HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
+  std::vector<Byte> post_info(
+      HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
   ASSERT_TRUE(HeaderUtil::SerializePostInfo(
       (*state)->handle(), host_a.control_plane_listener, Metadata{}, req_infos,
-      absl::MakeSpan(qp->post_info)));
-  qp->state = std::move(*state);
-  queue_a.Enqueue(std::move(qp));
+      absl::MakeSpan(post_info)));
+  (*state)->SetPostInfo(std::move(post_info));
+  queue_a.Enqueue(std::move(*state));
   worker_a.Wake(host_b.control_plane_listener);
 
   ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));

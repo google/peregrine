@@ -158,7 +158,7 @@ class TcpChannelSessionTest : public ::testing::Test {
               return resolve_dst_b_;
             }) {}
 
-  std::shared_ptr<QueuedPost> RegisterAndMakePost(
+  std::shared_ptr<ActivePost> RegisterAndMakePost(
       PostTracker& tracker, Byte* src, Byte* dst, size_t len,
       ActivePost::OnDone on_complete = nullptr, TraceContext trace_ctx = {}) {
     const uint32_t nchunks = static_cast<uint32_t>((len - 1) / kChunkSize + 1);
@@ -179,15 +179,14 @@ class TcpChannelSessionTest : public ::testing::Test {
                                       std::move(on_complete),
                                       /*start_mono_us=*/0, trace_ctx);
     EXPECT_TRUE(state.ok());
-    auto qp = std::make_shared<QueuedPost>();
-    if (!state.ok()) return qp;
-    qp->post_info.resize(
+    if (!state.ok()) return nullptr;
+    std::vector<Byte> post_info(
         HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
     EXPECT_TRUE(HeaderUtil::SerializePostInfo((*state)->handle(), local_peer,
                                               Metadata{}, req_infos,
-                                              absl::MakeSpan(qp->post_info)));
-    qp->state = std::move(*state);
-    return qp;
+                                              absl::MakeSpan(post_info)));
+    (*state)->SetPostInfo(std::move(post_info));
+    return std::move(*state);
   }
 
   uint32_t next_handle_ = 1;
@@ -221,10 +220,10 @@ TEST_F(TcpChannelSessionTest, MultiChunkWriteTransfersDataAndEvictsIncoming) {
   resolve_dst_b_ = absl::MakeSpan(dst);
 
   Status done_status = Status::kInProgress;
-  auto qp = RegisterAndMakePost(tracker_a_, src.data(), dst.data(), len,
-                                [&](Status s) { done_status = s; });
-  const Handle handle = qp->state->handle();
-  queue_a_.Enqueue(std::move(qp));
+  auto post = RegisterAndMakePost(tracker_a_, src.data(), dst.data(), len,
+                                  [&](Status s) { done_status = s; });
+  const Handle handle = post->handle();
+  queue_a_.Enqueue(std::move(post));
 
   Pump(sender, receiver, *pipe);
 
@@ -443,11 +442,11 @@ TEST_F(TcpChannelSessionTest, TracedChunkRecordsTxRxAndAckStages) {
   std::vector<Byte> dst(src.size(), 0);
   resolve_dst_b_ = absl::MakeSpan(dst);
   Status done_status = Status::kInProgress;
-  auto qp = RegisterAndMakePost(
+  auto post = RegisterAndMakePost(
       tracker_a_, src.data(), dst.data(), src.size(),
       [&](Status s) { done_status = s; }, TraceContext(/*is_traced=*/true));
-  const Handle handle = qp->state->handle();
-  queue_a_.Enqueue(std::move(qp));
+  const Handle handle = post->handle();
+  queue_a_.Enqueue(std::move(post));
 
   Pump(sender, receiver, *pipe);
   EXPECT_EQ(done_status, Status::kSuccess);
@@ -757,11 +756,9 @@ TEST_F(TcpChannelSessionTest, ControlOnlyReadAndDataOnlyReplyCompleteRead) {
                               tracer_b_, /*worker_id=*/0,
                               [&](std::shared_ptr<ActivePost> post) {
                                 ASSERT_EQ(post->reqs().size(), 1);
-                                auto qp = std::make_shared<QueuedPost>();
                                 // Leave `post_info` empty to exercise data-only
                                 // TX.
-                                qp->state = std::move(post);
-                                queue_b.Enqueue(std::move(qp));
+                                queue_b.Enqueue(std::move(post));
                               });
 
   Status read_status = Status::kInProgress;
@@ -781,14 +778,12 @@ TEST_F(TcpChannelSessionTest, ControlOnlyReadAndDataOnlyReplyCompleteRead) {
       /*start_mono_us=*/1, TraceContext{});
   ASSERT_TRUE(state.ok());
 
-  auto read_post = std::make_shared<QueuedPost>();
-  read_post->post_info.resize(
+  std::vector<Byte> post_info(
       HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
-  ASSERT_TRUE(
-      HeaderUtil::SerializePostInfo(handle, peer_a_, Metadata{}, req_infos,
-                                    absl::MakeSpan(read_post->post_info)));
-  read_post->state = std::move(*state);
-  queue_a_.Enqueue(std::move(read_post));
+  ASSERT_TRUE(HeaderUtil::SerializePostInfo(
+      handle, peer_a_, Metadata{}, req_infos, absl::MakeSpan(post_info)));
+  (*state)->SetPostInfo(std::move(post_info));
+  queue_a_.Enqueue(std::move(*state));
 
   Pump(session_a, session_b, *pipe);
 
@@ -826,14 +821,12 @@ TEST_F(TcpChannelSessionTest, FailureHeaderFailsInitiatorReadAndRecordsError) {
       /*start_mono_us=*/1, TraceContext{});
   ASSERT_TRUE(state.ok());
 
-  auto read_post = std::make_shared<QueuedPost>();
-  read_post->post_info.resize(
+  std::vector<Byte> post_info(
       HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
-  ASSERT_TRUE(
-      HeaderUtil::SerializePostInfo(handle, peer_a_, Metadata{}, req_infos,
-                                    absl::MakeSpan(read_post->post_info)));
-  read_post->state = std::move(*state);
-  queue_a_.Enqueue(std::move(read_post));
+  ASSERT_TRUE(HeaderUtil::SerializePostInfo(
+      handle, peer_a_, Metadata{}, req_infos, absl::MakeSpan(post_info)));
+  (*state)->SetPostInfo(std::move(post_info));
+  queue_a_.Enqueue(std::move(*state));
 
   Pump(session_a, session_b, *pipe);
 
@@ -895,11 +888,11 @@ TEST_F(TcpChannelSessionTest,
        FailureHeaderFromUnrelatedPeerDoesNotFailWriteOrRead) {
   std::vector<Byte> buf(256, 0);
   Status write_status = Status::kInProgress;
-  auto write_qp =
+  auto write_post =
       RegisterAndMakePost(tracker_a_, buf.data(), buf.data(), buf.size(),
                           [&](Status s) { write_status = s; });
-  const Handle write_handle = write_qp->state->handle();
-  write_qp.reset();
+  const Handle write_handle = write_post->handle();
+  write_post.reset();
 
   Status read_status = Status::kInProgress;
   const std::vector<Request> read_reqs = {
