@@ -3,7 +3,7 @@
 
 module(
     name = "peregrine",
-    version = "0.1.28",
+    version = "0.1.29",
 )
 
 # Keep modules in each section sorted alphabetically.
@@ -11,7 +11,7 @@ module(
 # Bazel
 bazel_dep(name = "bazel_features", version = "1.57.0")
 bazel_dep(name = "platforms", version = "1.1.0")
-bazel_dep(name = "rules_cc", version = "0.2.29")
+bazel_dep(name = "rules_cc", version = "0.2.30")
 bazel_dep(name = "rules_proto", version = "7.1.0")
 bazel_dep(name = "rules_python", version = "2.5.2")
 bazel_dep(name = "rules_shell", version = "0.10.0")
@@ -19,7 +19,7 @@ bazel_dep(name = "rules_shell", version = "0.10.0")
 # C++ Libraries
 bazel_dep(name = "abseil-cpp", version = "20260817.0")
 bazel_dep(name = "envoy_api", version = "0.0.0-20261109-0a161d3")
-bazel_dep(name = "grpc", version = "1.85.4")
+bazel_dep(name = "grpc", version = "1.86.0")
 bazel_dep(name = "xxhash", version = "0.8.3.bcr.1")
 
 # Python Bindings
