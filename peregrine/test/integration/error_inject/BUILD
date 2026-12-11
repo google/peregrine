@@ -43,10 +43,28 @@ cc_library(
 )
 
 cc_library(
+    name = "recv_disconnect",
+    srcs = ["recv_disconnect.cc"],
+    hdrs = ["recv_disconnect.h"],
+    deps = [
+        ":error_injector",
+        ":frame_util",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
+cc_library(
     name = "syscall_wrap",
     srcs = ["syscall_wrap.cc"],
     hdrs = ["syscall_wrap.h"],
-    linkopts = ["-Wl,--wrap=sendmsg"],
+    linkopts = [
+        "-Wl,--wrap=sendmsg",
+        "-Wl,--wrap=recvmsg",
+    ],
     deps = [":error_injector"],
     alwayslink = True,
 )

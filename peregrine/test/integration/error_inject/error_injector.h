@@ -16,6 +16,7 @@ enum class ErrorInjectorType {
 };
 
 using SendMsgFn = ssize_t (*)(int fd, const struct msghdr* msg, int flags);
+using RecvMsgFn = ssize_t (*)(int fd, struct msghdr* msg, int flags);
 
 // Abstract interface for integration test error injectors.
 class ErrorInjector {
@@ -32,6 +33,13 @@ class ErrorInjector {
   // `real_sendmsg`.
   virtual ssize_t OnSendMsg(int fd, const struct msghdr* msg, int flags,
                             SendMsgFn real_sendmsg) = 0;
+
+  // Intercepts a recvmsg() syscall and either injects a fault or forwards to
+  // `real_recvmsg`.
+  virtual ssize_t OnRecvMsg(int fd, struct msghdr* msg, int flags,
+                            RecvMsgFn real_recvmsg) {
+    return real_recvmsg(fd, msg, flags);
+  }
 };
 
 }  // namespace peregrine::integration

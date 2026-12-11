@@ -6,7 +6,7 @@
 namespace peregrine::integration {
 
 // Registers or clears the active ErrorInjector used by the linker-wrapped
-// syscall interceptors (__wrap_sendmsg).
+// syscall interceptors (__wrap_sendmsg, __wrap_recvmsg).
 void SetActiveErrorInjector(ErrorInjector* injector);
 
 // Returns the currently registered ErrorInjector, or nullptr if none.

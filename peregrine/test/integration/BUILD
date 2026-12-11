@@ -170,6 +170,7 @@ cc_test(
         "//peregrine/src/util",
         "//peregrine/test/integration/error_inject:error_injector",
         "//peregrine/test/integration/error_inject:frame_util",
+        "//peregrine/test/integration/error_inject:recv_disconnect",
         "//peregrine/test/integration/error_inject:send_disconnect",
         "//peregrine/test/integration/error_inject:syscall_wrap",
         "@abseil-cpp//absl/status:statusor",

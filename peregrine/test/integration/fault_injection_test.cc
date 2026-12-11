@@ -21,6 +21,7 @@
 #include "peregrine/test/integration/datapath-host.h"
 #include "peregrine/test/integration/error_inject/error_injector.h"
 #include "peregrine/test/integration/error_inject/frame_util.h"
+#include "peregrine/test/integration/error_inject/recv_disconnect.h"
 #include "peregrine/test/integration/error_inject/send_disconnect.h"
 #include "peregrine/test/integration/error_inject/syscall_wrap.h"
 #include "peregrine/test/integration/metrics.h"
@@ -138,6 +139,14 @@ std::unique_ptr<ErrorInjector> SendFault(DisconnectMode mode) {
                                           /*every_n_frames=*/0);
 }
 
+// Disconnects once, halfway through receiving the payload of the first data
+// chunk.
+std::unique_ptr<ErrorInjector> RecvFault(DisconnectMode mode) {
+  return std::make_unique<RecvDisconnect>(mode, DisconnectPoint::kMidPayload,
+                                          /*on_frame=*/1,
+                                          /*every_n_frames=*/0);
+}
+
 TEST(LoopbackTest, TransferSucceedsWithoutFault) {
   Loopback loopback(/*injector=*/nullptr);
 
@@ -159,8 +168,31 @@ TEST(SendFaultTest, RstMidPayloadFailsTransfer) {
   EXPECT_EQ(loopback.InjectedCount(), 1);
 }
 
+TEST(RecvFaultTest, EofMidPayloadFailsTransfer) {
+  Loopback loopback(RecvFault(DisconnectMode::kEof));
+
+  EXPECT_EQ(loopback.Transfer(), Outcome::kFailed);
+  EXPECT_EQ(loopback.InjectedCount(), 1);
+}
+
+TEST(RecvFaultTest, RstMidPayloadFailsTransfer) {
+  Loopback loopback(RecvFault(DisconnectMode::kRst));
+
+  EXPECT_EQ(loopback.Transfer(), Outcome::kFailed);
+  EXPECT_EQ(loopback.InjectedCount(), 1);
+}
+
 TEST(RecoveryTest, NextTransferSucceedsAfterSendFault) {
   Loopback loopback(SendFault(DisconnectMode::kEof));
+
+  EXPECT_EQ(loopback.Transfer(), Outcome::kFailed);
+  EXPECT_EQ(loopback.Transfer(), Outcome::kSucceeded);
+  EXPECT_TRUE(loopback.ReceivedDataMatches());
+  EXPECT_EQ(loopback.InjectedCount(), 1);
+}
+
+TEST(RecoveryTest, NextTransferSucceedsAfterRecvFault) {
+  Loopback loopback(RecvFault(DisconnectMode::kEof));
 
   EXPECT_EQ(loopback.Transfer(), Outcome::kFailed);
   EXPECT_EQ(loopback.Transfer(), Outcome::kSucceeded);
