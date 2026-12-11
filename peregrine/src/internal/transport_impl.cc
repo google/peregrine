@@ -23,11 +23,29 @@
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/control/control.h"
 #include "peregrine/src/internal/engine/engine.h"
+#include "peregrine/src/internal/engine2/engine.h"
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/clock.h"
+#include "peregrine/src/util/envvar.h"
 
 namespace peregrine::internal {
+namespace {
+
+constexpr char kEngine2EnvVar[] = "PEREGRINE_ENGINE2";
+
+}  // namespace
+
+bool TransportImpl::ShouldUseEngine2(const Config& config) {
+  if (!util::IsEnvVarEnabled(kEngine2EnvVar)) return false;
+  if (config.transport_type == TransportType::kRdma) {
+    LOG(WARNING) << kEngine2EnvVar
+                 << " is enabled, but RDMA is not supported in engine2; "
+                    "falling back to engine1";
+    return false;
+  }
+  return true;
+}
 
 std::unique_ptr<TransportImpl> TransportImpl::Create(
     const Config& config, const Endpoint& endpoint, SecurityCredentials creds,
@@ -57,10 +75,21 @@ std::unique_ptr<TransportImpl> TransportImpl::Create(
   }
 
   // Create data plane, which will populate host info.
-  t->engine_ = Engine::Create(t->config_, t->self_, *t->control_,
-                              std::move(recv_post_callback),
-                              std::move(resolve_addr_callback));
-  if ABSL_PREDICT_FALSE (t->engine_ == nullptr) {
+  if (ShouldUseEngine2(t->config_)) {
+    LOG(INFO) << "using engine2";
+    Control* const control = t->control_.get();
+    t->engine2_ = engine2::Engine::Create(
+        t->config_, t->self_,
+        [control](const Endpoint& peer) {
+          return control->GetPeerHostInfo(peer);
+        },
+        std::move(recv_post_callback), std::move(resolve_addr_callback));
+  } else {
+    t->engine_ = Engine::Create(t->config_, t->self_, *t->control_,
+                                std::move(recv_post_callback),
+                                std::move(resolve_addr_callback));
+  }
+  if ABSL_PREDICT_FALSE (t->engine_ == nullptr && t->engine2_ == nullptr) {
     LOG(ERROR) << "failed to create data plane for " << t->self_;
     return nullptr;
   }
@@ -78,7 +107,9 @@ absl::StatusOr<Handle> TransportImpl::Post(
     std::string_view peer, absl::Span<const Request> requests,
     absl::AnyInvocable<void(Status)> on_complete, const Metadata& metadata) {
   const uint64_t start_mono_us = util::MonoNowUs();
-  const TraceContext trace_ctx = engine_->Helper()->Tracer().MaybeStartTrace();
+  const TraceContext trace_ctx =
+      engine2_ ? engine2_->Tracer().MaybeStartTrace()
+               : engine_->Helper()->Tracer().MaybeStartTrace();
   const Endpoint endpoint = Endpoint::Create(peer);
   if ABSL_PREDICT_FALSE (!endpoint.HasNonzeroIpPort()) {
     return absl::InvalidArgumentError(
@@ -104,16 +135,19 @@ absl::StatusOr<Handle> TransportImpl::Post(
         "All requests must have the same op type");
   }
 
-  return engine_->Enqueue(endpoint,
-                          {requests, std::move(on_complete), metadata,
-                           start_mono_us, trace_ctx});
+  if (engine2_ != nullptr) {
+    return engine2_->Enqueue(endpoint, {requests, std::move(on_complete),
+                                        metadata, start_mono_us, trace_ctx});
+  }
+  return engine_->Enqueue(endpoint, {requests, std::move(on_complete), metadata,
+                                     start_mono_us, trace_ctx});
 }
 
 TransportMetrics TransportImpl::GetTransportMetrics() const {
   static_assert(assumptions::kRulesToFollowWhenAddingNewMetrics);
   TransportMetrics m;
   control_->GetMetrics(m);
-  engine_->GetMetrics(m);
+  engine2_ ? engine2_->GetMetrics(m) : engine_->GetMetrics(m);
   return m;
 }
 

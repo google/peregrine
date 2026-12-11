@@ -20,6 +20,7 @@
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/control/control.h"
 #include "peregrine/src/internal/engine/engine.h"
+#include "peregrine/src/internal/engine2/engine.h"
 
 namespace peregrine::internal {
 
@@ -30,6 +31,11 @@ namespace peregrine::internal {
 // It is thread-safe.
 class TransportImpl final : public Transport {
  public:
+  // Returns true iff `config` should use `engine2` based on the
+  // `PEREGRINE_ENGINE2` environment variable. Built-in RDMA always stays on
+  // `engine1` because `engine2` does not support RDMA yet.
+  static bool ShouldUseEngine2(const Config& config);
+
   // Creates a transport with the given `config` and control `endpoint`.
   static std::unique_ptr<TransportImpl> Create(
       const Config& config, const Endpoint& endpoint, SecurityCredentials creds,
@@ -67,7 +73,8 @@ class TransportImpl final : public Transport {
   // Callers providing a non-null `on_complete` callback to `Post()` must not
   // call this `Poll()` function.
   absl::StatusOr<Status> Poll(Handle handle) override {
-    return engine_->QueryUpdate(handle);
+    return engine2_ ? engine2_->QueryUpdate(handle)
+                    : engine_->QueryUpdate(handle);
   }
 
   // Registers a contiguous memory buffer of `length` bytes at the base `addr`.
@@ -75,7 +82,8 @@ class TransportImpl final : public Transport {
   // Pins the memory buffer in physical address space for RDMA access.
   // Returns OK on success, or an error status otherwise.
   absl::Status RegisterMemory(void* addr, size_t length) override {
-    return engine_->Helper()->RegisterMemory(addr, length);
+    return engine2_ ? engine2_->RegisterMemory(addr, length)
+                    : engine_->Helper()->RegisterMemory(addr, length);
   }
 
   // Unregisters the previously registered memory buffer at the base `addr`.
@@ -83,7 +91,8 @@ class TransportImpl final : public Transport {
   // Unpins the memory buffer from physical address space.
   // Returns OK on success, or an error status otherwise.
   absl::Status UnregisterMemory(const void* addr) override {
-    return engine_->Helper()->UnregisterMemory(addr);
+    return engine2_ ? engine2_->UnregisterMemory(addr)
+                    : engine_->Helper()->UnregisterMemory(addr);
   }
 
   // Returns a snapshot of metrics.
@@ -91,15 +100,19 @@ class TransportImpl final : public Transport {
 
   // Dynamically updates the trace configuration.
   void ConfigureTrace(const TraceConfig& config) override {
-    engine_->Helper()->ConfigureTrace(config);
+    engine2_ ? engine2_->ConfigureTrace(config)
+             : engine_->Helper()->ConfigureTrace(config);
   }
 
   // Clears all buffered Post() trace records.
-  void ClearTrace() override { engine_->Helper()->ClearTrace(); }
+  void ClearTrace() override {
+    engine2_ ? engine2_->ClearTrace() : engine_->Helper()->ClearTrace();
+  }
 
   // Exports buffered Post() trace records in Chrome Trace Event JSON format.
   std::string ExportChromeTraceJson() const override {
-    return engine_->Helper()->ExportChromeTraceJson();
+    return engine2_ ? engine2_->ExportChromeTraceJson()
+                    : engine_->Helper()->ExportChromeTraceJson();
   }
 
  private:
@@ -111,6 +124,9 @@ class TransportImpl final : public Transport {
   HostInfo self_;
   std::unique_ptr<Control> control_;
   std::unique_ptr<Engine> engine_;
+  // Used instead of `engine_` when `ShouldUseEngine2()` is true. Declared after
+  // `control_`, whose `GetPeerHostInfo()` it calls, so it is destroyed first.
+  std::unique_ptr<engine2::Engine> engine2_;
 };
 
 }  // namespace peregrine::internal
