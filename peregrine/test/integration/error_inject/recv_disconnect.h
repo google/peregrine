@@ -52,8 +52,7 @@ class RecvDisconnect final : public ErrorInjector {
 
   bool shouldInject(uint64_t frame_seq) const;
   // Arms a cut on `fd` if `header` is a data chunk selected for injection.
-  bool maybeArm(int fd, uint64_t socket_id, const uint8_t* header,
-                size_t delivered);
+  void maybeArm(int fd, uint64_t socket_id, const uint8_t* header);
   ssize_t failedRecv() const;
 
   const DisconnectMode mode_;

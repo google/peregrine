@@ -61,8 +61,8 @@ ssize_t RecvDisconnect::failedRecv() const {
   return 0;
 }
 
-bool RecvDisconnect::maybeArm(int fd, uint64_t socket_id, const uint8_t* header,
-                              size_t delivered) {
+void RecvDisconnect::maybeArm(int fd, uint64_t socket_id,
+                              const uint8_t* header) {
   const std::optional<uint32_t> payload_len = ParseDataChunkHeader(header);
   const uint64_t seq =
       payload_len.has_value()
@@ -71,22 +71,16 @@ bool RecvDisconnect::maybeArm(int fd, uint64_t socket_id, const uint8_t* header,
   if (!payload_len.has_value() || !shouldInject(seq)) {
     absl::MutexLock lock(mu_);
     sockets_.erase(fd);
-    return false;
+    return;
   }
 
-  size_t offset = kFrameHeaderSize;
-  if (point_ == DisconnectPoint::kMidHeader) {
-    offset = kFrameHeaderSize / 2;
-  } else if (point_ == DisconnectPoint::kMidPayload) {
-    offset = kFrameHeaderSize + *payload_len / 2;
-  }
-  const size_t bytes_left = offset > delivered ? offset - delivered : 0;
+  const size_t bytes_left =
+      point_ == DisconnectPoint::kMidPayload ? *payload_len / 2 : 0;
   LOG(WARNING) << "Arming receive-side TCP disconnect on fd=" << fd
                << " at frame #" << seq << " after " << bytes_left << " bytes";
   absl::MutexLock lock(mu_);
   sockets_[fd] = SocketState{
       .socket_id = socket_id, .armed = true, .bytes_left = bytes_left};
-  return true;
 }
 
 ssize_t RecvDisconnect::OnRecvMsg(int fd, struct msghdr* msg, int flags,
@@ -109,6 +103,7 @@ ssize_t RecvDisconnect::OnRecvMsg(int fd, struct msghdr* msg, int flags,
       }
     }
   }
+
   if (!state.armed) {
     const size_t iov_len = msg->msg_iov[0].iov_len;
     if (state.header_bytes > 0 &&
@@ -121,73 +116,55 @@ ssize_t RecvDisconnect::OnRecvMsg(int fd, struct msghdr* msg, int flags,
       return real_recvmsg(fd, msg, flags);
     }
 
-    const size_t remaining = kFrameHeaderSize - state.header_bytes;
-    struct iovec peek_iov = {state.header + state.header_bytes, remaining};
-    struct msghdr peek_msg = {};
-    peek_msg.msg_iov = &peek_iov;
-    peek_msg.msg_iovlen = 1;
-    const ssize_t peeked =
-        real_recvmsg(fd, &peek_msg, flags | MSG_PEEK | MSG_WAITALL);
-    if (peeked == static_cast<ssize_t>(remaining)) {
-      if (!maybeArm(fd, socket_id, state.header, state.header_bytes)) {
-        return real_recvmsg(fd, msg, flags);
-      }
-    } else {
-      struct iovec read_iov = msg->msg_iov[0];
-      if (peeked > 0) {
-        read_iov.iov_len =
-            std::min(read_iov.iov_len, static_cast<size_t>(peeked));
-      }
-      struct msghdr read_msg = *msg;
-      read_msg.msg_iov = &read_iov;
-      const ssize_t received = real_recvmsg(fd, &read_msg, flags);
-      msg->msg_flags = read_msg.msg_flags;
-      if (received > 0) {
-        std::memcpy(state.header + state.header_bytes, read_iov.iov_base,
-                    received);
-        state.header_bytes += received;
-        if (state.header_bytes == kFrameHeaderSize) {
-          maybeArm(fd, socket_id, state.header, state.header_bytes);
-        } else {
-          state.socket_id = socket_id;
-          absl::MutexLock lock(mu_);
-          sockets_[fd] = state;
-        }
-      } else if (received == 0 ||
-                 (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-        const int saved_errno = errno;
+    const size_t inspect_at = point_ == DisconnectPoint::kMidHeader
+                                  ? kFrameHeaderSize / 2
+                                  : kFrameHeaderSize;
+    struct iovec read_iov = msg->msg_iov[0];
+    read_iov.iov_len =
+        std::min(read_iov.iov_len, inspect_at - state.header_bytes);
+    struct msghdr read_msg = *msg;
+    read_msg.msg_iov = &read_iov;
+    const ssize_t received = real_recvmsg(fd, &read_msg, flags);
+    msg->msg_flags = read_msg.msg_flags;
+    if (received > 0) {
+      std::memcpy(state.header + state.header_bytes, read_iov.iov_base,
+                  received);
+      state.header_bytes += received;
+      if (state.header_bytes == inspect_at) {
+        maybeArm(fd, socket_id, state.header);
+      } else {
+        state.socket_id = socket_id;
         absl::MutexLock lock(mu_);
-        sockets_.erase(fd);
-        errno = saved_errno;
+        sockets_[fd] = state;
       }
-      return received;
+    } else if (received == 0 ||
+               (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+      const int saved_errno = errno;
+      absl::MutexLock lock(mu_);
+      sockets_.erase(fd);
+      errno = saved_errno;
     }
+    return received;
   }
 
-  size_t bytes_left = 0;
-  {
-    absl::MutexLock lock(mu_);
-    const auto it = sockets_.find(fd);
-    if (it == sockets_.end() || !it->second.armed) {
-      return real_recvmsg(fd, msg, flags);
-    }
-    SocketState& state = it->second;
-    if (state.bytes_left == 0) {
-      if (!state.broken) {
-        state.broken = true;
+  if (state.bytes_left == 0) {
+    {
+      absl::MutexLock lock(mu_);
+      if (const auto it = sockets_.find(fd);
+          it != sockets_.end() && !it->second.broken) {
+        it->second.broken = true;
         const uint64_t injected =
             injected_count_.fetch_add(1, std::memory_order_relaxed) + 1;
         LOG(WARNING) << "Injecting receive-side TCP disconnect (#" << injected
                      << ") on fd=" << fd;
         BreakConnection(fd, mode_);
       }
-      return failedRecv();
     }
-    bytes_left = state.bytes_left;
+    return failedRecv();
   }
 
   struct iovec partial_iov = msg->msg_iov[0];
-  partial_iov.iov_len = std::min(partial_iov.iov_len, bytes_left);
+  partial_iov.iov_len = std::min(partial_iov.iov_len, state.bytes_left);
   struct msghdr partial_msg = *msg;
   partial_msg.msg_iov = &partial_iov;
   const ssize_t received = real_recvmsg(fd, &partial_msg, flags);
