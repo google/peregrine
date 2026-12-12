@@ -105,6 +105,7 @@ bool TcpChannelSession::DriveTx(bool& has_more) {
       tracer_.RecordTxWriteDone(*tx_.traced_chunk, traceTxWorkerId());
     }
     tx_.ResetFrame();
+    tx_.control.ReleaseBatch(tracker_);
   }
   // Hit fairness budget without blocking; caller should re-poll without sleep.
   has_more = true;
@@ -163,7 +164,7 @@ ssize_t TcpChannelSession::readOrDiscard(size_t& remaining) {
 }
 
 void TcpChannelSession::abortInFlight() {
-  // Release any acquired incoming chunk slot so it doesn't stay stuck kBusy.
+  // Release any acquired incoming chunk slot currently mid-read.
   if (auto* data = std::get_if<RxState::ReadingData>(&rx_.phase)) {
     const DataHeader chunk = data->header;
     std::shared_ptr<ActivePost> post = std::move(data->post);
@@ -171,11 +172,14 @@ void TcpChannelSession::abortInFlight() {
     rx_.cursor.reset();
     tracker_.AbortRxChunk(chunk, std::move(post));
   }
+  // Fail any incoming posts whose ACKs were queued or in-flight and never
+  // finished writing to the channel.
+  tx_.control.FailAll(tracker_);
   // Fail any in-flight outgoing post and purge remaining queued chunks before
   // dropping our reference so completion fires once every worker drops it.
-  if (tx_.post != nullptr) {
-    std::shared_ptr<const ActivePost> post = std::move(tx_.post);
-    tx_.ResetFrame();
+  std::shared_ptr<const ActivePost> post = std::move(tx_.post);
+  tx_.ResetFrame();
+  if (post != nullptr) {
     tracker_.Fail(post->peer(), post->handle(), post->is_initiator());
     work_queue_.Purge(post->handle(), post->is_initiator());
   }
@@ -421,16 +425,16 @@ void TcpChannelSession::onPayload() {
       }
     }
   } else if (auto* data = std::get_if<RxState::ReadingData>(&rx_.phase)) {
-    // Release chunk slot, update post completion, and queue ACK.
+    // Queue the ACK and defer `CompleteRxChunk` until the ACK batch finishes
+    // writing to the channel.
     DataHeader chunk = data->header;
     std::shared_ptr<ActivePost> post = std::move(data->post);
     const uint64_t t_start_us = data->t_start_us;
     const uint64_t t_acquired_us = data->t_acquired_us;
     rx_.phase.emplace<RxState::ReadingHeader>();
-    tracker_.CompleteRxChunk(chunk, std::move(post));
     StampRxTrace(chunk, traceRxWorkerId(), ChunkStatus::kEmpty, t_start_us,
                  t_acquired_us);
-    tx_.control.AppendAck(chunk);
+    tx_.control.AppendAck(chunk, std::move(post));
     return;
   } else if (auto* drain = std::get_if<RxState::Draining>(&rx_.phase)) {
     if (drain->ack_after) {

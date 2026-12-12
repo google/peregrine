@@ -892,5 +892,54 @@ TEST(EngineEndToEndTest, BidirectionalConcurrentReadsAndWrites) {
   EXPECT_EQ(dst_r_b, src_r_a);
 }
 
+TEST(EngineEndToEndTest,
+     ReceiverShutdownAfterRecvCallbackStillDeliversAckToSender) {
+  const size_t len = 2 * kChunkSize + 512;
+  std::vector<Byte> src(len);
+  for (size_t i = 0; i < len; ++i) src[i] = static_cast<Byte>((i * 29 + 3));
+  std::vector<Byte> dst(len, 0);
+
+  absl::Notification recv_done;
+  Status recv_status = Status::kInProgress;
+
+  LoopbackPair pair;
+  pair.Init(
+      /*num_conns=*/2,
+      /*recv_b=*/
+      [&](Status s, const Metadata&, absl::Span<const Metadata>) {
+        recv_status = s;
+        recv_done.Notify();
+      },
+      /*resolve_b=*/
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst);
+      });
+
+  absl::Notification send_done;
+  Status send_status = Status::kInProgress;
+  const std::vector<Request> reqs = {
+      {.op = Op::kWrite, .laddr = src.data(), .len = len}};
+  ASSERT_THAT(pair.engine_a->Enqueue(pair.host_b.control_plane_listener,
+                                     Engine::Item{
+                                         .requests = reqs,
+                                         .on_complete =
+                                             [&](Status s) {
+                                               send_status = s;
+                                               send_done.Notify();
+                                             },
+                                     }),
+              IsOk());
+
+  // Immediately tear down the receiver as soon as its receive callback fires;
+  // all ACKs must already be written to the socket so the sender succeeds.
+  ASSERT_TRUE(recv_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(recv_status, Status::kSuccess);
+  pair.engine_b.reset();
+
+  ASSERT_TRUE(send_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(send_status, Status::kSuccess);
+  EXPECT_EQ(dst, src);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::engine2

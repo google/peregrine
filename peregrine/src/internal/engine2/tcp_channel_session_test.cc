@@ -1155,5 +1155,174 @@ TEST_F(TcpChannelSessionTest, DrainingClosesOnTruncatedEof) {
   EXPECT_FALSE(receiver.DriveRx(has_more, /*peer_closed=*/true));
 }
 
+TEST_F(TcpChannelSessionTest, DefersRxCompletionUntilAckBatchFlushes) {
+  std::vector<Byte> src(1024, 0x4E);
+  std::vector<Byte> dst(src.size(), 0);
+  Status recv_status = Status::kInProgress;
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_,
+      [&](Status s, const Metadata&, absl::Span<const Metadata>) {
+        recv_status = s;
+      },
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst);
+      });
+
+  auto pipe = std::make_shared<Pipe>();
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
+
+  auto post = RegisterAndMakePost(tracker_a_, src.data(), dst.data(),
+                                  src.size());
+  const Handle handle = post->handle();
+  queue_a_.Enqueue(std::move(post));
+
+  bool has_more = false;
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  EXPECT_EQ(dst, src);
+  EXPECT_TRUE(receiver.HasPendingControl());
+  EXPECT_EQ(recv_status, Status::kInProgress);
+
+  // Partial ACK write leaves completion deferred until the full ACK flushes.
+  pipe->max_write = 16;
+  ASSERT_TRUE(receiver.DriveTx(has_more));
+  EXPECT_TRUE(receiver.IsTxBlocked());
+  EXPECT_EQ(recv_status, Status::kInProgress);
+
+  pipe->max_write = Pipe::kDefaultMaxIo;
+  receiver.ClearTxBlocked();
+  ASSERT_TRUE(receiver.DriveTx(has_more));
+  EXPECT_FALSE(receiver.HasPendingControl());
+  EXPECT_EQ(recv_status, Status::kSuccess);
+  EXPECT_FALSE(tracker_b.Fail(peer_a_, handle, /*is_initiator=*/false));
+}
+
+TEST_F(TcpChannelSessionTest, FailsQueuedRxPostsWhenAckFlushFails) {
+  std::vector<Byte> src1(2 * kChunkSize, 0x3D);
+  std::vector<Byte> dst1(src1.size(), 0);
+  std::vector<Byte> src2(1024, 0x5E);
+  std::vector<Byte> dst2(src2.size(), 0);
+  std::vector<Status> recv_statuses;
+  absl::Span<Byte> active_dst = absl::MakeSpan(dst1);
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_,
+      [&](Status s, const Metadata&, absl::Span<const Metadata>) {
+        recv_statuses.push_back(s);
+      },
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return active_dst;
+      });
+
+  auto pipe = std::make_shared<Pipe>();
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  auto post1 =
+      RegisterAndMakePost(tracker_a_, src1.data(), dst1.data(), src1.size());
+  const Handle handle1 = post1->handle();
+  queue_a_.Enqueue(std::move(post1));
+
+  Handle handle2 = kInvalidHandle;
+  {
+    TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                               peer_a_, queue_b_, tracker_b, metrics_b_,
+                               tracer_b_, /*worker_id=*/1);
+    // Deliver post 1 (2 chunks) and stall mid-way through writing its 2-ACK
+    // batch so post 1 sits in the in-flight control batch.
+    bool has_more = false;
+    pipe->max_write = 3 * kChunkSize;
+    ASSERT_TRUE(sender.DriveTx(has_more));
+    pipe->max_read = 3 * kChunkSize;
+    ASSERT_TRUE(receiver.DriveRx(has_more));
+    pipe->max_write = 16;
+    ASSERT_TRUE(receiver.DriveTx(has_more));
+    ASSERT_TRUE(receiver.IsTxBlocked());
+
+    // Deliver post 2 while TX is blocked so post 2 sits in the pending control
+    // batch, then fail the ACK write.
+    active_dst = absl::MakeSpan(dst2);
+    auto post2 =
+        RegisterAndMakePost(tracker_a_, src2.data(), dst2.data(), src2.size());
+    handle2 = post2->handle();
+    queue_a_.Enqueue(std::move(post2));
+    pipe->max_write = Pipe::kDefaultMaxIo;
+    ASSERT_TRUE(sender.DriveTx(has_more));
+    ASSERT_TRUE(receiver.DriveRx(has_more));
+    EXPECT_THAT(recv_statuses, IsEmpty());
+
+    pipe->fail_write = true;
+    receiver.ClearTxBlocked();
+    EXPECT_FALSE(receiver.DriveTx(has_more));
+    EXPECT_THAT(recv_statuses, IsEmpty());
+  }
+
+  // Session destruction failed and evicted both in-flight and pending RX posts
+  // exactly once without firing kSuccess.
+  EXPECT_THAT(recv_statuses, ElementsAre(Status::kFailure, Status::kFailure));
+  EXPECT_FALSE(tracker_b.Fail(peer_a_, handle1, /*is_initiator=*/false));
+  EXPECT_FALSE(tracker_b.Fail(peer_a_, handle2, /*is_initiator=*/false));
+}
+
+TEST_F(TcpChannelSessionTest, MultiChannelRxCompletionWaitsForAllAckFlushes) {
+  const size_t len = 2 * kChunkSize;
+  std::vector<Byte> src(len, 0x6A);
+  std::vector<Byte> dst(len, 0);
+  Status recv_status = Status::kInProgress;
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_,
+      [&](Status s, const Metadata&, absl::Span<const Metadata>) {
+        recv_status = s;
+      },
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst);
+      });
+
+  auto pipe1 = std::make_shared<Pipe>();
+  auto pipe2 = std::make_shared<Pipe>();
+  TcpChannelSession sender1(std::make_unique<FakeStreamChannel>(pipe1, true),
+                            peer_b_, queue_a_, tracker_a_, metrics_a_,
+                            tracer_a_, /*worker_id=*/0);
+  TcpChannelSession sender2(std::make_unique<FakeStreamChannel>(pipe2, true),
+                            peer_b_, queue_a_, tracker_a_, metrics_a_,
+                            tracer_a_, /*worker_id=*/1);
+  TcpChannelSession receiver1(std::make_unique<FakeStreamChannel>(pipe1, false),
+                              peer_a_, queue_b_, tracker_b, metrics_b_,
+                              tracer_b_, /*worker_id=*/2);
+  TcpChannelSession receiver2(std::make_unique<FakeStreamChannel>(pipe2, false),
+                              peer_a_, queue_b_, tracker_b, metrics_b_,
+                              tracer_b_, /*worker_id=*/3);
+
+  queue_a_.Enqueue(
+      RegisterAndMakePost(tracker_a_, src.data(), dst.data(), src.size()));
+
+  // Pull one chunk on each sender channel by pausing sender1 mid-chunk first.
+  pipe1->max_write = 64;
+  bool has_more = false;
+  ASSERT_TRUE(sender1.DriveTx(has_more));
+  ASSERT_TRUE(sender1.IsTxBlocked());
+  ASSERT_TRUE(sender2.DriveTx(has_more));
+  pipe1->max_write = Pipe::kDefaultMaxIo;
+  sender1.ClearTxBlocked();
+  ASSERT_TRUE(sender1.DriveTx(has_more));
+
+  ASSERT_TRUE(receiver1.DriveRx(has_more));
+  ASSERT_TRUE(receiver2.DriveRx(has_more));
+  EXPECT_EQ(dst, src);
+  EXPECT_EQ(recv_status, Status::kInProgress);
+
+  // Flushing only receiver2's ACK must not complete the post yet.
+  ASSERT_TRUE(receiver2.DriveTx(has_more));
+  EXPECT_EQ(recv_status, Status::kInProgress);
+
+  // Flushing receiver1's ACK completes the final pending chunk.
+  ASSERT_TRUE(receiver1.DriveTx(has_more));
+  EXPECT_EQ(recv_status, Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::engine2

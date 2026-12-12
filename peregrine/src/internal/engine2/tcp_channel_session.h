@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -48,7 +49,8 @@ class TcpChannelSession final {
   DISALLOW_COPY(TcpChannelSession);
   DISALLOW_MOVE(TcpChannelSession);
 
-  // Fails any in-flight outgoing post and releases any acquired incoming chunk.
+  // Fails any in-flight outgoing or unacked incoming posts and releases any
+  // mid-read incoming chunk.
   ~TcpChannelSession();
 
   // Returns the remote peer served by this session.
@@ -91,7 +93,11 @@ class TcpChannelSession final {
    public:
     bool Empty() const { return pending_.empty() && inflight_.empty(); }
 
-    void AppendAck(DataHeader chunk) {
+    void AppendAck(DataHeader chunk,
+                   std::shared_ptr<ActivePost> post = nullptr) {
+      if (post != nullptr) {
+        pending_acks_.emplace_back(chunk, std::move(post));
+      }
       chunk.len = 0;
       DCHECK(chunk.IsAck());
       std::array<Byte, HeaderUtil::kSize> buf;
@@ -112,25 +118,61 @@ class TcpChannelSession final {
     std::optional<IoVec> TakeBatch() {
       if (pending_.empty()) return std::nullopt;
       DCHECK(inflight_.empty());
+      DCHECK(inflight_acks_.empty());
       inflight_.swap(pending_);
+      inflight_acks_.swap(pending_acks_);
       return IoVec{inflight_.data(), inflight_.size()};
     }
 
-    void ReleaseBatch() {
+    void ReleaseBatch(PostTracker& tracker) {
+      if (inflight_.empty()) return;
       // Retain steady-state capacity, but force-free oversized heap memory
       // after a transient backpressure burst.
       inflight_.clear();
       if (inflight_.capacity() > kMaxRetainedBytes) {
         std::vector<Byte>().swap(inflight_);
       }
+      for (auto& [chunk, post] : inflight_acks_) {
+        tracker.CompleteRxChunk(chunk, std::move(post));
+      }
+      inflight_acks_.clear();
+      if (inflight_acks_.capacity() > kMaxRetainedAcks) {
+        std::vector<PendingAck>().swap(inflight_acks_);
+      }
+    }
+
+    void FailAll(PostTracker& tracker) {
+      pending_.clear();
+      inflight_.clear();
+      const ActivePost* prev = nullptr;
+      for (const auto& [_, post] : inflight_acks_) {
+        if (post.get() != prev) {
+          prev = post.get();
+          tracker.Fail(post->peer(), post->handle(), post->is_initiator());
+        }
+      }
+      for (const auto& [_, post] : pending_acks_) {
+        if (post.get() != prev) {
+          prev = post.get();
+          tracker.Fail(post->peer(), post->handle(), post->is_initiator());
+        }
+      }
+      inflight_acks_.clear();
+      pending_acks_.clear();
     }
 
    private:
-    // Upper bound on retained buffer capacity after a transient burst.
+    using PendingAck = std::pair<DataHeader, std::shared_ptr<ActivePost>>;
+
+    // Upper bounds on retained buffer capacity after a transient burst.
     static constexpr size_t kMaxRetainedBytes = 64 * 1024;
+    static constexpr size_t kMaxRetainedAcks =
+        kMaxRetainedBytes / HeaderUtil::kSize;
 
     std::vector<Byte> pending_;
     std::vector<Byte> inflight_;
+    std::vector<PendingAck> pending_acks_;
+    std::vector<PendingAck> inflight_acks_;
   };
 
   // Outgoing send queue and active frame state (never moved while active).
@@ -154,7 +196,6 @@ class TcpChannelSession final {
     void ResetFrame() {
       cursor.reset();
       post.reset();
-      control.ReleaseBatch();
       payload_len = 0;
       traced_chunk.reset();
     }
