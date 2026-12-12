@@ -95,6 +95,10 @@ class TcpSocket final : public SocketBase {
   // Returns 0 on success, -1 on error.
   int setNoDelay() const;
 
+  // Sets TCP_USER_TIMEOUT to bound unacknowledged transmit stalls.
+  // Returns 0 on success, -1 on error.
+  int setUserTimeout() const;
+
  private:
   // Returns a success message for the last socket operation.
   static std::string okMsg(std::string_view func, fd_t fd) {

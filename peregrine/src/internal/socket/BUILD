@@ -108,6 +108,7 @@ cc_test(
         ":socket_tcp",
         ":socket_test_util",
         "//peregrine/src/api:transport_types",
+        "//peregrine/src/internal/base:constants",
         "//peregrine/src/internal/base:endpoint",
         "//peregrine/src/internal/base:types",
         "//peregrine/src/internal/util:test_param",

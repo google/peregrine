@@ -18,6 +18,7 @@
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "peregrine/src/api/transport_types.h"
+#include "peregrine/src/internal/base/constants.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/socket/socket_test_util.h"
@@ -206,6 +207,26 @@ TEST_P(TcpSocketTest, TcpNoDelay) {
                          &opt, &len),
             0);
   EXPECT_NE(opt, 0);
+}
+
+TEST_P(TcpSocketTest, TcpUserTimeout) {
+  ASSERT_EQ(listener_->Listen(local_), 0);
+  ASSERT_EQ(connector_->Connect(local_), 0);
+  const int accepted_fd = listener_->Accept(cfg_.blocking);
+  ASSERT_GE(accepted_fd, 0);
+  std::unique_ptr<TcpSocket> accepted =
+      TcpSocket::Create(fd_t(accepted_fd), cfg_.family, cfg_.blocking);
+  ASSERT_NE(accepted, nullptr);
+
+  for (const TcpSocket* sock :
+       {listener_.get(), connector_.get(), accepted.get()}) {
+    unsigned int timeout_ms = 0;
+    socklen_t len = sizeof(timeout_ms);
+    ASSERT_EQ(::getsockopt(sock->fd().value(), IPPROTO_TCP, TCP_USER_TIMEOUT,
+                           &timeout_ms, &len),
+              0);
+    EXPECT_EQ(timeout_ms, kTcpUserTimeoutMs);
+  }
 }
 
 }  // namespace

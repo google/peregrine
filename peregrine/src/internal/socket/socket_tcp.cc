@@ -19,6 +19,7 @@
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
+#include "peregrine/src/internal/base/constants.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/lib/iovec_cursor.h"
@@ -40,7 +41,7 @@ std::unique_ptr<TcpSocket> TcpSocket::Create(int family, bool blocking) {
   }
   constexpr bool kConnected = false;  // will connect later
   auto skt = absl::WrapUnique(new TcpSocket(fd, family, blocking, kConnected));
-  if ABSL_PREDICT_FALSE (skt->setNoDelay() < 0) {
+  if ABSL_PREDICT_FALSE (skt->setNoDelay() < 0 || skt->setUserTimeout() < 0) {
     return nullptr;
   }
   LOG(INFO) << okMsg("created", fd);
@@ -51,7 +52,7 @@ std::unique_ptr<TcpSocket> TcpSocket::Create(fd_t fd, int family,
                                              bool blocking) {
   constexpr bool kConnected = true;  // from an accepted connection
   auto skt = absl::WrapUnique(new TcpSocket(fd, family, blocking, kConnected));
-  if ABSL_PREDICT_FALSE (skt->setNoDelay() < 0) {
+  if ABSL_PREDICT_FALSE (skt->setNoDelay() < 0 || skt->setUserTimeout() < 0) {
     return nullptr;
   }
   return skt;
@@ -95,6 +96,18 @@ int TcpSocket::setNoDelay() const {
   if (SetTcpOption(fd_, TCP_NODELAY, &on, sizeof(on)) < 0) {
     const Errno err(errno);
     LOG(WARNING) << errMsg("set TCP_NODELAY", err);
+    return -1;
+  }
+  return 0;
+}
+
+int TcpSocket::setUserTimeout() const {
+  DCHECK(invariant());
+  const unsigned int timeout_ms = kTcpUserTimeoutMs;
+  if (SetTcpOption(fd_, TCP_USER_TIMEOUT, &timeout_ms, sizeof(timeout_ms)) <
+      0) {
+    const Errno err(errno);
+    LOG(WARNING) << errMsg("set TCP_USER_TIMEOUT", err);
     return -1;
   }
   return 0;
