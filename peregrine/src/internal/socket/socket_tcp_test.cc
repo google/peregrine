@@ -229,5 +229,46 @@ TEST_P(TcpSocketTest, TcpUserTimeout) {
   }
 }
 
+TEST_P(TcpSocketTest, TcpKeepAlive) {
+  ASSERT_EQ(listener_->Listen(local_), 0);
+  ASSERT_EQ(connector_->Connect(local_), 0);
+  const int accepted_fd = listener_->Accept(cfg_.blocking);
+  ASSERT_GE(accepted_fd, 0);
+  std::unique_ptr<TcpSocket> accepted =
+      TcpSocket::Create(fd_t(accepted_fd), cfg_.family, cfg_.blocking);
+  ASSERT_NE(accepted, nullptr);
+
+  for (const TcpSocket* sock :
+       {listener_.get(), connector_.get(), accepted.get()}) {
+    int opt = 0;
+    socklen_t len = sizeof(opt);
+    ASSERT_EQ(::getsockopt(sock->fd().value(), SOL_SOCKET, SO_KEEPALIVE, &opt,
+                           &len),
+              0);
+    EXPECT_NE(opt, 0);
+
+    opt = 0;
+    len = sizeof(opt);
+    ASSERT_EQ(::getsockopt(sock->fd().value(), IPPROTO_TCP, TCP_KEEPIDLE, &opt,
+                           &len),
+              0);
+    EXPECT_EQ(opt, kTcpKeepIdleSec);
+
+    opt = 0;
+    len = sizeof(opt);
+    ASSERT_EQ(::getsockopt(sock->fd().value(), IPPROTO_TCP, TCP_KEEPINTVL, &opt,
+                           &len),
+              0);
+    EXPECT_EQ(opt, kTcpKeepIntvlSec);
+
+    opt = 0;
+    len = sizeof(opt);
+    ASSERT_EQ(::getsockopt(sock->fd().value(), IPPROTO_TCP, TCP_KEEPCNT, &opt,
+                           &len),
+              0);
+    EXPECT_EQ(opt, kTcpKeepCnt);
+  }
+}
+
 }  // namespace
 }  // namespace peregrine::internal::testing

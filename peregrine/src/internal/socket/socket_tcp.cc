@@ -41,7 +41,8 @@ std::unique_ptr<TcpSocket> TcpSocket::Create(int family, bool blocking) {
   }
   constexpr bool kConnected = false;  // will connect later
   auto skt = absl::WrapUnique(new TcpSocket(fd, family, blocking, kConnected));
-  if ABSL_PREDICT_FALSE (skt->setNoDelay() < 0 || skt->setUserTimeout() < 0) {
+  if ABSL_PREDICT_FALSE (skt->setNoDelay() < 0 || skt->setUserTimeout() < 0 ||
+                         skt->setKeepAlive() < 0) {
     return nullptr;
   }
   LOG(INFO) << okMsg("created", fd);
@@ -52,7 +53,8 @@ std::unique_ptr<TcpSocket> TcpSocket::Create(fd_t fd, int family,
                                              bool blocking) {
   constexpr bool kConnected = true;  // from an accepted connection
   auto skt = absl::WrapUnique(new TcpSocket(fd, family, blocking, kConnected));
-  if ABSL_PREDICT_FALSE (skt->setNoDelay() < 0 || skt->setUserTimeout() < 0) {
+  if ABSL_PREDICT_FALSE (skt->setNoDelay() < 0 || skt->setUserTimeout() < 0 ||
+                         skt->setKeepAlive() < 0) {
     return nullptr;
   }
   return skt;
@@ -108,6 +110,35 @@ int TcpSocket::setUserTimeout() const {
       0) {
     const Errno err(errno);
     LOG(WARNING) << errMsg("set TCP_USER_TIMEOUT", err);
+    return -1;
+  }
+  return 0;
+}
+
+int TcpSocket::setKeepAlive() const {
+  DCHECK(invariant());
+  const int on = 1;
+  if (SetSocketOption(fd_, SO_KEEPALIVE, &on, sizeof(on)) < 0) {
+    const Errno err(errno);
+    LOG(WARNING) << errMsg("set SO_KEEPALIVE", err);
+    return -1;
+  }
+  const int idle = kTcpKeepIdleSec;
+  if (SetTcpOption(fd_, TCP_KEEPIDLE, &idle, sizeof(idle)) < 0) {
+    const Errno err(errno);
+    LOG(WARNING) << errMsg("set TCP_KEEPIDLE", err);
+    return -1;
+  }
+  const int intvl = kTcpKeepIntvlSec;
+  if (SetTcpOption(fd_, TCP_KEEPINTVL, &intvl, sizeof(intvl)) < 0) {
+    const Errno err(errno);
+    LOG(WARNING) << errMsg("set TCP_KEEPINTVL", err);
+    return -1;
+  }
+  const int cnt = kTcpKeepCnt;
+  if (SetTcpOption(fd_, TCP_KEEPCNT, &cnt, sizeof(cnt)) < 0) {
+    const Errno err(errno);
+    LOG(WARNING) << errMsg("set TCP_KEEPCNT", err);
     return -1;
   }
   return 0;

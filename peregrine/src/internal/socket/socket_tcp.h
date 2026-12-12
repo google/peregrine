@@ -99,6 +99,10 @@ class TcpSocket final : public SocketBase {
   // Returns 0 on success, -1 on error.
   int setUserTimeout() const;
 
+  // Enables SO_KEEPALIVE and configures probe timing for idle or receive-only
+  // connections. Returns 0 on success, -1 on error.
+  int setKeepAlive() const;
+
  private:
   // Returns a success message for the last socket operation.
   static std::string okMsg(std::string_view func, fd_t fd) {
