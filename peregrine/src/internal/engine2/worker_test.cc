@@ -387,5 +387,12 @@ TEST(WorkerTest, NullChannelInvokesOnChannelClosedImmediately) {
   EXPECT_TRUE(closed);
 }
 
+TEST(WorkerTest, StopIsIdempotentAndRemainsSafeToWakeUntilDestroyed) {
+  Worker worker(/*id=*/0, /*rail_id=*/0);
+  worker.Stop();
+  worker.Stop();
+  worker.Wake(Endpoint::Create("127.0.0.1:10022"));
+}
+
 }  // namespace
 }  // namespace peregrine::internal::engine2

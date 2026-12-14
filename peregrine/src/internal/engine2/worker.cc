@@ -49,16 +49,22 @@ Worker::Worker(const int id, const int32_t rail_id, std::vector<int> cpu_ids)
 }
 
 Worker::~Worker() {
+  Stop();
+  sessions_.clear();
+  peer_fds_.clear();
+  if (wake_fd_.value() >= 0) ::close(wake_fd_.value());
+}
+
+void Worker::Stop() {
   {
     absl::MutexLock lock(inbox_mu_);
     stop_.store(true, std::memory_order_release);
     sleeping_ = false;
   }
-  signalWake();
-  if (thread_.joinable()) thread_.join();
-  sessions_.clear();
-  peer_fds_.clear();
-  if (wake_fd_.value() >= 0) ::close(wake_fd_.value());
+  if (thread_.joinable()) {
+    signalWake();
+    thread_.join();
+  }
 }
 
 void Worker::AddChannel(std::unique_ptr<TcpChannelSession> session,

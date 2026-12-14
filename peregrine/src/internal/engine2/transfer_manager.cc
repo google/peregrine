@@ -152,7 +152,12 @@ TransferManager::~TransferManager() {
   // 2. Stop channel manager so no more callbacks fire into workers or peers.
   channel_manager_.reset();
 
-  // 3. Destroy workers before peers.
+  // 3. Stop all worker threads before destroying any Worker object, because a
+  //    running worker's callbacks may still signal sibling workers via
+  //    `PeerState`.
+  for (std::unique_ptr<Worker>& worker : workers_) worker->Stop();
+
+  // 4. Destroy workers before peers.
   workers_.clear();
 }
 

@@ -43,6 +43,12 @@ class Worker final {
   // their close callbacks.
   ~Worker();
 
+  // Stops and joins the worker thread without destroying the worker object.
+  // Idempotent, but must not be called concurrently with itself or `~Worker()`.
+  // Callers owning multiple workers that may signal each other must stop all
+  // workers before destroying any of them.
+  void Stop() ABSL_LOCKS_EXCLUDED(inbox_mu_);
+
   // Returns the worker's numeric identifier.
   int id() const { return id_; }
 
