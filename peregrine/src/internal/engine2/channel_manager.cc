@@ -34,14 +34,13 @@ std::unique_ptr<ChannelManager> ChannelManager::Create(const Config& config,
 ChannelManager::ChannelManager(std::unique_ptr<TcpManager> tcp_manager)
     : tcp_manager_(std::move(tcp_manager)) {}
 
-void ChannelManager::Start(OnChannelReadyFn on_channel_ready,
-                           OnConnectFailedFn on_connect_failed) {
-  tcp_manager_->Start(std::move(on_channel_ready),
-                      std::move(on_connect_failed));
+void ChannelManager::Start(OnInboundChannelFn on_inbound_channel) {
+  tcp_manager_->Start(std::move(on_inbound_channel));
 }
 
-void ChannelManager::Connect(const ConnectionSpec& spec) {
-  tcp_manager_->Connect(spec);
+void ChannelManager::Connect(const ConnectionSpec& spec,
+                             OnConnectDoneFn on_done) {
+  tcp_manager_->Connect(spec, std::move(on_done));
 }
 
 }  // namespace peregrine::internal::engine2

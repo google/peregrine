@@ -13,6 +13,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "peregrine/src/internal/base/config.h"
@@ -34,16 +35,16 @@ namespace peregrine::internal::engine2 {
 // Thread-safety: This class is thread-safe.
 class TcpManager final {
  public:
-  // Called with each ready channel between a local rail and a remote peer rail,
-  // indicating whether this side initiated the connection.
-  using OnChannelReadyFn = absl::AnyInvocable<void(
+  // Called with each accepted inbound channel between a local rail and a remote
+  // peer rail.
+  using OnInboundChannelFn = absl::AnyInvocable<void(
       const PeerId& peer, int32_t local_rail_id, int32_t remote_rail_id,
-      bool is_outbound, std::unique_ptr<Channel> ch)>;
+      std::unique_ptr<Channel> ch)>;
 
-  // Called once per `Connect()` call that fails to open a channel to `peer`.
-  using OnConnectFailedFn =
-      absl::AnyInvocable<void(const PeerId& peer, int32_t local_rail_id,
-                              int32_t remote_rail_id, absl::Status status)>;
+  // Called once per outbound `Connect()` attempt with either the ready channel
+  // or the failure status.
+  using OnConnectDoneFn =
+      absl::AnyInvocable<void(absl::StatusOr<std::unique_ptr<Channel>>) &&>;
 
   // Creates a TCP manager with per-NIC non-blocking listening sockets and
   // populates the local host's data-plane listeners. The host info and metrics
@@ -59,18 +60,17 @@ class TcpManager final {
   // without invoking callbacks.
   ~TcpManager();
 
-  // Registers the callbacks and starts the event loop. Must be called at most
-  // once, before `Connect()`.
-  void Start(OnChannelReadyFn on_channel_ready,
-             OnConnectFailedFn on_connect_failed);
+  // Registers the inbound channel callback and starts the event loop. Must be
+  // called at most once, before `Connect()`.
+  void Start(OnInboundChannelFn on_inbound_channel);
 
   // Stops the manager. Idempotent; also called by `~TcpManager()`.
   void Stop() ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Connects according to `spec` without blocking. Reports the outcome on the
-  // internal poll thread, to `on_channel_ready` or `on_connect_failed`, unless
-  // stopped first.
-  void Connect(const ConnectionSpec& spec) ABSL_LOCKS_EXCLUDED(mu_);
+  // Initiates a non-blocking outbound connection and reports the outcome on
+  // the internal poll thread, unless stopped first.
+  void Connect(const ConnectionSpec& spec, OnConnectDoneFn on_done)
+      ABSL_LOCKS_EXCLUDED(mu_);
 
  private:
   static constexpr size_t kHelloSize = 24;
@@ -89,6 +89,12 @@ class TcpManager final {
     bool operator==(const PeerRail&) const = default;
   };
 
+  // Queued outbound connect request waiting to be started on `poll_thread_`.
+  struct PendingConnect {
+    ConnectionSpec spec;
+    OnConnectDoneFn on_done;
+  };
+
   // One in-flight channel establishment: TCP connect (outbound) + peer hello.
   struct ChannelInit {
     enum class State { kConnecting, kHandshaking };
@@ -97,6 +103,7 @@ class TcpManager final {
     std::unique_ptr<TcpSocket> socket;
     int32_t local_rail_id = kNoRail;
     std::optional<PeerRail> expected;  // set iff outbound
+    OnConnectDoneFn on_done;           // set iff outbound
     absl::Duration expiration;
     std::array<char, kHelloSize> hello = {};
     size_t received = 0;
@@ -119,8 +126,8 @@ class TcpManager final {
   // Drains `pending_` and starts each queued outbound connect.
   void drainPending() ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Creates a non-blocking socket and initiates TCP connect for `spec`.
-  void startConnect(const ConnectionSpec& spec);
+  // Creates a non-blocking socket and initiates an outbound TCP connect.
+  void startConnect(PendingConnect req);
 
   // Sends our hello on a newly connected/accepted socket and registers it on
   // `poller_` to read the peer's hello.
@@ -132,13 +139,13 @@ class TcpManager final {
   // Advances an in-flight `ChannelInit` (connect completion or hello read).
   bool handleInit(fd_t fd, uint32_t flag);
 
-  // Validates the peer's hello (on OK) and invokes `on_channel_ready_` or
-  // `on_connect_failed_`.
+  // Validates the peer's hello on success and dispatches either the outbound
+  // completion callback or the inbound channel callback.
   void finishInit(ChannelInit init, absl::Status status);
 
-  // Records a TCP connect failure metric and notifies the failure callback.
-  void reportConnectFailed(const PeerId& peer, int32_t local_rail_id,
-                           int32_t remote_rail_id, absl::Status status);
+  // Records a TCP connect failure metric and invokes the completion callback if
+  // set.
+  void failConnect(OnConnectDoneFn on_done, absl::Status status);
 
   // Fails any in-flight `ChannelInit` past its deadline.
   void expireInits();
@@ -149,13 +156,12 @@ class TcpManager final {
   const std::unique_ptr<Poller> poller_;
   const fd_t event_fd_;
 
-  OnChannelReadyFn on_channel_ready_;
-  OnConnectFailedFn on_connect_failed_;
+  OnInboundChannelFn on_inbound_channel_;
 
   std::atomic<bool> stop_ = false;
   absl::Mutex mu_;
   bool sealed_ ABSL_GUARDED_BY(mu_) = false;
-  std::vector<ConnectionSpec> pending_ ABSL_GUARDED_BY(mu_);
+  std::vector<PendingConnect> pending_ ABSL_GUARDED_BY(mu_);
 
   // Owned exclusively by `runLoop()` once `Start()` is called.
   absl::flat_hash_map<fd_t, Listener> listeners_;

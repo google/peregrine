@@ -5,7 +5,7 @@
 #include <memory>
 
 #include "absl/functional/any_invocable.h"
-#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "peregrine/src/internal/base/config.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
@@ -26,16 +26,16 @@ namespace peregrine::internal::engine2 {
 // Thread-safety: This class is thread-safe.
 class ChannelManager final {
  public:
-  // Called with each ready channel between a local rail and a remote peer rail,
-  // indicating whether this side initiated the connection.
-  using OnChannelReadyFn = absl::AnyInvocable<void(
+  // Called with each accepted inbound channel between a local rail and a remote
+  // peer rail.
+  using OnInboundChannelFn = absl::AnyInvocable<void(
       const PeerId& peer, int32_t local_rail_id, int32_t remote_rail_id,
-      bool is_outbound, std::unique_ptr<Channel> ch)>;
+      std::unique_ptr<Channel> ch)>;
 
-  // Called once per `Connect()` call that fails to open a channel to `peer`.
-  using OnConnectFailedFn =
-      absl::AnyInvocable<void(const PeerId& peer, int32_t local_rail_id,
-                              int32_t remote_rail_id, absl::Status status)>;
+  // Called once per outbound `Connect()` attempt with either the ready channel
+  // or the failure status.
+  using OnConnectDoneFn =
+      absl::AnyInvocable<void(absl::StatusOr<std::unique_ptr<Channel>>) &&>;
 
   // Creates a channel manager for the local host, setting up data-plane
   // listeners and recording them on the host info. Both host info and metrics
@@ -51,16 +51,15 @@ class ChannelManager final {
   // reporting them, so shutdown does not look like a connect failure.
   ~ChannelManager() = default;
 
-  // Registers the callbacks and starts accepting channels. Must be called
-  // exactly once, before `Connect()`. See assumptions.h for the callback
-  // contract.
-  void Start(OnChannelReadyFn on_channel_ready,
-             OnConnectFailedFn on_connect_failed);
+  // Registers the inbound channel callback and starts accepting channels. Must
+  // be called exactly once, before `Connect()`. See assumptions.h for the
+  // callback contract.
+  void Start(OnInboundChannelFn on_inbound_channel);
 
-  // Opens a channel described by `spec` without waiting. Reports the outcome
-  // exactly once, to `on_channel_ready` or `on_connect_failed`, unless the
-  // channel manager is destroyed first.
-  void Connect(const ConnectionSpec& spec);
+  // Opens a channel asynchronously and invokes the completion callback once
+  // with either the ready channel or an error, unless the manager is destroyed
+  // first.
+  void Connect(const ConnectionSpec& spec, OnConnectDoneFn on_done);
 
  private:
   explicit ChannelManager(std::unique_ptr<TcpManager> tcp_manager);

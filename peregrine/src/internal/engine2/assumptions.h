@@ -35,11 +35,12 @@ inline constexpr bool kLocalIdentityIsReadOnlyAfterControlPlaneStarts = true;
 // ---------------------------------------------------------------------------
 //
 // `ChannelManager` reports results through two callbacks:
-//  - `on_channel_ready`: runs on an internal I/O thread once a channel is
-//    connected and its handshake completes. Transfers ownership of the channel
-//    to the caller.
-//  - `on_connect_failed`: runs on an internal I/O thread when a connect or
-//    handshake fails or times out. Never runs inline inside `Connect()`.
+//  - `on_inbound_channel` (registered via `Start()`): runs on an internal I/O
+//    thread once an accepted channel's handshake completes. Transfers ownership
+//    of the channel to the caller.
+//  - `on_done` (passed to each `Connect()` call): runs on an internal I/O
+//    thread once that outbound connect finishes or fails/times out. Never runs
+//    inline inside `Connect()`.
 //
 // Consequently, callers must ensure both callbacks:
 //  - Are thread-safe (multiple transport I/O threads may invoke them

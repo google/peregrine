@@ -12,7 +12,6 @@
 #include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -92,10 +91,11 @@ std::unique_ptr<TransferManager> TransferManager::Create(
   TransferManager* const raw = tm.get();
   tm->setup_thread_ = util::Jthread(&TransferManager::setupLoop, raw);
   tm->channel_manager_->Start(
-      /*on_channel_ready=*/absl::bind_front(&TransferManager::onChannelReady,
-                                            raw),
-      /*on_connect_failed=*/absl::bind_front(&TransferManager::onConnectFailed,
-                                             raw));
+      [raw](const PeerId& peer, const int32_t local_rail_id,
+            const int32_t remote_rail_id, std::unique_ptr<Channel> ch) {
+        raw->onChannelReady(peer, local_rail_id, remote_rail_id,
+                            /*is_outbound=*/false, std::move(ch));
+      });
   return tm;
 }
 
@@ -284,7 +284,18 @@ void TransferManager::setupPeer(const SetupRequest& req) {
   tracer_.RecordGetPeerHostInfoDone(req.trace_ctx, req.handle);
   static_assert(assumptions::kChannelManagerCallbacksMayRunOnAnyThread);
   for (const ConnectionSpec& spec : specs) {
-    channel_manager_->Connect(spec);
+    channel_manager_->Connect(
+        spec, [this, peer = spec.peer, local_rail_id = spec.local_rail_id,
+               remote_rail_id = spec.remote_rail_id](
+                  absl::StatusOr<std::unique_ptr<Channel>> ch) {
+          if (ch.ok()) {
+            onChannelReady(peer, local_rail_id, remote_rail_id,
+                           /*is_outbound=*/true, std::move(*ch));
+          } else {
+            onConnectFailed(peer, local_rail_id, remote_rail_id,
+                            std::move(ch).status());
+          }
+        });
   }
 }
 

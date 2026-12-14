@@ -11,7 +11,9 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "peregrine/src/internal/base/config.h"
@@ -59,19 +61,28 @@ class Recorder {
   };
 
   void Start(ChannelManager& channel_manager) {
-    channel_manager.Start(
-        [this](const PeerId& peer, int32_t local_rail_id,
-               int32_t remote_rail_id, bool is_outbound,
-               std::unique_ptr<Channel> ch) {
+    channel_manager.Start([this](const PeerId& peer, int32_t local_rail_id,
+                                 int32_t remote_rail_id,
+                                 std::unique_ptr<Channel> ch) {
+      absl::MutexLock lock(mu_);
+      ready_.push_back({peer, local_rail_id, remote_rail_id,
+                        /*is_outbound=*/false, std::move(ch)});
+    });
+  }
+
+  void Connect(ChannelManager& channel_manager, const ConnectionSpec& spec) {
+    channel_manager.Connect(
+        spec, [this, peer = spec.peer, local_rail_id = spec.local_rail_id,
+               remote_rail_id = spec.remote_rail_id](
+                  absl::StatusOr<std::unique_ptr<Channel>> ch) {
           absl::MutexLock lock(mu_);
-          ready_.push_back({peer, local_rail_id, remote_rail_id, is_outbound,
-                            std::move(ch)});
-        },
-        [this](const PeerId& peer, int32_t local_rail_id,
-               int32_t remote_rail_id, absl::Status status) {
-          absl::MutexLock lock(mu_);
-          failed_.push_back(
-              {peer, local_rail_id, remote_rail_id, std::move(status)});
+          if (ch.ok()) {
+            ready_.push_back({peer, local_rail_id, remote_rail_id,
+                              /*is_outbound=*/true, std::move(*ch)});
+          } else {
+            failed_.push_back(
+                {peer, local_rail_id, remote_rail_id, std::move(ch).status()});
+          }
         });
   }
 
@@ -141,7 +152,7 @@ TEST(ChannelManagerTest, BothEndsLearnEachOtherAndRail) {
   Config plan_config;
   plan_config.num_conns_per_peer = kNumChannels;
   for (const ConnectionSpec& spec : PlanConnections(plan_config, a, b)) {
-    a_mgr->Connect(spec);
+    a_rec.Connect(*a_mgr, spec);
   }
 
   std::vector<Recorder::Ready> outbound = a_rec.WaitForReady(kNumChannels);
@@ -187,7 +198,7 @@ TEST(ChannelManagerTest, ReadyChannelCarriesData) {
 
   const std::vector<ConnectionSpec> specs = PlanConnections(Config{}, a, b);
   ASSERT_THAT(specs, Not(IsEmpty()));
-  a_mgr->Connect(specs[0]);
+  a_rec.Connect(*a_mgr, specs[0]);
   std::vector<Recorder::Ready> outbound = a_rec.WaitForReady(1);
   std::vector<Recorder::Ready> inbound = b_rec.WaitForReady(1);
   ASSERT_EQ(outbound.size(), 1);
@@ -221,11 +232,11 @@ TEST(ChannelManagerTest, ConnectInvalidRemoteEndpointFails) {
   rec.Start(*mgr);
 
   const HostInfo peer = LoopbackHost("127.0.0.1:20000");
-  mgr->Connect(ConnectionSpec{
-      .peer = peer.control_plane_listener,
-      .local_rail_id = kNoRail,
-      .remote_rail_id = 2,
-  });
+  rec.Connect(*mgr, ConnectionSpec{
+                        .peer = peer.control_plane_listener,
+                        .local_rail_id = kNoRail,
+                        .remote_rail_id = 2,
+                    });
 
   std::vector<Recorder::Failed> failed = rec.WaitForFailed(1);
   ASSERT_EQ(failed.size(), 1);
@@ -254,7 +265,7 @@ TEST(ChannelManagerTest, ConnectToClosedListenerFails) {
   const std::vector<ConnectionSpec> specs =
       PlanConnections(Config{}, self, gone);
   ASSERT_THAT(specs, Not(IsEmpty()));
-  mgr->Connect(specs[0]);
+  rec.Connect(*mgr, specs[0]);
 
   std::vector<Recorder::Failed> failed = rec.WaitForFailed(1);
   ASSERT_EQ(failed.size(), 1);
@@ -285,7 +296,7 @@ TEST(ChannelManagerTest, ReachingAnotherPeerFails) {
   stale.control_plane_listener = Endpoint::Create("127.0.0.1:10003");
   const std::vector<ConnectionSpec> specs = PlanConnections(Config{}, a, stale);
   ASSERT_THAT(specs, Not(IsEmpty()));
-  a_mgr->Connect(specs[0]);
+  a_rec.Connect(*a_mgr, specs[0]);
 
   std::vector<Recorder::Failed> failed = a_rec.WaitForFailed(1);
   ASSERT_EQ(failed.size(), 1);
@@ -313,6 +324,47 @@ TEST(ChannelManagerTest, DestroyWithPendingHandshake) {
   mgr.reset();
   EXPECT_THAT(rec.WaitForReady(0), IsEmpty());
   EXPECT_EQ(metrics.tcp_connect_failures.Value(), 0);
+}
+
+TEST(ChannelManagerTest, ConnectCallbackReceivesPerAttemptOutcome) {
+  Recorder b_rec;
+  absl::Notification ok_done;
+  absl::StatusOr<std::unique_ptr<Channel>> ok_result;
+  absl::Notification bad_done;
+  absl::Status bad_status;
+  EngineMetrics a_metrics;
+  EngineMetrics b_metrics;
+  HostInfo a = LoopbackHost("127.0.0.1:10001");
+  HostInfo b = LoopbackHost("127.0.0.1:10002");
+  std::unique_ptr<ChannelManager> a_mgr =
+      ChannelManager::Create(Config{}, a, a_metrics);
+  std::unique_ptr<ChannelManager> b_mgr =
+      ChannelManager::Create(Config{}, b, b_metrics);
+  ASSERT_THAT(a_mgr, NotNull());
+  ASSERT_THAT(b_mgr, NotNull());
+  a_mgr->Start(
+      [](const PeerId&, int32_t, int32_t, std::unique_ptr<Channel>) {});
+  b_rec.Start(*b_mgr);
+
+  const std::vector<ConnectionSpec> ok_specs = PlanConnections(Config{}, a, b);
+  ASSERT_THAT(ok_specs, Not(IsEmpty()));
+
+  a_mgr->Connect(ok_specs[0], [&](absl::StatusOr<std::unique_ptr<Channel>> ch) {
+    ok_result = std::move(ch);
+    ok_done.Notify();
+  });
+
+  a_mgr->Connect(ConnectionSpec{.peer = b.control_plane_listener},
+                 [&](absl::StatusOr<std::unique_ptr<Channel>> ch) {
+                   bad_status = ch.status();
+                   bad_done.Notify();
+                 });
+
+  ASSERT_TRUE(ok_done.WaitForNotificationWithTimeout(kWaitTimeout));
+  ASSERT_TRUE(bad_done.WaitForNotificationWithTimeout(kWaitTimeout));
+  ASSERT_TRUE(ok_result.ok()) << ok_result.status();
+  EXPECT_THAT(*ok_result, NotNull());
+  EXPECT_THAT(bad_status, StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 }  // namespace

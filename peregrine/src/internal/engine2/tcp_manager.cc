@@ -191,14 +191,11 @@ TcpManager::~TcpManager() {
   ::close(event_fd_.value());
 }
 
-void TcpManager::Start(OnChannelReadyFn on_channel_ready,
-                       OnConnectFailedFn on_connect_failed) {
+void TcpManager::Start(OnInboundChannelFn on_inbound_channel) {
   static_assert(assumptions::kChannelManagerCallbacksMayRunOnAnyThread);
-  DCHECK(on_channel_ready != nullptr);
-  DCHECK(on_connect_failed != nullptr);
-  DCHECK(on_channel_ready_ == nullptr) << "Start() called twice";
-  on_channel_ready_ = std::move(on_channel_ready);
-  on_connect_failed_ = std::move(on_connect_failed);
+  DCHECK(on_inbound_channel != nullptr);
+  DCHECK(on_inbound_channel_ == nullptr) << "Start() called twice";
+  on_inbound_channel_ = std::move(on_inbound_channel);
   poll_thread_ = util::Jthread([this] { runLoop(); });
 }
 
@@ -212,14 +209,17 @@ void TcpManager::Stop() {
   wake();
 }
 
-void TcpManager::Connect(const ConnectionSpec& spec) {
-  DCHECK(on_channel_ready_ != nullptr) << "Connect() called before Start()";
+void TcpManager::Connect(const ConnectionSpec& spec, OnConnectDoneFn on_done) {
+  DCHECK(on_inbound_channel_ != nullptr) << "Connect() called before Start()";
   bool should_wake = false;
   {
     absl::MutexLock lock(mu_);
     if (ABSL_PREDICT_FALSE(sealed_)) return;
     should_wake = pending_.empty();
-    pending_.push_back(spec);
+    pending_.push_back(PendingConnect{
+        .spec = spec,
+        .on_done = std::move(on_done),
+    });
   }
   if (should_wake) wake();
 }
@@ -230,24 +230,24 @@ void TcpManager::wake() {
 }
 
 void TcpManager::drainPending() {
-  std::vector<ConnectionSpec> batch;
+  std::vector<PendingConnect> batch;
   {
     absl::MutexLock lock(mu_);
     batch.swap(pending_);
   }
-  for (const ConnectionSpec& spec : batch) {
+  for (PendingConnect& req : batch) {
     if (isStopped()) break;
-    startConnect(spec);
+    startConnect(std::move(req));
   }
 }
 
-void TcpManager::startConnect(const ConnectionSpec& spec) {
+void TcpManager::startConnect(PendingConnect req) {
+  const ConnectionSpec& spec = req.spec;
   if (ABSL_PREDICT_FALSE(
           !spec.peer.HasNonzeroIpPort() || !spec.remote_ep.HasNonzeroIpPort() ||
           spec.local_rail_id < kNoRail || spec.remote_rail_id < kNoRail)) {
-    reportConnectFailed(
-        spec.peer, spec.local_rail_id, spec.remote_rail_id,
-        absl::FailedPreconditionError("invalid connection spec"));
+    failConnect(std::move(req.on_done),
+                absl::FailedPreconditionError("invalid connection spec"));
     return;
   }
   auto socket = TcpSocket::Create(spec.remote_ep.GetIpAddr().AddressFamily(),
@@ -255,8 +255,8 @@ void TcpManager::startConnect(const ConnectionSpec& spec) {
   if (ABSL_PREDICT_FALSE(socket == nullptr ||
                          (!spec.local_bind.HasZeroIpAddr() &&
                           socket->Bind(spec.local_bind) < 0))) {
-    reportConnectFailed(spec.peer, spec.local_rail_id, spec.remote_rail_id,
-                        absl::UnavailableError("connect failed"));
+    failConnect(std::move(req.on_done),
+                absl::UnavailableError("connect failed"));
     return;
   }
 
@@ -265,6 +265,7 @@ void TcpManager::startConnect(const ConnectionSpec& spec) {
       .socket = std::move(socket),
       .local_rail_id = spec.local_rail_id,
       .expected = PeerRail{spec.peer, spec.remote_rail_id},
+      .on_done = std::move(req.on_done),
       .expiration = util::MonotonicNow() + kInitTimeout,
   };
   switch (init.socket->Connect(spec.remote_ep)) {
@@ -408,24 +409,24 @@ void TcpManager::finishInit(ChannelInit init, absl::Status status) {
   if (status.ok()) {
     auto ch = std::make_unique<TcpChannel>(std::move(init.socket));
     ch->SetPeer(remote->peer);
-    on_channel_ready_(remote->peer, init.local_rail_id, remote->rail_id,
-                      outbound, std::move(ch));
+    if (outbound) {
+      if (init.on_done != nullptr) std::move(init.on_done)(std::move(ch));
+    } else {
+      on_inbound_channel_(remote->peer, init.local_rail_id, remote->rail_id,
+                          std::move(ch));
+    }
   } else if (outbound) {
     LOG(WARNING) << "channel init to " << init.expected->peer
                  << " failed: " << status;
-    reportConnectFailed(init.expected->peer, init.local_rail_id,
-                        init.expected->rail_id, std::move(status));
+    failConnect(std::move(init.on_done), std::move(status));
   } else {
     LOG(WARNING) << "dropping inbound channel: " << status;
   }
 }
 
-void TcpManager::reportConnectFailed(const PeerId& peer,
-                                     const int32_t local_rail_id,
-                                     const int32_t remote_rail_id,
-                                     absl::Status status) {
+void TcpManager::failConnect(OnConnectDoneFn on_done, absl::Status status) {
   metrics_.tcp_connect_failures.Add(1);
-  on_connect_failed_(peer, local_rail_id, remote_rail_id, std::move(status));
+  if (on_done != nullptr) std::move(on_done)(std::move(status));
 }
 
 void TcpManager::expireInits() {

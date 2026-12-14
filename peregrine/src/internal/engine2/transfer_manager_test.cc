@@ -114,12 +114,11 @@ TEST_F(TransferManagerTest, SubmitGetsHostInfoOncePerPeer) {
   auto peer_cm = ChannelManager::Create(Config{}, peer_info, peer_metrics_);
   ASSERT_THAT(peer_cm, NotNull());
   peer_cm->Start(
-      [&](const PeerId&, int32_t, int32_t, bool, std::unique_ptr<Channel> ch) {
+      [&](const PeerId&, int32_t, int32_t, std::unique_ptr<Channel> ch) {
         absl::MutexLock lock(peer_mu);
         peer_channels.push_back(std::move(ch));
         if (!peer_accepted.HasBeenNotified()) peer_accepted.Notify();
-      },
-      [](const PeerId&, int32_t, int32_t, absl::Status) {});
+      });
 
   absl::Mutex mu;
   std::vector<PeerId> lookups;
@@ -150,12 +149,7 @@ TEST_F(TransferManagerTest, InboundChannelMarksPeerReadyWithoutLookup) {
   auto peer_cm = ChannelManager::Create(Config{}, peer_info, peer_metrics_);
   ASSERT_THAT(peer_cm, NotNull());
   peer_cm->Start(
-      [&](const PeerId&, int32_t, int32_t, bool, std::unique_ptr<Channel> ch) {
-        absl::MutexLock lock(peer_mu);
-        peer_channels.push_back(std::move(ch));
-        if (!peer_connected.HasBeenNotified()) peer_connected.Notify();
-      },
-      [](const PeerId&, int32_t, int32_t, absl::Status) {});
+      [](const PeerId&, int32_t, int32_t, std::unique_ptr<Channel>) {});
 
   absl::Mutex mu;
   std::vector<PeerId> lookups;
@@ -171,7 +165,12 @@ TEST_F(TransferManagerTest, InboundChannelMarksPeerReadyWithoutLookup) {
   const std::vector<ConnectionSpec> specs =
       PlanConnections(Config{}, peer_info, self_);
   ASSERT_FALSE(specs.empty());
-  peer_cm->Connect(specs[0]);
+  peer_cm->Connect(specs[0], [&](absl::StatusOr<std::unique_ptr<Channel>> ch) {
+    ASSERT_TRUE(ch.ok()) << ch.status();
+    absl::MutexLock lock(peer_mu);
+    peer_channels.push_back(std::move(*ch));
+    if (!peer_connected.HasBeenNotified()) peer_connected.Notify();
+  });
   ASSERT_TRUE(peer_connected.WaitForNotificationWithTimeout(kWaitTimeout));
   // Wait briefly for our local poll thread to finish `onChannelReady`.
   absl::SleepFor(absl::Milliseconds(20));
@@ -284,19 +283,17 @@ TEST_F(TransferManagerTest, SubmitConnectsUsingActiveListenerRails) {
       {.rail_id = 0, .if_name = "filtered_out0"},
       {.rail_id = 1, .if_name = "lo"},
   };
-  auto peer_cm = ChannelManager::Create(cfg, peer_info, peer_metrics_);
-  ASSERT_THAT(peer_cm, NotNull());
   absl::Notification peer_accepted;
   int32_t accepted_local_rail = 0;
   int32_t accepted_remote_rail = 0;
-  peer_cm->Start(
-      [&](const PeerId&, int32_t local_rail, int32_t remote_rail, bool,
-          std::unique_ptr<Channel>) {
-        accepted_local_rail = local_rail;
-        accepted_remote_rail = remote_rail;
-        if (!peer_accepted.HasBeenNotified()) peer_accepted.Notify();
-      },
-      [](const PeerId&, int32_t, int32_t, absl::Status) {});
+  auto peer_cm = ChannelManager::Create(cfg, peer_info, peer_metrics_);
+  ASSERT_THAT(peer_cm, NotNull());
+  peer_cm->Start([&](const PeerId&, int32_t local_rail, int32_t remote_rail,
+                     std::unique_ptr<Channel>) {
+    accepted_local_rail = local_rail;
+    accepted_remote_rail = remote_rail;
+    if (!peer_accepted.HasBeenNotified()) peer_accepted.Notify();
+  });
 
   auto tm = TransferManager::Create(
       cfg, local_info, tracker_, metrics_, tracer_,
@@ -322,12 +319,11 @@ TEST_F(TransferManagerTest, ColdStartTracedSubmitRecordsConnSetupStages) {
   auto peer_cm = ChannelManager::Create(cfg, peer_info, peer_metrics_);
   ASSERT_THAT(peer_cm, NotNull());
   peer_cm->Start(
-      [&](const PeerId&, int32_t, int32_t, bool, std::unique_ptr<Channel> ch) {
+      [&](const PeerId&, int32_t, int32_t, std::unique_ptr<Channel> ch) {
         absl::MutexLock lock(accepted_mu);
         peer_channels.push_back(std::move(ch));
         ++accepted_count;
-      },
-      [](const PeerId&, int32_t, int32_t, absl::Status) {});
+      });
 
   auto tm = TransferManager::Create(
       cfg, self_, tracker_, metrics_, tracer_,
@@ -408,12 +404,11 @@ TEST_F(TransferManagerTest, ReconnectsAfterAllChannelsClose) {
   auto peer_cm = ChannelManager::Create(cfg, peer_info, peer_metrics_);
   ASSERT_THAT(peer_cm, NotNull());
   peer_cm->Start(
-      [&](const PeerId&, int32_t, int32_t, bool, std::unique_ptr<Channel> ch) {
+      [&](const PeerId&, int32_t, int32_t, std::unique_ptr<Channel> ch) {
         absl::MutexLock lock(peer_mu);
         peer_channels.push_back(std::move(ch));
         ++accepted_count;
-      },
-      [](const PeerId&, int32_t, int32_t, absl::Status) {});
+      });
 
   absl::Mutex lookup_mu;
   int lookup_count = 0;
@@ -476,12 +471,11 @@ TEST_F(TransferManagerTest,
   auto peer_cm = ChannelManager::Create(cfg, peer_info, peer_metrics_);
   ASSERT_THAT(peer_cm, NotNull());
   peer_cm->Start(
-      [&](const PeerId&, int32_t, int32_t, bool, std::unique_ptr<Channel> ch) {
+      [&](const PeerId&, int32_t, int32_t, std::unique_ptr<Channel> ch) {
         absl::MutexLock lock(peer_mu);
         peer_channels.push_back(std::move(ch));
         ++peer_ready_count;
-      },
-      [](const PeerId&, int32_t, int32_t, absl::Status) {});
+      });
 
   absl::Notification in_lookup;
   absl::Notification release_lookup;
@@ -509,7 +503,12 @@ TEST_F(TransferManagerTest,
   const std::vector<ConnectionSpec> specs =
       PlanConnections(cfg, peer_info, self_);
   ASSERT_FALSE(specs.empty());
-  peer_cm->Connect(specs[0]);
+  peer_cm->Connect(specs[0], [&](absl::StatusOr<std::unique_ptr<Channel>> ch) {
+    ASSERT_TRUE(ch.ok()) << ch.status();
+    absl::MutexLock lock(peer_mu);
+    peer_channels.push_back(std::move(*ch));
+    ++peer_ready_count;
+  });
   {
     absl::MutexLock lock(peer_mu);
     const auto has_inbound = [&]() {
@@ -552,11 +551,10 @@ TEST_F(TransferManagerTest, FailsSentButUnackedPostWhenLastChannelCloses) {
   auto peer_cm = ChannelManager::Create(cfg, peer_info, peer_metrics_);
   ASSERT_THAT(peer_cm, NotNull());
   peer_cm->Start(
-      [&](const PeerId&, int32_t, int32_t, bool, std::unique_ptr<Channel> ch) {
+      [&](const PeerId&, int32_t, int32_t, std::unique_ptr<Channel> ch) {
         absl::MutexLock lock(peer_mu);
         peer_channel = std::move(ch);
-      },
-      [](const PeerId&, int32_t, int32_t, absl::Status) {});
+      });
 
   auto tm = TransferManager::Create(
       cfg, self_, tracker_, metrics_, tracer_,
