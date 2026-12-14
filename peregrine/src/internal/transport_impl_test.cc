@@ -25,7 +25,6 @@
 #include "peregrine/src/api/transport_metrics.h"
 #include "peregrine/src/api/transport_trace.h"
 #include "peregrine/src/api/transport_types.h"
-#include "peregrine/src/internal/base/config.h"
 #include "peregrine/src/internal/transport_impl.h"
 #include "peregrine/src/util/app.h"
 #include "peregrine/src/util/macro.h"

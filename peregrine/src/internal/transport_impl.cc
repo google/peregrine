@@ -30,10 +30,9 @@
 #include "peregrine/src/util/envvar.h"
 
 namespace peregrine::internal {
+
 namespace {
-
 constexpr char kEngine2EnvVar[] = "PEREGRINE_ENGINE2";
-
 }  // namespace
 
 bool TransportImpl::ShouldUseEngine2(const Config& config) {

@@ -94,6 +94,7 @@ int TcpSocket::setBufSize(const int which, const int size) const {
 
 int TcpSocket::setNoDelay() const {
   DCHECK(invariant());
+
   int on = 1;
   if (SetTcpOption(fd_, TCP_NODELAY, &on, sizeof(on)) < 0) {
     const Errno err(errno);
@@ -105,9 +106,9 @@ int TcpSocket::setNoDelay() const {
 
 int TcpSocket::setUserTimeout() const {
   DCHECK(invariant());
-  const unsigned int timeout_ms = kTcpUserTimeoutMs;
-  if (SetTcpOption(fd_, TCP_USER_TIMEOUT, &timeout_ms, sizeof(timeout_ms)) <
-      0) {
+
+  const unsigned int timeoutMs = kTcpUserTimeoutMs;
+  if (SetTcpOption(fd_, TCP_USER_TIMEOUT, &timeoutMs, sizeof(timeoutMs)) < 0) {
     const Errno err(errno);
     LOG(WARNING) << errMsg("set TCP_USER_TIMEOUT", err);
     return -1;
@@ -117,6 +118,7 @@ int TcpSocket::setUserTimeout() const {
 
 int TcpSocket::setKeepAlive() const {
   DCHECK(invariant());
+
   const int on = 1;
   if (SetSocketOption(fd_, SO_KEEPALIVE, &on, sizeof(on)) < 0) {
     const Errno err(errno);
@@ -156,7 +158,6 @@ int TcpSocket::Bind(const Endpoint& local) const {
       return -1;
     }
   }
-
   if ABSL_PREDICT_FALSE (SocketBase::Bind(fd_, local) < 0) {
     const Errno err(errno);
     LOG(WARNING) << errMsg("bind", err);

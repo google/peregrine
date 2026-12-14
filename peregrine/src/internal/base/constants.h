@@ -12,7 +12,7 @@ inline constexpr int kTcpListenBacklog = 8192;
 
 // Max duration (ms) transmitted TCP data may remain unacknowledged before the
 // kernel aborts the connection with ETIMEDOUT.
-inline constexpr unsigned int kTcpUserTimeoutMs = 20000;
+inline constexpr unsigned int kTcpUserTimeoutMs = 20'000;
 
 // TCP keepalive parameters for detecting silently dead peers on idle or
 // receive-only connections (where `TCP_USER_TIMEOUT` does not trigger until
