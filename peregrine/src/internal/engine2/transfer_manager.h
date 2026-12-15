@@ -18,6 +18,7 @@
 #include "peregrine/src/internal/base/config.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
+#include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/channel/channel.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/engine2/active_post.h"
@@ -115,10 +116,13 @@ class TransferManager final {
   void setupPeer(const SetupRequest& req);
 
   // Marks the peer ready, creates a channel session, and hands it to a worker
-  // on the local rail with per-channel close cleanup.
+  // on the local rail.
   void onChannelReady(const PeerId& peer, int32_t local_rail_id,
                       int32_t remote_rail_id, bool is_outbound,
                       std::unique_ptr<Channel> ch);
+
+  // Handles an unexpected channel close reported by a worker thread.
+  void onChannelClosed(int worker_id, const PeerId& peer, ChannelId id);
 
   // Records a connect failure and fails queued posts if no active or in-flight
   // paths remain.

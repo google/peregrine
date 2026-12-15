@@ -18,6 +18,7 @@
 
 #include "gtest/gtest.h"
 #include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "peregrine/src/api/transport_trace.h"
@@ -343,15 +344,23 @@ TEST(WorkerTest, InvokesOnChannelClosedWhenPeerDisconnects) {
   PeerWorkQueue queue;
 
   absl::Notification closed;
-  Worker worker(/*id=*/0, /*rail_id=*/0);
-  worker.AddChannel(
-      std::make_unique<TcpChannelSession>(
-          std::make_unique<SocketPairChannel>(fds[0]), peer, queue, tracker,
-          metrics, tracer, worker.id()),
-      [&]() { closed.Notify(); });
+  PeerId closed_peer;
+  ChannelId closed_id = kInvalidChannelId;
+  Worker worker(/*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{},
+                [&](const PeerId& p, ChannelId cid) {
+                  closed_peer = p;
+                  closed_id = cid;
+                  closed.Notify();
+                });
+  const ChannelId id = worker.AddChannel(std::make_unique<TcpChannelSession>(
+      std::make_unique<SocketPairChannel>(fds[0]), peer, queue, tracker,
+      metrics, tracer, worker.id()));
+  EXPECT_NE(id, kInvalidChannelId);
   ASSERT_EQ(::close(fds[1]), 0);
 
   ASSERT_TRUE(closed.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(closed_peer, peer);
+  EXPECT_EQ(closed_id, id);
 }
 
 TEST(WorkerTest, DestructorDoesNotInvokeOnChannelClosed) {
@@ -368,23 +377,27 @@ TEST(WorkerTest, DestructorDoesNotInvokeOnChannelClosed) {
 
   std::atomic<int> close_count{0};
   {
-    Worker worker(/*id=*/0, /*rail_id=*/0);
-    worker.AddChannel(
-        std::make_unique<TcpChannelSession>(
-            std::make_unique<SocketPairChannel>(fds[0]), peer, queue, tracker,
-            metrics, tracer, worker.id()),
-        [&]() { close_count.fetch_add(1, std::memory_order_relaxed); });
+    Worker worker(/*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{},
+                  [&](const PeerId&, ChannelId) {
+                    close_count.fetch_add(1, std::memory_order_relaxed);
+                  });
+    worker.AddChannel(std::make_unique<TcpChannelSession>(
+        std::make_unique<SocketPairChannel>(fds[0]), peer, queue, tracker,
+        metrics, tracer, worker.id()));
     worker.Wake(peer);
   }
   ASSERT_EQ(::close(fds[1]), 0);
   EXPECT_EQ(close_count.load(std::memory_order_relaxed), 0);
 }
 
-TEST(WorkerTest, NullChannelInvokesOnChannelClosedImmediately) {
-  Worker worker(/*id=*/0, /*rail_id=*/0);
-  bool closed = false;
-  worker.AddChannel(nullptr, [&]() { closed = true; });
-  EXPECT_TRUE(closed);
+TEST(WorkerTest, NullChannelReturnsInvalidIdWithoutCallback) {
+  std::atomic<int> close_count{0};
+  Worker worker(/*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{},
+                [&](const PeerId&, ChannelId) {
+                  close_count.fetch_add(1, std::memory_order_relaxed);
+                });
+  EXPECT_EQ(worker.AddChannel(nullptr), kInvalidChannelId);
+  EXPECT_EQ(close_count.load(std::memory_order_relaxed), 0);
 }
 
 TEST(WorkerTest, StopIsIdempotentAndRemainsSafeToWakeUntilDestroyed) {
@@ -392,6 +405,76 @@ TEST(WorkerTest, StopIsIdempotentAndRemainsSafeToWakeUntilDestroyed) {
   worker.Stop();
   worker.Stop();
   worker.Wake(Endpoint::Create("127.0.0.1:10022"));
+}
+
+TEST(WorkerTest, CloseChannelClosesOnlyTargetWithoutInvokingCallback) {
+  int fds1[2] = {-1, -1};
+  int fds2[2] = {-1, -1};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
+                         fds1),
+            0);
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
+                         fds2),
+            0);
+
+  const PeerId peer = Endpoint::Create("127.0.0.1:10023");
+  EngineMetrics metrics;
+  TraceRecorder tracer(TraceConfig{.sample_every_n = 0});
+  PostTracker tracker(metrics, tracer);
+  PeerWorkQueue queue;
+
+  std::atomic<int> close_count{0};
+  absl::Notification closed;
+  PeerId closed_peer;
+  ChannelId closed_id = kInvalidChannelId;
+  Worker worker(/*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{},
+                [&](const PeerId& p, ChannelId cid) {
+                  closed_peer = p;
+                  closed_id = cid;
+                  close_count.fetch_add(1, std::memory_order_relaxed);
+                  if (!closed.HasBeenNotified()) closed.Notify();
+                });
+
+  const ChannelId id1 = worker.AddChannel(std::make_unique<TcpChannelSession>(
+      std::make_unique<SocketPairChannel>(fds1[0]), peer, queue, tracker,
+      metrics, tracer, worker.id()));
+  const ChannelId id2 = worker.AddChannel(std::make_unique<TcpChannelSession>(
+      std::make_unique<SocketPairChannel>(fds2[0]), peer, queue, tracker,
+      metrics, tracer, worker.id()));
+  EXPECT_NE(id1, kInvalidChannelId);
+  EXPECT_NE(id2, kInvalidChannelId);
+  EXPECT_NE(id1, id2);
+
+  // Closing channel 1 via `CloseChannel` closes its socket without firing its
+  // close callback, while leaving channel 2 untouched.
+  worker.CloseChannel(id1);
+  // Closing invalid, unknown, or already-closed IDs is a no-op.
+  worker.CloseChannel(kInvalidChannelId);
+  worker.CloseChannel(ChannelId(999999));
+  worker.CloseChannel(id1);
+
+  char byte = 0;
+  bool peer1_eof = false;
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  while (!peer1_eof && absl::Now() < deadline) {
+    const ssize_t n = ::recv(fds1[1], &byte, 1, 0);
+    if (n == 0) {
+      peer1_eof = true;
+    } else {
+      absl::SleepFor(absl::Milliseconds(5));
+    }
+  }
+  EXPECT_TRUE(peer1_eof);
+  EXPECT_EQ(close_count.load(std::memory_order_relaxed), 0);
+  EXPECT_FALSE(closed.HasBeenNotified());
+
+  // Channel 2 still reports natural peer disconnects normally.
+  ASSERT_EQ(::close(fds2[1]), 0);
+  ASSERT_TRUE(closed.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(close_count.load(std::memory_order_relaxed), 1);
+  EXPECT_EQ(closed_peer, peer);
+  EXPECT_EQ(closed_id, id2);
+  ASSERT_EQ(::close(fds1[1]), 0);
 }
 
 }  // namespace

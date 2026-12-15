@@ -27,14 +27,18 @@ namespace peregrine::internal::engine2 {
 // Thread-safety: This class is thread-safe.
 class Worker final {
  public:
-  // Invoked once on the worker thread after a channel session is destroyed on
-  // close or registration failure. Not invoked during worker destruction.
-  using OnChannelClosedFn = absl::AnyInvocable<void() &&>;
+  // Invoked on the worker thread after a channel closes due to I/O error/EOF
+  // or fails registration. Not invoked for explicit `CloseChannel()` calls or
+  // worker destruction.
+  using OnChannelClosedFn =
+      absl::AnyInvocable<void(const PeerId& peer, ChannelId id)>;
 
-  // Creates and starts a worker for a local rail. When `cpu_ids` is non-empty,
-  // the worker thread pins itself to that CPU affinity mask; otherwise it stays
-  // unpinned and inherits the process affinity.
-  Worker(int id, int32_t rail_id, std::vector<int> cpu_ids = {});
+  // Creates and starts a worker for a local rail. When a CPU set is provided,
+  // the worker thread pins itself to those CPUs; otherwise it inherits the
+  // process affinity. If a close callback is provided, it runs on the worker
+  // thread for unexpected channel closes and registration failures.
+  Worker(int id, int32_t rail_id, std::vector<int> cpu_ids = {},
+         OnChannelClosedFn on_channel_closed = nullptr);
 
   DISALLOW_COPY(Worker);
   DISALLOW_MOVE(Worker);
@@ -52,28 +56,30 @@ class Worker final {
   // Returns the worker's numeric identifier.
   int id() const { return id_; }
 
-  // Hands a channel session to the worker's event loop and wakes it. If
-  // provided, the close callback runs once when the channel closes or fails
-  // registration.
-  void AddChannel(std::unique_ptr<TcpChannelSession> session,
-                  OnChannelClosedFn on_closed = nullptr)
+  // Hands a channel session to the worker's event loop, wakes it, and returns
+  // a process-unique handle that can later be passed to `CloseChannel()`.
+  // Returns `kInvalidChannelId` if the session is null.
+  ChannelId AddChannel(std::unique_ptr<TcpChannelSession> session)
       ABSL_LOCKS_EXCLUDED(inbox_mu_);
+
+  // Asynchronously closes the active channel matching the given handle without
+  // invoking the worker's close callback. Unknown or already-closed handles
+  // are ignored.
+  void CloseChannel(ChannelId id) ABSL_LOCKS_EXCLUDED(inbox_mu_);
 
   // Signals the worker that a peer has new outgoing work to send.
   void Wake(const PeerId& peer) ABSL_LOCKS_EXCLUDED(inbox_mu_);
 
  private:
-  // Newly handed-off channel session waiting to be registered on the worker
-  // thread.
+  // Newly handed-off session waiting for registration on the worker thread.
   struct NewSession {
+    ChannelId id = kInvalidChannelId;
     std::unique_ptr<TcpChannelSession> session;
-    OnChannelClosedFn on_closed;
   };
 
   // Per-channel state owned exclusively by the worker thread.
   struct SessionEntry {
     std::unique_ptr<TcpChannelSession> session;
-    OnChannelClosedFn on_closed;
     bool in_tx_ready = false;
     bool in_rx_ready = false;
     bool peer_closed = false;
@@ -87,25 +93,26 @@ class Worker final {
   // Runs the worker's event loop until stopped.
   void run();
 
-  // Registers newly handed-off sessions and schedules TX for woken peers.
+  // Processes newly added sessions, pending closes, and woken peers.
   void drainInbox() ABSL_LOCKS_EXCLUDED(inbox_mu_);
 
-  // Adds a file descriptor to the TX/RX runnable queue if not already queued.
-  void scheduleTx(fd_t fd, SessionEntry& entry);
-  void scheduleRx(fd_t fd, SessionEntry& entry);
+  // Adds a channel to the TX/RX runnable queue if not already queued.
+  void scheduleTx(ChannelId id, SessionEntry& entry);
+  void scheduleRx(ChannelId id, SessionEntry& entry);
 
   // Drives one fair round of queued RX / TX sessions.
   void driveReadyRx();
   void driveReadyTx();
 
-  // Unregisters and destroys the session for a file descriptor and invokes its
-  // close callback if set.
-  void closeSession(fd_t fd);
+  // Unregisters and destroys the active session for a channel ID, optionally
+  // invoking its close callback.
+  void closeSession(ChannelId id, bool notify_closed);
 
  private:
   const int id_;
   const int32_t rail_id_;
   const std::vector<int> cpu_ids_;
+  OnChannelClosedFn on_channel_closed_;
   const fd_t wake_fd_;
 
   // Owned event loop and cross-thread wakeup state.
@@ -119,14 +126,15 @@ class Worker final {
   absl::Mutex inbox_mu_;
   bool sleeping_ ABSL_GUARDED_BY(inbox_mu_) = false;
   std::vector<NewSession> new_sessions_ ABSL_GUARDED_BY(inbox_mu_);
+  std::vector<ChannelId> close_ids_ ABSL_GUARDED_BY(inbox_mu_);
   absl::flat_hash_set<PeerId> woken_peers_ ABSL_GUARDED_BY(inbox_mu_);
 
   // Owned and accessed exclusively on the worker thread (torn down after join).
-  absl::flat_hash_map<fd_t, SessionEntry> sessions_;
-  // Reverse index mapping each remote peer to the fds serving it here.
-  absl::flat_hash_map<PeerId, std::vector<fd_t>> peer_fds_;
-  std::deque<fd_t> tx_ready_;
-  std::deque<fd_t> rx_ready_;
+  absl::flat_hash_map<ChannelId, SessionEntry> sessions_;
+  // Reverse index mapping each remote peer to the channels serving it here.
+  absl::flat_hash_map<PeerId, std::vector<ChannelId>> peer_channels_;
+  std::deque<ChannelId> tx_ready_;
+  std::deque<ChannelId> rx_ready_;
 
   util::Jthread thread_;
 };

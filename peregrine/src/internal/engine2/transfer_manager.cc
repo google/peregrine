@@ -12,6 +12,7 @@
 #include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -23,6 +24,7 @@
 #include "peregrine/src/internal/base/config.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
+#include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/channel/channel.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/chunk/header_flatbuf.h"
@@ -133,8 +135,11 @@ TransferManager::TransferManager(
     if (pool == nullptr) pool = std::make_unique<RailWorkers>();
     pool->workers.reserve(pool->workers.size() + workers_per_rail);
     for (size_t i = 0; i < workers_per_rail; ++i) {
-      workers_.push_back(
-          std::make_unique<Worker>(next_worker_id++, rail_id, worker_cpus));
+      const int worker_id = next_worker_id++;
+      workers_.push_back(std::make_unique<Worker>(
+          worker_id, rail_id, worker_cpus,
+          absl::bind_front(&TransferManager::onChannelClosed, this,
+                           worker_id)));
       pool->workers.push_back(workers_.back().get());
     }
   }
@@ -320,9 +325,14 @@ void TransferManager::onChannelReady(const PeerId& peer,
       worker->id(), [&peer_state](std::shared_ptr<ActivePost> post) {
         peer_state.Enqueue(std::move(post));
       });
-  worker->AddChannel(std::move(session), [&peer_state, worker]() {
-    peer_state.OnChannelClosed(worker);
-  });
+  worker->AddChannel(std::move(session));
+}
+
+void TransferManager::onChannelClosed(const int worker_id, const PeerId& peer,
+                                      ChannelId /*id*/) {
+  if (PeerState* peer_state = findPeer(peer); peer_state != nullptr) {
+    peer_state->OnChannelClosed(workers_[worker_id].get());
+  }
 }
 
 void TransferManager::onConnectFailed(const PeerId& peer,

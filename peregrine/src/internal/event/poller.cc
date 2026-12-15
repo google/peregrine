@@ -30,6 +30,16 @@ std::string OkMsg(std::string_view what, fd_t fd) {
 std::string ErrMsg(const std::string_view what, const Errno err) {
   return absl::ErrnoToStatus(err.value(), what).ToString();
 }
+
+int RegisterEvent(const fd_t epoll_fd, const fd_t fd, epoll_event& ev) {
+  if (::epoll_ctl(epoll_fd.value(), EPOLL_CTL_ADD, fd.value(), &ev) < 0) {
+    const Errno err(errno);
+    LOG(ERROR) << ErrMsg("epoll_ctl", err);
+    return -1;
+  }
+  LOG(INFO) << OkMsg("registered", fd);
+  return 0;
+}
 }  // namespace
 
 std::unique_ptr<Poller> Poller::Create() {
@@ -55,13 +65,16 @@ int Poller::Register(const fd_t fd, const uint32_t events) {
       .events = events,
       .data = {.fd = fd.value()},
   };
-  if (::epoll_ctl(epoll_fd_.value(), EPOLL_CTL_ADD, fd.value(), &ev) < 0) {
-    const Errno err(errno);
-    LOG(ERROR) << ErrMsg("epoll_ctl", err);
-    return -1;
-  }
-  LOG(INFO) << OkMsg("registered", fd);
-  return 0;
+  return RegisterEvent(epoll_fd_, fd, ev);
+}
+
+int Poller::Register(const fd_t fd, const uint32_t events,
+                     const uint64_t data) {
+  struct epoll_event ev = {
+      .events = events,
+      .data = {.u64 = data},
+  };
+  return RegisterEvent(epoll_fd_, fd, ev);
 }
 
 int Poller::Unregister(const fd_t fd) {

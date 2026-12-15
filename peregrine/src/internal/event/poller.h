@@ -23,9 +23,16 @@ class Poller {
   DISALLOW_COPY(Poller);
   DISALLOW_MOVE(Poller);
 
-  // Adds a file descriptor to be watched.
+  // Registers a file descriptor to watch; epoll events report the descriptor
+  // itself in `epoll_event::data.fd`.
   // Returns 0 on success, -1 on error.
   int Register(fd_t fd, uint32_t events);
+
+  // Registers a file descriptor with an opaque 64-bit caller token echoed back
+  // in `epoll_event::data.u64`, allowing callers to key state by an immutable
+  // identifier (such as a channel ID) rather than a reusable OS descriptor.
+  // Returns 0 on success, -1 on error.
+  int Register(fd_t fd, uint32_t events, uint64_t data);
 
   // Removes a file descriptor from being watched.
   // Returns 0 on success, -1 on error.

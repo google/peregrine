@@ -27,6 +27,10 @@ DEFINE_STRONG_INT_TYPE(chunk_t, uint32_t);
 // Socket file descriptor.
 DEFINE_STRONG_INT_TYPE(fd_t, int);
 
+// `ChannelId` uniquely identifies a data-plane channel within one process.
+DEFINE_STRONG_INT_TYPE(ChannelId, uint64_t);
+inline constexpr ChannelId kInvalidChannelId(0);
+
 }  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_BASE_TYPES_H_
