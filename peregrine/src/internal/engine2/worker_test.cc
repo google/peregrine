@@ -17,8 +17,8 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
-#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "peregrine/src/api/transport_trace.h"
@@ -407,7 +407,7 @@ TEST(WorkerTest, StopIsIdempotentAndRemainsSafeToWakeUntilDestroyed) {
   worker.Wake(Endpoint::Create("127.0.0.1:10022"));
 }
 
-TEST(WorkerTest, CloseChannelClosesOnlyTargetWithoutInvokingCallback) {
+TEST(WorkerTest, CloseChannelClosesOnlyTargetAndInvokesCallbackOnce) {
   int fds1[2] = {-1, -1};
   int fds2[2] = {-1, -1};
   ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
@@ -423,16 +423,12 @@ TEST(WorkerTest, CloseChannelClosesOnlyTargetWithoutInvokingCallback) {
   PostTracker tracker(metrics, tracer);
   PeerWorkQueue queue;
 
-  std::atomic<int> close_count{0};
-  absl::Notification closed;
-  PeerId closed_peer;
-  ChannelId closed_id = kInvalidChannelId;
+  absl::Mutex mu;
+  std::vector<std::pair<PeerId, ChannelId>> closed_events;
   Worker worker(/*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{},
                 [&](const PeerId& p, ChannelId cid) {
-                  closed_peer = p;
-                  closed_id = cid;
-                  close_count.fetch_add(1, std::memory_order_relaxed);
-                  if (!closed.HasBeenNotified()) closed.Notify();
+                  absl::MutexLock lock(mu);
+                  closed_events.emplace_back(p, cid);
                 });
 
   const ChannelId id1 = worker.AddChannel(std::make_unique<TcpChannelSession>(
@@ -445,35 +441,44 @@ TEST(WorkerTest, CloseChannelClosesOnlyTargetWithoutInvokingCallback) {
   EXPECT_NE(id2, kInvalidChannelId);
   EXPECT_NE(id1, id2);
 
-  // Closing channel 1 via `CloseChannel` closes its socket without firing its
-  // close callback, while leaving channel 2 untouched.
+  // Closing channel 1 via `CloseChannel` closes its socket and invokes the
+  // close callback once, while duplicate/invalid/unknown closes are no-ops and
+  // channel 2 stays open.
   worker.CloseChannel(id1);
-  // Closing invalid, unknown, or already-closed IDs is a no-op.
   worker.CloseChannel(kInvalidChannelId);
   worker.CloseChannel(ChannelId(999999));
   worker.CloseChannel(id1);
 
-  char byte = 0;
-  bool peer1_eof = false;
-  const absl::Time deadline = absl::Now() + absl::Seconds(10);
-  while (!peer1_eof && absl::Now() < deadline) {
-    const ssize_t n = ::recv(fds1[1], &byte, 1, 0);
-    if (n == 0) {
-      peer1_eof = true;
-    } else {
-      absl::SleepFor(absl::Milliseconds(5));
-    }
+  {
+    absl::MutexLock lock(mu);
+    const auto has_one = [&]() {
+      mu.AssertHeld();
+      return !closed_events.empty();
+    };
+    ASSERT_TRUE(
+        mu.AwaitWithTimeout(absl::Condition(&has_one), absl::Seconds(10)));
+    EXPECT_EQ(closed_events.size(), 1);
+    EXPECT_EQ(closed_events[0].first, peer);
+    EXPECT_EQ(closed_events[0].second, id1);
   }
-  EXPECT_TRUE(peer1_eof);
-  EXPECT_EQ(close_count.load(std::memory_order_relaxed), 0);
-  EXPECT_FALSE(closed.HasBeenNotified());
+
+  char byte = 0;
+  EXPECT_EQ(::recv(fds1[1], &byte, 1, 0), 0);
 
   // Channel 2 still reports natural peer disconnects normally.
   ASSERT_EQ(::close(fds2[1]), 0);
-  ASSERT_TRUE(closed.WaitForNotificationWithTimeout(absl::Seconds(10)));
-  EXPECT_EQ(close_count.load(std::memory_order_relaxed), 1);
-  EXPECT_EQ(closed_peer, peer);
-  EXPECT_EQ(closed_id, id2);
+  {
+    absl::MutexLock lock(mu);
+    const auto has_two = [&]() {
+      mu.AssertHeld();
+      return closed_events.size() >= 2;
+    };
+    ASSERT_TRUE(
+        mu.AwaitWithTimeout(absl::Condition(&has_two), absl::Seconds(10)));
+    EXPECT_EQ(closed_events.size(), 2);
+    EXPECT_EQ(closed_events[1].first, peer);
+    EXPECT_EQ(closed_events[1].second, id2);
+  }
   ASSERT_EQ(::close(fds1[1]), 0);
 }
 

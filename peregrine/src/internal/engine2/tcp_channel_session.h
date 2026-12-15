@@ -49,8 +49,9 @@ class TcpChannelSession final {
   DISALLOW_COPY(TcpChannelSession);
   DISALLOW_MOVE(TcpChannelSession);
 
-  // Fails any in-flight outgoing or unacked incoming posts and releases any
-  // mid-read incoming chunk.
+  // Releases any mid-read incoming chunk and drops in-flight post references
+  // without failing posts directly; peer teardown fails posts once all channels
+  // for the peer have closed.
   ~TcpChannelSession();
 
   // Returns the remote peer served by this session.
@@ -141,22 +142,9 @@ class TcpChannelSession final {
       }
     }
 
-    void FailAll(PostTracker& tracker) {
+    void Clear() {
       pending_.clear();
       inflight_.clear();
-      const ActivePost* prev = nullptr;
-      for (const auto& [_, post] : inflight_acks_) {
-        if (post.get() != prev) {
-          prev = post.get();
-          tracker.Fail(post->peer(), post->handle(), post->is_initiator());
-        }
-      }
-      for (const auto& [_, post] : pending_acks_) {
-        if (post.get() != prev) {
-          prev = post.get();
-          tracker.Fail(post->peer(), post->handle(), post->is_initiator());
-        }
-      }
       inflight_acks_.clear();
       pending_acks_.clear();
     }
@@ -264,7 +252,8 @@ class TcpChannelSession final {
   // Completes the current incoming payload and advances receive state.
   void onPayload();
 
-  // Fails any in-flight outgoing post and releases any acquired incoming chunk.
+  // Releases any acquired incoming chunk and drops in-flight post references
+  // without failing posts directly.
   void abortInFlight();
 
   // `TraceRecorder` / `ChromeTraceExporter` identify sender tracks by positive
