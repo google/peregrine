@@ -10,7 +10,7 @@ namespace peregrine::internal::engine2::assumptions {
 // through `GetPeerHostInfoFn` (peer_discovery.h). In production this calls
 // `Control::GetPeerHostInfo`, which is a synchronous RPC with a local cache.
 //
-// `TransferManager` invokes `GetPeerHostInfoFn` on a dedicated setup thread so
+// `PeerConnector` invokes `GetPeerHostInfoFn` on a dedicated lookup thread so
 // app threads calling `Engine::Enqueue()` never block on network lookups.
 // Lookup implementations must be bounded in time (e.g. RPC deadline) so one
 // unreachable peer does not stall setup for other peers indefinitely.
