@@ -79,6 +79,7 @@ cc_test(
         "//peregrine/src/api:transport_metrics",
         "//peregrine/src/api:transport_trace",
         "//peregrine/src/api:transport_types",
+        "//peregrine/src/api:transport_util",
         "//peregrine/src/util:app",
         "//peregrine/src/util:macro",
         "//peregrine/src/util:thread",

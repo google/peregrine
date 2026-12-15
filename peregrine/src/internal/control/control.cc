@@ -211,10 +211,12 @@ absl::StatusOr<HostInfo> Control::GetPeerHostInfo(const Endpoint& peer) {
   }
 
   // Fast-path: peer host info already cached.
+  uint64_t invalidation_gen = 0;
   {
     absl::MutexLock _(peer_hosts_mu_);
     const auto it = peer_hosts_.find(peer);
     if ABSL_PREDICT_TRUE (it != peer_hosts_.end()) return it->second;
+    invalidation_gen = peer_hosts_invalidation_gen_;
   }
 
   // Slow-path: fetch peer host info using grpc.
@@ -237,10 +239,18 @@ absl::StatusOr<HostInfo> Control::GetPeerHostInfo(const Endpoint& peer) {
     DCHECK_EQ(peer_info.control_plane_listener, peer);
     {
       absl::MutexLock _(peer_hosts_mu_);
-      peer_hosts_.insert_or_assign(peer, peer_info);
+      if (peer_hosts_invalidation_gen_ == invalidation_gen) {
+        peer_hosts_.insert_or_assign(peer, peer_info);
+      }
     }
     return peer_info;
   }
+}
+
+void Control::InvalidatePeerHostInfo(const Endpoint& peer) {
+  absl::MutexLock _(peer_hosts_mu_);
+  ++peer_hosts_invalidation_gen_;
+  peer_hosts_.erase(peer);
 }
 
 absl::StatusOr<PspToken> Control::ExchangePspTokens(const PspToken& self_token,

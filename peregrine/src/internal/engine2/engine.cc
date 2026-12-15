@@ -78,7 +78,8 @@ std::unique_ptr<Engine> Engine::Create(
     const Config& config, HostInfo& self,
     GetPeerHostInfoFn get_peer_host_info_fn,
     RecvPostCallback recv_post_callback,
-    ResolveAddrCallback resolve_addr_callback) {
+    ResolveAddrCallback resolve_addr_callback,
+    InvalidatePeerHostInfoFn invalidate_peer_host_info_fn) {
   if (ABSL_PREDICT_FALSE(!config.IsValid())) {
     LOG(ERROR) << "invalid config";
     return nullptr;
@@ -103,7 +104,8 @@ std::unique_ptr<Engine> Engine::Create(
                                   std::move(resolve_addr_callback)));
   engine->transfer_manager_ = TransferManager::Create(
       config, self, engine->tracker_, engine->metrics_, engine->tracer_,
-      std::move(get_peer_host_info_fn));
+      std::move(get_peer_host_info_fn),
+      std::move(invalidate_peer_host_info_fn));
   if (ABSL_PREDICT_FALSE(engine->transfer_manager_ == nullptr)) {
     LOG(ERROR) << "failed to create transfer manager";
     return nullptr;

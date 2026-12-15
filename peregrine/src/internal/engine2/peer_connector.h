@@ -60,10 +60,14 @@ class PeerConnector final {
 
   // Creates a peer connector and binds data-plane listeners on the local host
   // info without starting background threads yet. The host info, metrics, and
-  // tracer must outlive the connector. Returns nullptr on failure.
+  // tracer must outlive the connector. When a host-info invalidation callback
+  // is supplied, it runs on the control thread before peer teardown completes
+  // so subsequent reconnects re-fetch fresh data-plane endpoints. Returns
+  // nullptr on failure.
   static std::unique_ptr<PeerConnector> Create(
       const Config& config, HostInfo& self, EngineMetrics& metrics,
-      TraceRecorder& tracer, GetPeerHostInfoFn get_peer_host_info_fn);
+      TraceRecorder& tracer, GetPeerHostInfoFn get_peer_host_info_fn,
+      InvalidatePeerHostInfoFn invalidate_peer_host_info_fn = nullptr);
 
   DISALLOW_COPY(PeerConnector);
   DISALLOW_MOVE(PeerConnector);
@@ -160,6 +164,7 @@ class PeerConnector final {
  private:
   PeerConnector(const Config& config, const HostInfo& self,
                 TraceRecorder& tracer, GetPeerHostInfoFn get_peer_host_info_fn,
+                InvalidatePeerHostInfoFn invalidate_peer_host_info_fn,
                 std::unique_ptr<ChannelManager> channel_manager);
 
   // Appends an event for serialized processing on the control thread, dropping
@@ -187,8 +192,9 @@ class PeerConnector final {
   void onChannelReady(const PeerId& peer, PeerConn& conn, int32_t local_rail_id,
                       std::unique_ptr<Channel> ch);
 
-  // Evicts a peer's control-plane state so stale async completions are ignored
-  // and invokes the peer-dead callback.
+  // Evicts a peer's control-plane state so stale async completions are ignored,
+  // invalidates any cached host info so retries re-fetch fresh endpoints, and
+  // invokes the peer-dead callback.
   void teardownPeer(PeerId peer);
 
   // Channel manager inbound callback entry point.
@@ -200,6 +206,7 @@ class PeerConnector final {
   const HostInfo& self_;
   TraceRecorder& tracer_;
   GetPeerHostInfoFn get_peer_host_info_fn_;
+  InvalidatePeerHostInfoFn invalidate_peer_host_info_fn_;
 
   // Registered once in `Start()` before background threads begin.
   OnChannelReadyFn on_channel_ready_;

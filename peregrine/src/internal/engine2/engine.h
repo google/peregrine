@@ -56,7 +56,8 @@ class Engine final {
       const Config& config, HostInfo& self,
       GetPeerHostInfoFn get_peer_host_info_fn,
       RecvPostCallback recv_post_callback = nullptr,
-      ResolveAddrCallback resolve_addr_callback = nullptr);
+      ResolveAddrCallback resolve_addr_callback = nullptr,
+      InvalidatePeerHostInfoFn invalidate_peer_host_info_fn = nullptr);
 
   DISALLOW_COPY(Engine);
   DISALLOW_MOVE(Engine);

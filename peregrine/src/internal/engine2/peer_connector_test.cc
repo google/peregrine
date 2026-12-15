@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -786,6 +787,102 @@ TEST_F(PeerConnectorTest, CapsPendingInboundChannelsWhileClosing) {
   absl::MutexLock lock(mu);
   EXPECT_EQ(dead_count, 1);
   EXPECT_EQ(channel_ids.size(), 4);
+}
+
+TEST_F(PeerConnectorTest, InvalidatesHostInfoBeforeOnPeerDead) {
+  Config cfg;
+  cfg.allowed_devices = {"lo"};
+
+  absl::Mutex peer_mu;
+  std::vector<std::unique_ptr<Channel>> peer_channels;
+  HostInfo peer_info;
+  peer_info.control_plane_listener = Endpoint::Create("127.0.0.1:21000");
+  peer_info.tcp_nics = {{.rail_id = 0, .if_name = "lo"}};
+  auto peer_cm = ChannelManager::Create(cfg, peer_info, peer_metrics_);
+  ASSERT_THAT(peer_cm, NotNull());
+  peer_cm->Start(
+      [&](const PeerId&, int32_t, int32_t, std::unique_ptr<Channel> ch) {
+        absl::MutexLock lock(peer_mu);
+        peer_channels.push_back(std::move(ch));
+      });
+
+  absl::Mutex mu;
+  std::vector<std::string> events;
+  std::vector<PeerId> invalidated_peers;
+  ChannelId next_id(1);
+  std::vector<ChannelId> channel_ids;
+  bool fail_lookup = false;
+
+  auto connector = PeerConnector::Create(
+      cfg, self_, metrics_, tracer_,
+      [&](const PeerId&) -> absl::StatusOr<HostInfo> {
+        absl::MutexLock lock(mu);
+        if (fail_lookup) return absl::UnavailableError("peer down");
+        return peer_info;
+      },
+      [&](const PeerId& peer) {
+        absl::MutexLock lock(mu);
+        events.push_back("invalidate");
+        invalidated_peers.push_back(peer);
+      });
+  ASSERT_THAT(connector, NotNull());
+
+  connector->Start(
+      [&](const PeerId&, int32_t, std::unique_ptr<Channel>) {
+        absl::MutexLock lock(mu);
+        const ChannelId id = next_id;
+        next_id = ChannelId(next_id.value() + 1);
+        channel_ids.push_back(id);
+        return id;
+      },
+      [](const PeerId&) {},
+      [&](const PeerId&) {
+        absl::MutexLock lock(mu);
+        events.push_back("dead");
+      });
+
+  // 1. Active-channel teardown invalidates cached host info before onPeerDead.
+  const PeerId peer = peer_info.control_plane_listener;
+  connector->RequestConnect(peer);
+  ChannelId established_id = kInvalidChannelId;
+  {
+    absl::MutexLock lock(mu);
+    const auto ready = [&]() {
+      mu.AssertHeld();
+      return !channel_ids.empty();
+    };
+    ASSERT_TRUE(mu.AwaitWithTimeout(absl::Condition(&ready), kWaitTimeout));
+    established_id = channel_ids[0];
+  }
+  connector->OnChannelClosed(peer, established_id);
+  {
+    absl::MutexLock lock(mu);
+    const auto done = [&]() {
+      mu.AssertHeld();
+      return events.size() >= 2;
+    };
+    ASSERT_TRUE(mu.AwaitWithTimeout(absl::Condition(&done), kWaitTimeout));
+    EXPECT_THAT(events, ElementsAre("invalidate", "dead"));
+    EXPECT_THAT(invalidated_peers, ElementsAre(peer));
+    events.clear();
+    invalidated_peers.clear();
+    fail_lookup = true;
+  }
+
+  // 2. Setup failure teardown also invalidates before onPeerDead.
+  connector->RequestConnect(peer);
+  {
+    absl::MutexLock lock(mu);
+    const auto done = [&]() {
+      mu.AssertHeld();
+      return events.size() >= 2;
+    };
+    ASSERT_TRUE(mu.AwaitWithTimeout(absl::Condition(&done), kWaitTimeout));
+    EXPECT_THAT(events, ElementsAre("invalidate", "dead"));
+    EXPECT_THAT(invalidated_peers, ElementsAre(peer));
+  }
+
+  connector->Stop();
 }
 
 }  // namespace

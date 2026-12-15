@@ -67,9 +67,11 @@ size_t TargetWorkersForRail(const bool is_loopback,
 std::unique_ptr<TransferManager> TransferManager::Create(
     const Config& config, HostInfo& self, PostTracker& tracker,
     EngineMetrics& metrics, TraceRecorder& tracer,
-    GetPeerHostInfoFn get_peer_host_info_fn) {
+    GetPeerHostInfoFn get_peer_host_info_fn,
+    InvalidatePeerHostInfoFn invalidate_peer_host_info_fn) {
   std::unique_ptr<PeerConnector> peer_connector = PeerConnector::Create(
-      config, self, metrics, tracer, std::move(get_peer_host_info_fn));
+      config, self, metrics, tracer, std::move(get_peer_host_info_fn),
+      std::move(invalidate_peer_host_info_fn));
   if (ABSL_PREDICT_FALSE(peer_connector == nullptr)) {
     LOG(ERROR) << "failed to create peer connector";
     return nullptr;

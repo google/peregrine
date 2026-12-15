@@ -2,6 +2,7 @@
 
 #include <sys/socket.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -9,18 +10,25 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "grpcpp/security/credentials.h"
 #include "grpcpp/security/server_credentials.h"
 #include "peregrine/src/internal/base/config.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/base/nicinfo.h"
+#include "peregrine/src/internal/control/grpc_server.h"
+#include "peregrine/src/internal/control/message.h"
 #include "peregrine/src/internal/control/message.pb.h"
 #include "peregrine/src/internal/control/message_internal.pb.h"
 #include "peregrine/src/internal/socket/psp/psp.h"
+#include "peregrine/src/util/thread.h"
 #include "peregrine/src/util/util.h"
 
 namespace peregrine::internal::testing {
@@ -96,6 +104,134 @@ TEST_F(ControlTest, GetPeerHostInfoSuccess) {
   ASSERT_EQ(cached_a_or->data_plane_listeners.size(), 1);
   EXPECT_EQ(cached_a_or->data_plane_listeners[0],
             host_a.data_plane_listeners[0]);
+}
+
+TEST_F(ControlTest, InvalidatePeerHostInfoRefetchesUpdatedHostInfo) {
+  const uint16_t port_a = util::FindFreePort(AF_INET, /*tcp=*/true);
+  const uint16_t port_b = util::FindFreePort(AF_INET, /*tcp=*/true);
+  ASSERT_GT(port_a, 0);
+  ASSERT_GT(port_b, 0);
+
+  HostInfo host_a = {
+      .control_plane_listener =
+          Endpoint::Create(absl::StrCat("127.0.0.1:", port_a)),
+      .data_plane_listeners = {NicInfo::Create("lo/ip/127.0.0.1:20001")},
+  };
+  const Endpoint peer_b = Endpoint::Create(absl::StrCat("127.0.0.1:", port_b));
+  HostInfo host_b_old = {
+      .control_plane_listener = peer_b,
+      .data_plane_listeners = {NicInfo::Create("lo/ip/127.0.0.1:20002")},
+  };
+
+  auto ctrl_a = Control::Create(config_, host_a, creds_a_);
+  ASSERT_NE(ctrl_a, nullptr);
+  ASSERT_TRUE(ctrl_a->Start());
+
+  // Invalidating an unknown or invalid peer is a safe no-op.
+  ctrl_a->InvalidatePeerHostInfo(Endpoint());
+  ctrl_a->InvalidatePeerHostInfo(peer_b);
+
+  {
+    auto ctrl_b_old = Control::Create(config_, host_b_old, creds_b_);
+    ASSERT_NE(ctrl_b_old, nullptr);
+    ASSERT_TRUE(ctrl_b_old->Start());
+
+    auto resolved = ctrl_a->GetPeerHostInfo(peer_b);
+    ASSERT_TRUE(resolved.ok()) << resolved.status();
+    EXPECT_EQ(resolved->data_plane_listeners, host_b_old.data_plane_listeners);
+  }
+
+  // Restart Node B on the same control-plane port with a new data-plane port.
+  HostInfo host_b_new = {
+      .control_plane_listener = peer_b,
+      .data_plane_listeners = {NicInfo::Create("lo/ip/127.0.0.1:20003")},
+  };
+  auto ctrl_b_new = Control::Create(config_, host_b_new, creds_b_);
+  ASSERT_NE(ctrl_b_new, nullptr);
+  ASSERT_TRUE(ctrl_b_new->Start());
+
+  // Before invalidation, the cached entry still returns the old listener.
+  auto stale = ctrl_a->GetPeerHostInfo(peer_b);
+  ASSERT_TRUE(stale.ok()) << stale.status();
+  EXPECT_EQ(stale->data_plane_listeners, host_b_old.data_plane_listeners);
+
+  // After invalidation, the lookup re-fetches over gRPC and sees the new port.
+  ctrl_a->InvalidatePeerHostInfo(peer_b);
+  auto refreshed = ctrl_a->GetPeerHostInfo(peer_b);
+  ASSERT_TRUE(refreshed.ok()) << refreshed.status();
+  EXPECT_EQ(refreshed->data_plane_listeners, host_b_new.data_plane_listeners);
+}
+
+TEST_F(ControlTest, InvalidateDuringInFlightLookupSkipsStaleCacheInsert) {
+  const uint16_t port_a = util::FindFreePort(AF_INET, /*tcp=*/true);
+  const uint16_t port_b = util::FindFreePort(AF_INET, /*tcp=*/true);
+  ASSERT_GT(port_a, 0);
+  ASSERT_GT(port_b, 0);
+
+  HostInfo host_a = {
+      .control_plane_listener =
+          Endpoint::Create(absl::StrCat("127.0.0.1:", port_a)),
+      .data_plane_listeners = {NicInfo::Create("lo/ip/127.0.0.1:20001")},
+  };
+  const Endpoint peer_b = Endpoint::Create(absl::StrCat("127.0.0.1:", port_b));
+  const HostInfo host_b_old = {
+      .control_plane_listener = peer_b,
+      .data_plane_listeners = {NicInfo::Create("lo/ip/127.0.0.1:20002")},
+  };
+  const HostInfo host_b_new = {
+      .control_plane_listener = peer_b,
+      .data_plane_listeners = {NicInfo::Create("lo/ip/127.0.0.1:20003")},
+  };
+
+  absl::Notification first_rpc_started;
+  absl::Notification release_first_rpc;
+  std::atomic<int> rpc_count{0};
+
+  auto server_or = GrpcServer::Create(
+      peer_b, creds_b_.server_creds,
+      [&](const proto::ReqMsg&, proto::RespMsg* resp) -> absl::Status {
+        const int call = rpc_count.fetch_add(1, std::memory_order_relaxed);
+        if (call == 0) {
+          first_rpc_started.Notify();
+          release_first_rpc.WaitForNotification();
+          if (!Message::Serialize(host_b_old, *resp->mutable_host_info())) {
+            return absl::InternalError("serialize old host info");
+          }
+          return absl::OkStatus();
+        }
+        if (!Message::Serialize(host_b_new, *resp->mutable_host_info())) {
+          return absl::InternalError("serialize new host info");
+        }
+        return absl::OkStatus();
+      });
+  ASSERT_TRUE(server_or.ok()) << server_or.status();
+
+  auto ctrl_a = Control::Create(config_, host_a, creds_a_);
+  ASSERT_NE(ctrl_a, nullptr);
+  ASSERT_TRUE(ctrl_a->Start());
+
+  absl::StatusOr<HostInfo> first_result;
+  util::Jthread lookup_thread(
+      [&] { first_result = ctrl_a->GetPeerHostInfo(peer_b); });
+  absl::Cleanup release_guard = [&] {
+    if (!release_first_rpc.HasBeenNotified()) release_first_rpc.Notify();
+  };
+
+  ASSERT_TRUE(first_rpc_started.WaitForNotificationWithTimeout(
+      absl::Seconds(10)));
+  ctrl_a->InvalidatePeerHostInfo(peer_b);
+  release_first_rpc.Notify();
+  lookup_thread.join();
+
+  // The in-flight lookup still returns its result, but must not cache it.
+  ASSERT_TRUE(first_result.ok()) << first_result.status();
+  EXPECT_EQ(first_result->data_plane_listeners, host_b_old.data_plane_listeners);
+
+  auto second_result = ctrl_a->GetPeerHostInfo(peer_b);
+  ASSERT_TRUE(second_result.ok()) << second_result.status();
+  EXPECT_EQ(second_result->data_plane_listeners,
+            host_b_new.data_plane_listeners);
+  EXPECT_EQ(rpc_count.load(), 2);
 }
 
 TEST_F(ControlTest, GetPeerHostInfoFailure) {

@@ -80,6 +80,12 @@ class Control final {
   absl::StatusOr<HostInfo> GetPeerHostInfo(const Endpoint& peer)
       ABSL_LOCKS_EXCLUDED(peer_hosts_mu_);
 
+  // Evicts any cached host info for a peer so subsequent lookups re-fetch fresh
+  // data-plane endpoints over the control plane (for example, after a peer
+  // restarts on new ephemeral data-plane ports).
+  void InvalidatePeerHostInfo(const Endpoint& peer)
+      ABSL_LOCKS_EXCLUDED(peer_hosts_mu_);
+
   // Exchanges psp tokens with the `peer` endpoint.
   absl::StatusOr<PspToken> ExchangePspTokens(const PspToken& self_token,
                                              const Endpoint& peer_target,
@@ -169,6 +175,11 @@ class Control final {
   absl::Mutex peer_hosts_mu_;
   absl::flat_hash_map<Endpoint, HostInfo> peer_hosts_
       ABSL_GUARDED_BY(peer_hosts_mu_);
+  // Bumped on each invalidation so an in-flight lookup that started earlier
+  // skips re-populating the cache with stale host info.
+  // TODO: Make this generation counter per-peer if GetPeerHostInfo() lookups
+  // become concurrent.
+  uint64_t peer_hosts_invalidation_gen_ ABSL_GUARDED_BY(peer_hosts_mu_) = 0;
 
   absl::Mutex psp_handler_mu_;
   PspTcpHandler psp_tcp_handler_ ABSL_GUARDED_BY(psp_handler_mu_);

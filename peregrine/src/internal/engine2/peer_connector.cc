@@ -36,7 +36,8 @@ namespace peregrine::internal::engine2 {
 
 std::unique_ptr<PeerConnector> PeerConnector::Create(
     const Config& config, HostInfo& self, EngineMetrics& metrics,
-    TraceRecorder& tracer, GetPeerHostInfoFn get_peer_host_info_fn) {
+    TraceRecorder& tracer, GetPeerHostInfoFn get_peer_host_info_fn,
+    InvalidatePeerHostInfoFn invalidate_peer_host_info_fn) {
   if (ABSL_PREDICT_FALSE(!config.IsValid())) {
     LOG(ERROR) << "invalid config";
     return nullptr;
@@ -51,19 +52,21 @@ std::unique_ptr<PeerConnector> PeerConnector::Create(
     LOG(ERROR) << "failed to create channel manager";
     return nullptr;
   }
-  return absl::WrapUnique(new PeerConnector(config, self, tracer,
-                                            std::move(get_peer_host_info_fn),
-                                            std::move(channel_manager)));
+  return absl::WrapUnique(new PeerConnector(
+      config, self, tracer, std::move(get_peer_host_info_fn),
+      std::move(invalidate_peer_host_info_fn), std::move(channel_manager)));
 }
 
-PeerConnector::PeerConnector(const Config& config, const HostInfo& self,
-                             TraceRecorder& tracer,
-                             GetPeerHostInfoFn get_peer_host_info_fn,
-                             std::unique_ptr<ChannelManager> channel_manager)
+PeerConnector::PeerConnector(
+    const Config& config, const HostInfo& self, TraceRecorder& tracer,
+    GetPeerHostInfoFn get_peer_host_info_fn,
+    InvalidatePeerHostInfoFn invalidate_peer_host_info_fn,
+    std::unique_ptr<ChannelManager> channel_manager)
     : config_(config),
       self_(self),
       tracer_(tracer),
       get_peer_host_info_fn_(std::move(get_peer_host_info_fn)),
+      invalidate_peer_host_info_fn_(std::move(invalidate_peer_host_info_fn)),
       channel_manager_(std::move(channel_manager)) {}
 
 PeerConnector::~PeerConnector() { Stop(); }
@@ -360,6 +363,9 @@ void PeerConnector::onChannelReady(const PeerId& peer, PeerConn& conn,
 
 void PeerConnector::teardownPeer(const PeerId peer) {
   peer_conns_.erase(peer);
+  if (invalidate_peer_host_info_fn_ != nullptr) {
+    invalidate_peer_host_info_fn_(peer);
+  }
   on_peer_dead_(peer);
 }
 

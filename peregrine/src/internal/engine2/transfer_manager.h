@@ -49,7 +49,8 @@ class TransferManager final {
   static std::unique_ptr<TransferManager> Create(
       const Config& config, HostInfo& self, PostTracker& tracker,
       EngineMetrics& metrics, TraceRecorder& tracer,
-      GetPeerHostInfoFn get_peer_host_info_fn);
+      GetPeerHostInfoFn get_peer_host_info_fn,
+      InvalidatePeerHostInfoFn invalidate_peer_host_info_fn = nullptr);
 
   DISALLOW_COPY(TransferManager);
   DISALLOW_MOVE(TransferManager);

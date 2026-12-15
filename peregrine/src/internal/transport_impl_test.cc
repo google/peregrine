@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -25,6 +26,7 @@
 #include "peregrine/src/api/transport_metrics.h"
 #include "peregrine/src/api/transport_trace.h"
 #include "peregrine/src/api/transport_types.h"
+#include "peregrine/src/api/transport_util.h"
 #include "peregrine/src/internal/transport_impl.h"
 #include "peregrine/src/util/app.h"
 #include "peregrine/src/util/macro.h"
@@ -352,6 +354,90 @@ TEST(TransportImplEngine2Test, WriteWithCallbackMetricsTraceAndMemoryReg) {
 
   EXPECT_THAT(st.UnregisterMemory(sender.DataPtr()), IsOk());
   EXPECT_THAT(rt.UnregisterMemory(receiver.DataPtr()), IsOk());
+}
+
+TEST(TransportImplEngine2Test, ReconnectsAfterPeerRestartsOnNewDataPlanePort) {
+  ScopedEnvVar env(kEngine2EnvVar, "1");
+  constexpr size_t kBufSize = 32 * 1024;
+  constexpr Metadata kMeta = {7, 8, 9};
+
+  util::App sender(kBufSize, /*num_conns_per_peer=*/2);
+  sender.GenData();
+  Transport& st = sender.GetTransport();
+
+  std::string peer_endpoint;
+  {
+    std::vector<Byte> rx_buf1(kBufSize, 0);
+    util::App receiver1(
+        kBufSize, /*num_conns_per_peer=*/2, /*recv_post_callback=*/nullptr,
+        [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+          return absl::MakeSpan(rx_buf1);
+        });
+    peer_endpoint = receiver1.GetTransport().GetControlEndpoint();
+
+    absl::Notification done1;
+    Status status1 = Status::kNotFound;
+    const std::array<Request, 1> reqs = {Request{
+        .op = Op::kWrite,
+        .laddr = sender.DataPtr(),
+        .raddr = nullptr,
+        .len = sender.DataSize(),
+        .metadata = kMeta,
+    }};
+    ASSERT_THAT(st.Post(peer_endpoint, reqs,
+                        [&](Status s) {
+                          status1 = s;
+                          done1.Notify();
+                        }),
+                IsOk());
+    ASSERT_TRUE(done1.WaitForNotificationWithTimeout(absl::Seconds(10)));
+    ASSERT_EQ(status1, Status::kSuccess);
+    EXPECT_THAT(rx_buf1, Pointwise(Eq(), sender.Data()));
+  }
+
+  // Recreate the receiver on the exact same control-plane endpoint, binding new
+  // ephemeral data-plane ports. After teardown evicts the stale cached host
+  // info, the sender must re-fetch host info and complete writes cleanly.
+  std::vector<Byte> rx_buf2(kBufSize, 0);
+  std::unique_ptr<Transport> receiver2 = CreateTransport(
+      peer_endpoint,
+      {.transport_type = TransportType::kTcp,
+       .num_parallel_connections = 2,
+       .resolve_addr_callback =
+           [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+         return absl::MakeSpan(rx_buf2);
+       }});
+  ASSERT_NE(receiver2, nullptr);
+
+  sender.GenData();
+  const std::array<Request, 1> reqs2 = {Request{
+      .op = Op::kWrite,
+      .laddr = sender.DataPtr(),
+      .raddr = nullptr,
+      .len = sender.DataSize(),
+      .metadata = kMeta,
+  }};
+  Status final_status = Status::kFailure;
+  // A first post immediately after restart may race ahead of peer-disconnect
+  // detection on the old sockets and fail; the subsequent retry must observe
+  // the invalidated cache and succeed against the restarted peer.
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    absl::Notification done2;
+    Status attempt_status = Status::kNotFound;
+    ASSERT_THAT(st.Post(peer_endpoint, reqs2,
+                        [&](Status s) {
+                          attempt_status = s;
+                          done2.Notify();
+                        }),
+                IsOk());
+    ASSERT_TRUE(done2.WaitForNotificationWithTimeout(absl::Seconds(10)));
+    final_status = attempt_status;
+    if (final_status == Status::kSuccess) break;
+    absl::SleepFor(absl::Milliseconds(50));
+  }
+  EXPECT_EQ(final_status, Status::kSuccess);
+  EXPECT_THAT(rx_buf2, Pointwise(Eq(), sender.Data()));
+  EXPECT_GE(receiver2->GetTransportMetrics().rpc_requests_received, 1);
 }
 
 }  // namespace

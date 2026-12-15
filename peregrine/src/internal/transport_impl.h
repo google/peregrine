@@ -125,7 +125,8 @@ class TransportImpl final : public Transport {
   std::unique_ptr<Control> control_;
   std::unique_ptr<Engine> engine_;
   // Used instead of `engine_` when `ShouldUseEngine2()` is true. Declared after
-  // `control_`, whose `GetPeerHostInfo()` it calls, so it is destroyed first.
+  // `control_`, whose `GetPeerHostInfo()` and `InvalidatePeerHostInfo()` it
+  // invokes, so it is destroyed first.
   std::unique_ptr<engine2::Engine> engine2_;
 };
 

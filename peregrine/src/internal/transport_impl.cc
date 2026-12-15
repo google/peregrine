@@ -82,7 +82,10 @@ std::unique_ptr<TransportImpl> TransportImpl::Create(
         [control](const Endpoint& peer) {
           return control->GetPeerHostInfo(peer);
         },
-        std::move(recv_post_callback), std::move(resolve_addr_callback));
+        std::move(recv_post_callback), std::move(resolve_addr_callback),
+        [control](const Endpoint& peer) {
+          control->InvalidatePeerHostInfo(peer);
+        });
   } else {
     t->engine_ = Engine::Create(t->config_, t->self_, *t->control_,
                                 std::move(recv_post_callback),
