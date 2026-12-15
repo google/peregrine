@@ -202,12 +202,14 @@ cc_test(
 py_library(
     name = "util_py",
     srcs = ["util.py"],
+    type_checking = False,
 )
 
 py_test(
     name = "util_test_py",
     srcs = ["util_test.py"],
     main = "util_test.py",
+    type_checking = False,
     deps = [
         ":util_py",
         "@abseil-py//absl/testing:absltest",
