@@ -1,8 +1,10 @@
 #include "peregrine/src/internal/engine2/transfer_manager.h"
 
+#include <sys/socket.h>
 #include <sys/types.h>
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -22,6 +24,7 @@
 #include "peregrine/src/internal/base/config.h"
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
+#include "peregrine/src/internal/base/nicinfo.h"
 #include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/channel/channel.h"
 #include "peregrine/src/internal/chunk/header.h"
@@ -457,7 +460,7 @@ TEST_F(TransferManagerTest, ReconnectsAfterAllChannelsClose) {
 }
 
 TEST_F(TransferManagerTest,
-       InboundOpenAndCloseDuringBlockedLookupDoesNotFailWork) {
+       InboundOpenAndCloseDuringBlockedLookupFailsWorkAndIgnoresStaleLookup) {
   Config cfg;
   cfg.num_conns_per_peer = 1;
   cfg.allowed_devices = {"lo"};
@@ -477,29 +480,37 @@ TEST_F(TransferManagerTest,
         ++peer_ready_count;
       });
 
-  absl::Notification in_lookup;
-  absl::Notification release_lookup;
+  absl::Notification in_lookup1;
+  absl::Notification release_lookup1;
   absl::Mutex lookup_mu;
   int lookup_count = 0;
-  auto tm = TransferManager::Create(
-      cfg, self_, tracker_, metrics_, tracer_,
-      [&](const PeerId&) -> absl::StatusOr<HostInfo> {
-        {
-          absl::MutexLock lock(lookup_mu);
-          ++lookup_count;
-        }
-        in_lookup.Notify();
-        release_lookup.WaitForNotification();
-        return peer_info;
-      });
+  absl::Notification write1_failed;
+  Status write1_status = Status::kInProgress;
+  auto tm =
+      TransferManager::Create(cfg, self_, tracker_, metrics_, tracer_,
+                              [&](const PeerId&) -> absl::StatusOr<HostInfo> {
+                                int call = 0;
+                                {
+                                  absl::MutexLock lock(lookup_mu);
+                                  call = ++lookup_count;
+                                }
+                                if (call == 1) {
+                                  in_lookup1.Notify();
+                                  release_lookup1.WaitForNotification();
+                                }
+                                return peer_info;
+                              });
   ASSERT_THAT(tm, NotNull());
 
-  SubmitWrite(*tm, peer_info.control_plane_listener);
-  ASSERT_TRUE(in_lookup.WaitForNotificationWithTimeout(kWaitTimeout));
+  SubmitWrite(*tm, peer_info.control_plane_listener, [&](Status s) {
+    write1_status = s;
+    write1_failed.Notify();
+  });
+  ASSERT_TRUE(in_lookup1.WaitForNotificationWithTimeout(kWaitTimeout));
 
   // Remote peer opens an inbound channel and immediately closes it while the
-  // lookup is still blocked. Queued work must stay pending and the in-flight
-  // lookup must complete outbound setup once unblocked.
+  // lookup is blocked. Fate-sharing fails the in-flight/queued write and
+  // advances the peer's epoch so the stale lookup result is ignored.
   const std::vector<ConnectionSpec> specs =
       PlanConnections(cfg, peer_info, self_);
   ASSERT_FALSE(specs.empty());
@@ -519,10 +530,20 @@ TEST_F(TransferManagerTest,
         peer_mu.AwaitWithTimeout(absl::Condition(&has_inbound), kWaitTimeout));
     peer_channels.clear();
   }
-  absl::SleepFor(absl::Milliseconds(20));
-  EXPECT_EQ(metrics_.write.errors.Value(), 0);
+  ASSERT_TRUE(write1_failed.WaitForNotificationWithTimeout(kWaitTimeout));
+  EXPECT_EQ(write1_status, Status::kFailure);
+  EXPECT_EQ(metrics_.write.errors.Value(), 1);
 
-  release_lookup.Notify();
+  // Unblocking the stale lookup must not initiate outbound connects.
+  release_lookup1.Notify();
+  absl::SleepFor(absl::Milliseconds(30));
+  {
+    absl::MutexLock lock(peer_mu);
+    EXPECT_EQ(peer_ready_count, 1);
+  }
+
+  // A subsequent submit runs a fresh lookup and establishes a new channel.
+  SubmitWrite(*tm, peer_info.control_plane_listener);
   {
     absl::MutexLock lock(peer_mu);
     const auto has_outbound = [&]() {
@@ -535,7 +556,245 @@ TEST_F(TransferManagerTest,
 
   tm.reset();
   absl::MutexLock lock(lookup_mu);
-  EXPECT_EQ(lookup_count, 1);
+  EXPECT_EQ(lookup_count, 2);
+}
+
+TEST_F(TransferManagerTest, InboundArrivalDuringBlockedLookupSkipsOutbound) {
+  Config cfg;
+  cfg.num_conns_per_peer = 1;
+  cfg.allowed_devices = {"lo"};
+
+  absl::Mutex peer_mu;
+  std::vector<std::unique_ptr<Channel>> peer_channels;
+  int inbound_accepted_on_peer = 0;
+  absl::Notification outbound_from_peer_done;
+  HostInfo peer_info;
+  peer_info.control_plane_listener = Endpoint::Create("127.0.0.1:20016");
+  peer_info.tcp_nics = {{.rail_id = 0, .if_name = "lo"}};
+  auto peer_cm = ChannelManager::Create(cfg, peer_info, peer_metrics_);
+  ASSERT_THAT(peer_cm, NotNull());
+  peer_cm->Start(
+      [&](const PeerId&, int32_t, int32_t, std::unique_ptr<Channel> ch) {
+        absl::MutexLock lock(peer_mu);
+        peer_channels.push_back(std::move(ch));
+        ++inbound_accepted_on_peer;
+      });
+
+  absl::Notification in_lookup;
+  absl::Notification release_lookup;
+  auto tm =
+      TransferManager::Create(cfg, self_, tracker_, metrics_, tracer_,
+                              [&](const PeerId&) -> absl::StatusOr<HostInfo> {
+                                in_lookup.Notify();
+                                release_lookup.WaitForNotification();
+                                return peer_info;
+                              });
+  ASSERT_THAT(tm, NotNull());
+
+  SubmitWrite(*tm, peer_info.control_plane_listener);
+  ASSERT_TRUE(in_lookup.WaitForNotificationWithTimeout(kWaitTimeout));
+
+  // Remote peer establishes an inbound channel while the lookup is blocked.
+  const std::vector<ConnectionSpec> specs =
+      PlanConnections(cfg, peer_info, self_);
+  ASSERT_FALSE(specs.empty());
+  peer_cm->Connect(specs[0], [&](absl::StatusOr<std::unique_ptr<Channel>> ch) {
+    ASSERT_TRUE(ch.ok()) << ch.status();
+    absl::MutexLock lock(peer_mu);
+    peer_channels.push_back(std::move(*ch));
+    outbound_from_peer_done.Notify();
+  });
+  ASSERT_TRUE(
+      outbound_from_peer_done.WaitForNotificationWithTimeout(kWaitTimeout));
+  absl::SleepFor(absl::Milliseconds(20));
+
+  // Once the lookup finishes, the peer is already ready so no outbound connect
+  // is started.
+  release_lookup.Notify();
+  absl::SleepFor(absl::Milliseconds(30));
+
+  tm.reset();
+  absl::MutexLock lock(peer_mu);
+  EXPECT_EQ(inbound_accepted_on_peer, 0);
+}
+
+TEST_F(TransferManagerTest,
+       SingleChannelDisconnectClosesRemainingChannelsAndFailsPosts) {
+  Config cfg;
+  cfg.num_conns_per_peer = 4;
+  cfg.allowed_devices = {"lo"};
+
+  absl::Mutex peer_mu;
+  std::vector<std::unique_ptr<Channel>> peer_channels;
+  int accepted_count = 0;
+  HostInfo peer_info;
+  peer_info.control_plane_listener = Endpoint::Create("127.0.0.1:20017");
+  auto peer_cm = ChannelManager::Create(cfg, peer_info, peer_metrics_);
+  ASSERT_THAT(peer_cm, NotNull());
+  peer_cm->Start(
+      [&](const PeerId&, int32_t, int32_t, std::unique_ptr<Channel> ch) {
+        absl::MutexLock lock(peer_mu);
+        peer_channels.push_back(std::move(ch));
+        ++accepted_count;
+      });
+
+  absl::Mutex lookup_mu;
+  int lookup_count = 0;
+  absl::Notification write_failed;
+  Status write_status = Status::kInProgress;
+  auto tm =
+      TransferManager::Create(cfg, self_, tracker_, metrics_, tracer_,
+                              [&](const PeerId&) -> absl::StatusOr<HostInfo> {
+                                absl::MutexLock lock(lookup_mu);
+                                ++lookup_count;
+                                return peer_info;
+                              });
+  ASSERT_THAT(tm, NotNull());
+
+  SubmitWrite(*tm, peer_info.control_plane_listener, [&](Status s) {
+    write_status = s;
+    write_failed.Notify();
+  });
+
+  // Wait for all 4 channels to be accepted and drain the sent write bytes so
+  // the post is in-flight and unacked before closing one channel.
+  const size_t expected_bytes = HeaderUtil::PostInfoFrameSize(1).value() +
+                                HeaderUtil::kSize + buf_.size();
+  std::vector<std::unique_ptr<Channel>> kept_channels;
+  {
+    absl::MutexLock lock(peer_mu);
+    const auto has_four = [&]() {
+      peer_mu.AssertHeld();
+      return accepted_count >= 4;
+    };
+    ASSERT_TRUE(
+        peer_mu.AwaitWithTimeout(absl::Condition(&has_four), kWaitTimeout));
+
+    size_t received = 0;
+    const absl::Time deadline = absl::Now() + kWaitTimeout;
+    while (received < expected_bytes && absl::Now() < deadline) {
+      for (const std::unique_ptr<Channel>& ch : peer_channels) {
+        if (received >= expected_bytes) break;
+        const ssize_t n = ch->Discard(expected_bytes - received);
+        if (n > 0) received += static_cast<size_t>(n);
+      }
+      if (received < expected_bytes) absl::SleepFor(absl::Milliseconds(5));
+    }
+    ASSERT_EQ(received, expected_bytes);
+    EXPECT_FALSE(write_failed.HasBeenNotified());
+
+    // Close only 1 of the 4 channels; keep the other 3 open to observe EOF.
+    peer_channels.pop_back();
+    kept_channels = std::move(peer_channels);
+    peer_channels.clear();
+  }
+
+  // Fate-sharing must fail the unacked write AND close all 3 sibling channels.
+  ASSERT_TRUE(write_failed.WaitForNotificationWithTimeout(kWaitTimeout));
+  EXPECT_EQ(write_status, Status::kFailure);
+
+  for (const std::unique_ptr<Channel>& ch : kept_channels) {
+    bool eof = false;
+    const absl::Time deadline = absl::Now() + kWaitTimeout;
+    while (!eof && absl::Now() < deadline) {
+      Byte b = 0;
+      const ssize_t n = ::recv(ch->GetFd().value(), &b, 1, 0);
+      if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+        eof = true;
+      } else {
+        absl::SleepFor(absl::Milliseconds(5));
+      }
+    }
+    EXPECT_TRUE(eof);
+  }
+  kept_channels.clear();
+
+  // A subsequent submit cleanly reconnects with a fresh set of 4 channels.
+  SubmitWrite(*tm, peer_info.control_plane_listener);
+  {
+    absl::MutexLock lock(peer_mu);
+    const auto has_reconnected = [&]() {
+      peer_mu.AssertHeld();
+      return accepted_count >= 8;
+    };
+    ASSERT_TRUE(peer_mu.AwaitWithTimeout(absl::Condition(&has_reconnected),
+                                         kWaitTimeout));
+  }
+
+  tm.reset();
+  absl::MutexLock lock(lookup_mu);
+  EXPECT_EQ(lookup_count, 2);
+}
+
+TEST_F(TransferManagerTest, PartialConnectFailureKeepsPeerAlive) {
+  Config cfg;
+  cfg.num_conns_per_peer = 2;
+  cfg.allowed_devices = {"lo"};
+
+  // Leave local host unrailed so PlanConnections rotates across both remote
+  // listeners (one live and one closed).
+  HostInfo local_info;
+  local_info.control_plane_listener = Endpoint::Create("127.0.0.1:10018");
+
+  HostInfo peer_info;
+  peer_info.control_plane_listener = Endpoint::Create("127.0.0.1:20018");
+  absl::Mutex peer_mu;
+  std::vector<std::unique_ptr<Channel>> peer_channels;
+  auto peer_cm = ChannelManager::Create(cfg, peer_info, peer_metrics_);
+  ASSERT_THAT(peer_cm, NotNull());
+  peer_cm->Start(
+      [&](const PeerId&, int32_t, int32_t, std::unique_ptr<Channel> ch) {
+        absl::MutexLock lock(peer_mu);
+        peer_channels.push_back(std::move(ch));
+      });
+
+  HostInfo closed_host;
+  closed_host.control_plane_listener = peer_info.control_plane_listener;
+  {
+    auto temp_cm = ChannelManager::Create(cfg, closed_host, peer_metrics_);
+    ASSERT_THAT(temp_cm, NotNull());
+  }
+  ASSERT_FALSE(closed_host.data_plane_listeners.empty());
+  NicInfo dead_listener = closed_host.data_plane_listeners[0];
+  dead_listener.name = "dead_nic";
+  peer_info.data_plane_listeners.push_back(std::move(dead_listener));
+
+  auto tm = TransferManager::Create(
+      cfg, local_info, tracker_, metrics_, tracer_,
+      [&](const PeerId&) -> absl::StatusOr<HostInfo> { return peer_info; });
+  ASSERT_THAT(tm, NotNull());
+
+  SubmitWrite(*tm, peer_info.control_plane_listener);
+
+  // Wait for the surviving channel to receive the write and the dead listener
+  // connect to record its failure without failing the write.
+  const size_t expected_bytes = HeaderUtil::PostInfoFrameSize(1).value() +
+                                HeaderUtil::kSize + buf_.size();
+  {
+    absl::MutexLock lock(peer_mu);
+    const auto has_channel = [&]() {
+      peer_mu.AssertHeld();
+      return !peer_channels.empty();
+    };
+    ASSERT_TRUE(
+        peer_mu.AwaitWithTimeout(absl::Condition(&has_channel), kWaitTimeout));
+    size_t received = 0;
+    const absl::Time deadline = absl::Now() + kWaitTimeout;
+    while (received < expected_bytes && absl::Now() < deadline) {
+      const ssize_t n = peer_channels[0]->Discard(expected_bytes - received);
+      if (n > 0) {
+        received += static_cast<size_t>(n);
+      } else {
+        absl::SleepFor(absl::Milliseconds(5));
+      }
+    }
+    ASSERT_EQ(received, expected_bytes);
+  }
+  const absl::Time deadline = absl::Now() + kWaitTimeout;
+  while (metrics_.tcp_connect_failures.Value() < 1 && absl::Now() < deadline) {
+    absl::SleepFor(absl::Milliseconds(5));
+  }
+  EXPECT_EQ(metrics_.tcp_connect_failures.Value(), 1);
   EXPECT_EQ(metrics_.write.errors.Value(), 0);
 }
 

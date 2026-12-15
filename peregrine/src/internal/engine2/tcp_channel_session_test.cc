@@ -363,7 +363,7 @@ TEST_F(TcpChannelSessionTest, DrainsChunkExceedingRequestTotalLenSafely) {
   for (const Byte b : dst) EXPECT_EQ(b, 0x5A);
 }
 
-TEST_F(TcpChannelSessionTest, DestructionFailsActiveOutgoingPost) {
+TEST_F(TcpChannelSessionTest, DestructionReleasesInFlightPostWithoutFailingIt) {
   auto pipe = std::make_shared<Pipe>();
   pipe->max_write = 16;  // stall mid-frame
 
@@ -382,6 +382,12 @@ TEST_F(TcpChannelSessionTest, DestructionFailsActiveOutgoingPost) {
     ASSERT_TRUE(sender.DriveTx(has_more));
     EXPECT_TRUE(sender.IsTxBlocked());
   }
+  // Session destruction alone does not fail the post; peer teardown fails it
+  // once all channels for the peer have closed.
+  EXPECT_EQ(done_status, Status::kInProgress);
+  EXPECT_EQ(metrics_a_.write.errors.Value(), 0);
+
+  tracker_a_.FailPeer(peer_b_);
   EXPECT_EQ(done_status, Status::kFailure);
   EXPECT_EQ(metrics_a_.write.errors.Value(), 1);
 }
@@ -717,8 +723,11 @@ TEST_F(TcpChannelSessionTest,
   ASSERT_TRUE(sender2.DriveTx(has_more));
   ASSERT_TRUE(sender2.IsTxBlocked());
 
-  // Channel 1 fails and is destroyed while channel 2 still holds the post.
+  // Channel 1 is destroyed and peer teardown fails the post while channel 2
+  // still holds a reference; the callback stays deferred until channel 2 drops
+  // its reference.
   sender1.reset();
+  tracker_a_.FailPeer(peer_b_);
   EXPECT_EQ(callbacks, 0);
   EXPECT_EQ(metrics_a_.write.errors.Value(), 1);
 
@@ -1202,7 +1211,8 @@ TEST_F(TcpChannelSessionTest, DefersRxCompletionUntilAckBatchFlushes) {
   EXPECT_FALSE(tracker_b.Fail(peer_a_, handle, /*is_initiator=*/false));
 }
 
-TEST_F(TcpChannelSessionTest, FailsQueuedRxPostsWhenAckFlushFails) {
+TEST_F(TcpChannelSessionTest,
+       DestructionDropsQueuedRxAcksWithoutCompletingOrFailingPosts) {
   std::vector<Byte> src1(2 * kChunkSize, 0x3D);
   std::vector<Byte> dst1(src1.size(), 0);
   std::vector<Byte> src2(1024, 0x5E);
@@ -1261,8 +1271,10 @@ TEST_F(TcpChannelSessionTest, FailsQueuedRxPostsWhenAckFlushFails) {
     EXPECT_THAT(recv_statuses, IsEmpty());
   }
 
-  // Session destruction failed and evicted both in-flight and pending RX posts
-  // exactly once without firing kSuccess.
+  // Session destruction drops queued ACK references without firing kSuccess or
+  // prematurely failing the RX posts; peer teardown fails both cleanly.
+  EXPECT_THAT(recv_statuses, IsEmpty());
+  tracker_b.FailPeer(peer_a_);
   EXPECT_THAT(recv_statuses, ElementsAre(Status::kFailure, Status::kFailure));
   EXPECT_FALSE(tracker_b.Fail(peer_a_, handle1, /*is_initiator=*/false));
   EXPECT_FALSE(tracker_b.Fail(peer_a_, handle2, /*is_initiator=*/false));

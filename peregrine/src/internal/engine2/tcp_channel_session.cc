@@ -172,17 +172,10 @@ void TcpChannelSession::abortInFlight() {
     rx_.cursor.reset();
     tracker_.AbortRxChunk(chunk, std::move(post));
   }
-  // Fail any incoming posts whose ACKs were queued or in-flight and never
-  // finished writing to the channel.
-  tx_.control.FailAll(tracker_);
-  // Fail any in-flight outgoing post and purge remaining queued chunks before
-  // dropping our reference so completion fires once every worker drops it.
-  std::shared_ptr<const ActivePost> post = std::move(tx_.post);
+  // Drop queued ACK and TX post references without failing posts directly;
+  // peer teardown fails all posts for the peer once every channel has closed.
+  tx_.control.Clear();
   tx_.ResetFrame();
-  if (post != nullptr) {
-    tracker_.Fail(post->peer(), post->handle(), post->is_initiator());
-    work_queue_.Purge(post->handle(), post->is_initiator());
-  }
 }
 
 bool TcpChannelSession::prepareNextTx() {

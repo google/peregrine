@@ -27,16 +27,16 @@ namespace peregrine::internal::engine2 {
 // Thread-safety: This class is thread-safe.
 class Worker final {
  public:
-  // Invoked on the worker thread after a channel closes due to I/O error/EOF
-  // or fails registration. Not invoked for explicit `CloseChannel()` calls or
-  // worker destruction.
+  // Invoked on the worker thread once a channel is unregistered and destroyed
+  // (due to I/O error/EOF, `CloseChannel()`, or registration failure). Not
+  // invoked during worker destruction.
   using OnChannelClosedFn =
       absl::AnyInvocable<void(const PeerId& peer, ChannelId id)>;
 
   // Creates and starts a worker for a local rail. When a CPU set is provided,
   // the worker thread pins itself to those CPUs; otherwise it inherits the
   // process affinity. If a close callback is provided, it runs on the worker
-  // thread for unexpected channel closes and registration failures.
+  // thread once a channel closes or fails registration.
   Worker(int id, int32_t rail_id, std::vector<int> cpu_ids = {},
          OnChannelClosedFn on_channel_closed = nullptr);
 
@@ -62,9 +62,9 @@ class Worker final {
   ChannelId AddChannel(std::unique_ptr<TcpChannelSession> session)
       ABSL_LOCKS_EXCLUDED(inbox_mu_);
 
-  // Asynchronously closes the active channel matching the given handle without
-  // invoking the worker's close callback. Unknown or already-closed handles
-  // are ignored.
+  // Asynchronously closes the active channel matching the given handle; once
+  // the session is destroyed on the worker thread, the worker's close callback
+  // fires with that handle. Unknown or already-closed handles are ignored.
   void CloseChannel(ChannelId id) ABSL_LOCKS_EXCLUDED(inbox_mu_);
 
   // Signals the worker that a peer has new outgoing work to send.
@@ -104,9 +104,9 @@ class Worker final {
   void driveReadyRx();
   void driveReadyTx();
 
-  // Unregisters and destroys the active session for a channel ID, optionally
-  // invoking its close callback.
-  void closeSession(ChannelId id, bool notify_closed);
+  // Unregisters and destroys the active session for a channel handle and
+  // invokes the worker's close callback.
+  void closeSession(ChannelId id);
 
  private:
   const int id_;

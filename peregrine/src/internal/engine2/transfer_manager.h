@@ -4,14 +4,14 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/status/status.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "peregrine/src/api/transport_types.h"
@@ -22,32 +22,30 @@
 #include "peregrine/src/internal/channel/channel.h"
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/engine2/active_post.h"
-#include "peregrine/src/internal/engine2/channel_manager.h"
+#include "peregrine/src/internal/engine2/peer_connector.h"
 #include "peregrine/src/internal/engine2/peer_discovery.h"
-#include "peregrine/src/internal/engine2/peer_state.h"
+#include "peregrine/src/internal/engine2/peer_work_queue.h"
 #include "peregrine/src/internal/engine2/post_tracker.h"
 #include "peregrine/src/internal/engine2/worker.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
-#include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/macro.h"
-#include "peregrine/src/util/thread.h"
 
 namespace peregrine::internal::engine2 {
 
 // Executes data-plane transfers across peers.
 //
-// Accepts submitted posts without blocking, lazily establishes and accepts
-// peer connections across local NIC rails, and drives chunk transmission and
-// reception (including read replies) to completion or failure.
+// Accepts submitted posts without blocking, delegates connection lifecycle and
+// disconnect fate-sharing to `PeerConnector`, and drives chunk transmission
+// and reception (including read replies) across per-rail worker threads.
 //
 // Thread-safety: This class is thread-safe.
 class TransferManager final {
  public:
-  // Creates and starts a transfer manager for the local host, populating
-  // `self.data_plane_listeners` and spawning per-rail workers to accept
-  // connections and drive peer setup. `self`, `tracker`, `metrics`, and
-  // `tracer` must outlive the manager. Returns nullptr on failure.
+  // Creates and starts a transfer manager for the local host, populating its
+  // data-plane listeners and spawning per-rail workers and connection control
+  // threads. The host info, tracker, metrics, and tracer must outlive the
+  // manager. Returns nullptr on failure.
   static std::unique_ptr<TransferManager> Create(
       const Config& config, HostInfo& self, PostTracker& tracker,
       EngineMetrics& metrics, TraceRecorder& tracer,
@@ -56,32 +54,37 @@ class TransferManager final {
   DISALLOW_COPY(TransferManager);
   DISALLOW_MOVE(TransferManager);
 
-  // Stops the setup thread, then the channel manager, then workers and peers.
+  // Stops the peer connector, then all workers, before destroying peer queues.
   ~TransferManager();
 
-  // Queues an outgoing initiator post (with pre-built request descriptors and
-  // pre-pinned tracked state) for transfer without blocking. Adopts ownership
-  // of the caller's TX pin on `state`. Wakes active workers if channels are
-  // ready, and triggers asynchronous peer setup if needed.
+  // Queues an outgoing initiator post for transfer without blocking, adopting
+  // the caller's TX pin. Wakes active workers if channels are ready, or
+  // requests asynchronous peer connection setup if idle.
   void Submit(std::shared_ptr<ActivePost> state, const Metadata& metadata,
               absl::Span<const RequestInfo> req_infos);
 
-  // Cancels queued work for a handle to a peer (optionally scoped by role).
+  // Cancels queued work matching a handle for a peer (optionally scoped by
+  // role).
   void Cancel(const PeerId& peer, Handle handle,
               std::optional<bool> is_initiator = std::nullopt);
 
   // Returns the total number of workers owned by this manager.
   size_t NumWorkers() const { return workers_.size(); }
 
-  // Returns the number of workers assigned to `rail_id` (0 if none).
+  // Returns the number of workers assigned to the given local rail (0 if none).
   size_t NumWorkersForRail(int32_t rail_id) const;
 
  private:
-  // Queued cold-start setup request along with the triggering post's trace.
-  struct SetupRequest {
-    PeerId peer;
-    Handle handle = kInvalidHandle;
-    TraceContext trace_ctx;
+  // Hot-path outgoing queue and active worker wake list for one peer. Entries
+  // are never erased while alive so worker sessions keep stable
+  // `PeerWorkQueue&` references without locking.
+  struct PeerQueue {
+    PeerWorkQueue work_queue;
+
+    absl::Mutex mu;
+    absl::InlinedVector<Worker*, 16> workers ABSL_GUARDED_BY(mu);
+    // Avoids spamming connection requests during cold-start bursts.
+    bool connect_requested ABSL_GUARDED_BY(mu) = false;
   };
 
   // Workers assigned to a single local rail, with a round-robin cursor.
@@ -91,75 +94,64 @@ class TransferManager final {
   };
 
  private:
-  TransferManager(const Config& config, const HostInfo& self,
-                  PostTracker& tracker, EngineMetrics& metrics,
-                  TraceRecorder& tracer,
-                  GetPeerHostInfoFn get_peer_host_info_fn,
-                  std::unique_ptr<ChannelManager> channel_manager);
+  TransferManager(const HostInfo& self, PostTracker& tracker,
+                  EngineMetrics& metrics, TraceRecorder& tracer,
+                  std::unique_ptr<PeerConnector> peer_connector);
 
-  // Returns the state of a peer, creating it if needed.
-  PeerState& getOrCreatePeer(const PeerId& peer) ABSL_LOCKS_EXCLUDED(peers_mu_);
+  // Returns the hot-path queue for a peer, creating it if needed.
+  PeerQueue& getOrCreatePeerQueue(const PeerId& peer)
+      ABSL_LOCKS_EXCLUDED(peer_queues_mu_);
 
-  // Returns the state of a peer, or nullptr if none exists.
-  PeerState* findPeer(const PeerId& peer) ABSL_LOCKS_EXCLUDED(peers_mu_);
+  // Returns the hot-path queue for a peer, or nullptr if none exists.
+  PeerQueue* findPeerQueue(const PeerId& peer)
+      ABSL_LOCKS_EXCLUDED(peer_queues_mu_);
 
-  // Queues an asynchronous cold-start setup request for the peer.
-  void scheduleSetup(const PeerId& peer, Handle handle,
-                     const TraceContext& trace_ctx)
-      ABSL_LOCKS_EXCLUDED(setup_mu_);
+  // Enqueues an outgoing post on a peer's hot-path queue and wakes active
+  // workers (or requests cold-start setup if no channels are active).
+  void enqueuePost(PeerQueue& pq, const PeerId& peer,
+                   std::shared_ptr<ActivePost> post);
 
-  // Background loop resolving host info and initiating async connects.
-  void setupLoop();
+  // Hands a ready channel from `PeerConnector` to a local rail worker,
+  // publishes that worker on the peer's wake list, and records the handle for
+  // teardown.
+  ChannelId onChannelReady(const PeerId& peer, int32_t local_rail_id,
+                           std::unique_ptr<Channel> ch);
 
-  // Performs a blocking host info lookup and starts async connects for one
-  // peer on the setup thread.
-  void setupPeer(const SetupRequest& req);
+  // Requests asynchronous closure of all active channels tracked for a peer.
+  void onCloseChannels(const PeerId& peer);
 
-  // Marks the peer ready, creates a channel session, and hands it to a worker
-  // on the local rail.
-  void onChannelReady(const PeerId& peer, int32_t local_rail_id,
-                      int32_t remote_rail_id, bool is_outbound,
-                      std::unique_ptr<Channel> ch);
-
-  // Handles an unexpected channel close reported by a worker thread.
-  void onChannelClosed(int worker_id, const PeerId& peer, ChannelId id);
-
-  // Records a connect failure and fails queued posts if no active or in-flight
-  // paths remain.
-  void onConnectFailed(const PeerId& peer, int32_t local_rail_id,
-                       int32_t remote_rail_id, absl::Status status);
+  // Clears a peer's wake list, drains queued posts, and fails active posts
+  // once `PeerConnector` confirms no old channels remain for the peer.
+  void onPeerDead(const PeerId& peer);
 
   // Picks the next worker for a local rail (round-robin), falling back to any
   // worker if that rail has none.
   Worker* pickWorker(int32_t local_rail_id);
 
  private:
-  // Immutable configuration and non-owning engine services.
-  const Config config_;
+  // Immutable identity and non-owning engine services.
   const HostInfo& self_;
   PostTracker& tracker_;
   EngineMetrics& metrics_;
   TraceRecorder& tracer_;
-  GetPeerHostInfoFn get_peer_host_info_fn_;
 
-  // Per-peer state. Entries are never erased while alive, so references stay
-  // valid without holding the map lock.
-  absl::Mutex peers_mu_;
-  absl::flat_hash_map<PeerId, std::unique_ptr<PeerState>> peers_
-      ABSL_GUARDED_BY(peers_mu_);
+  // Per-peer hot-path queues; never erased while alive so worker sessions hold
+  // stable `PeerWorkQueue&` references.
+  absl::Mutex peer_queues_mu_;
+  absl::flat_hash_map<PeerId, std::unique_ptr<PeerQueue>> peer_queues_
+      ABSL_GUARDED_BY(peer_queues_mu_);
+
+  // Active channel handles per peer, accessed exclusively on `PeerConnector`'s
+  // serialized control callbacks (`onChannelReady` / `onPeerDead`).
+  absl::flat_hash_map<PeerId, std::vector<std::pair<ChannelId, Worker*>>>
+      peer_channels_;
+
+  // Peer connection lifecycle coordinator (outlives workers on shutdown).
+  std::unique_ptr<PeerConnector> peer_connector_;
 
   // Fixed worker pools after construction, so read without a lock.
   std::vector<std::unique_ptr<Worker>> workers_;
   absl::flat_hash_map<int32_t, std::unique_ptr<RailWorkers>> rail_workers_;
-
-  // Stateless channel factory.
-  std::unique_ptr<ChannelManager> channel_manager_;
-
-  // Asynchronous cold-start peer setup queue and background thread.
-  absl::Mutex setup_mu_;
-  bool setup_stop_ ABSL_GUARDED_BY(setup_mu_) = false;
-  std::deque<SetupRequest> setup_queue_ ABSL_GUARDED_BY(setup_mu_);
-  util::Jthread setup_thread_;
 };
 
 }  // namespace peregrine::internal::engine2
