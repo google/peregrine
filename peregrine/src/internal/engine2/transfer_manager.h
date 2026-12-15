@@ -98,6 +98,10 @@ class TransferManager final {
                   EngineMetrics& metrics, TraceRecorder& tracer,
                   std::unique_ptr<PeerConnector> peer_connector);
 
+  // Spawns per-rail workers pinned to each rail's NUMA node. Returns false if
+  // any worker fails to initialize.
+  bool initWorkers();
+
   // Returns the hot-path queue for a peer, creating it if needed.
   PeerQueue& getOrCreatePeerQueue(const PeerId& peer)
       ABSL_LOCKS_EXCLUDED(peer_queues_mu_);

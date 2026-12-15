@@ -131,17 +131,19 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   PeerWorkQueue queue_a;
   PeerWorkQueue queue_b;
 
-  Worker worker_a(/*id=*/0, /*rail_id=*/0);
-  Worker worker_b(/*id=*/1, /*rail_id=*/0);
+  auto worker_a = Worker::Create(/*id=*/0, /*rail_id=*/0);
+  auto worker_b = Worker::Create(/*id=*/1, /*rail_id=*/0);
+  ASSERT_NE(worker_a, nullptr);
+  ASSERT_NE(worker_b, nullptr);
 
-  worker_a.AddChannel(std::make_unique<TcpChannelSession>(
+  worker_a->AddChannel(std::make_unique<TcpChannelSession>(
       std::make_unique<SocketPairChannel>(fds[0]),
       host_b.control_plane_listener, queue_a, tracker_a, metrics_a, tracer_a,
-      worker_a.id()));
-  worker_b.AddChannel(std::make_unique<TcpChannelSession>(
+      worker_a->id()));
+  worker_b->AddChannel(std::make_unique<TcpChannelSession>(
       std::make_unique<SocketPairChannel>(fds[1]),
       host_a.control_plane_listener, queue_b, tracker_b, metrics_b, tracer_b,
-      worker_b.id()));
+      worker_b->id()));
 
   const uint32_t nchunks = static_cast<uint32_t>((len - 1) / kChunkSize + 1);
   Metadata meta1 = {};
@@ -181,7 +183,7 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
       absl::MakeSpan(post_info)));
   (*state1)->SetPostInfo(std::move(post_info));
   queue_a.Enqueue(std::move(*state1));
-  worker_a.Wake(host_b.control_plane_listener);
+  worker_a->Wake(host_b.control_plane_listener);
 
   ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));
   EXPECT_EQ(final_status, Status::kSuccess);
@@ -225,7 +227,7 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
       req_infos2, absl::MakeSpan(post_info2)));
   (*state2)->SetPostInfo(std::move(post_info2));
   queue_a.Enqueue(std::move(*state2));
-  worker_a.Wake(host_b.control_plane_listener);
+  worker_a->Wake(host_b.control_plane_listener);
 
   ASSERT_TRUE(done2.WaitForNotificationWithTimeout(absl::Seconds(10)));
   EXPECT_EQ(final_status2, Status::kSuccess);
@@ -274,17 +276,19 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpuSet) {
 
   // Sender worker pins to the chosen CPU set; receiver worker exercises
   // graceful fallback on an out-of-range CPU ID.
-  Worker worker_a(/*id=*/0, /*rail_id=*/0, target_cpus);
-  Worker worker_b(/*id=*/1, /*rail_id=*/0, /*cpu_ids=*/{65535});
+  auto worker_a = Worker::Create(/*id=*/0, /*rail_id=*/0, target_cpus);
+  auto worker_b = Worker::Create(/*id=*/1, /*rail_id=*/0, /*cpu_ids=*/{65535});
+  ASSERT_NE(worker_a, nullptr);
+  ASSERT_NE(worker_b, nullptr);
 
-  worker_a.AddChannel(std::make_unique<TcpChannelSession>(
+  worker_a->AddChannel(std::make_unique<TcpChannelSession>(
       std::make_unique<SocketPairChannel>(fds[0]),
       host_b.control_plane_listener, queue_a, tracker_a, metrics_a, tracer_a,
-      worker_a.id()));
-  worker_b.AddChannel(std::make_unique<TcpChannelSession>(
+      worker_a->id()));
+  worker_b->AddChannel(std::make_unique<TcpChannelSession>(
       std::make_unique<SocketPairChannel>(fds[1]),
       host_a.control_plane_listener, queue_b, tracker_b, metrics_b, tracer_b,
-      worker_b.id()));
+      worker_b->id()));
 
   std::vector<Request> reqs = {{
       .op = Op::kWrite,
@@ -322,7 +326,7 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpuSet) {
       absl::MakeSpan(post_info)));
   (*state)->SetPostInfo(std::move(post_info));
   queue_a.Enqueue(std::move(*state));
-  worker_a.Wake(host_b.control_plane_listener);
+  worker_a->Wake(host_b.control_plane_listener);
 
   ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));
   EXPECT_EQ(dst, src);
@@ -346,15 +350,16 @@ TEST(WorkerTest, InvokesOnChannelClosedWhenPeerDisconnects) {
   absl::Notification closed;
   PeerId closed_peer;
   ChannelId closed_id = kInvalidChannelId;
-  Worker worker(/*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{},
-                [&](const PeerId& p, ChannelId cid) {
-                  closed_peer = p;
-                  closed_id = cid;
-                  closed.Notify();
-                });
-  const ChannelId id = worker.AddChannel(std::make_unique<TcpChannelSession>(
+  auto worker = Worker::Create(/*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{},
+                               [&](const PeerId& p, ChannelId cid) {
+                                 closed_peer = p;
+                                 closed_id = cid;
+                                 closed.Notify();
+                               });
+  ASSERT_NE(worker, nullptr);
+  const ChannelId id = worker->AddChannel(std::make_unique<TcpChannelSession>(
       std::make_unique<SocketPairChannel>(fds[0]), peer, queue, tracker,
-      metrics, tracer, worker.id()));
+      metrics, tracer, worker->id()));
   EXPECT_NE(id, kInvalidChannelId);
   ASSERT_EQ(::close(fds[1]), 0);
 
@@ -377,14 +382,15 @@ TEST(WorkerTest, DestructorDoesNotInvokeOnChannelClosed) {
 
   std::atomic<int> close_count{0};
   {
-    Worker worker(/*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{},
-                  [&](const PeerId&, ChannelId) {
-                    close_count.fetch_add(1, std::memory_order_relaxed);
-                  });
-    worker.AddChannel(std::make_unique<TcpChannelSession>(
+    auto worker = Worker::Create(
+        /*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{}, [&](const PeerId&, ChannelId) {
+          close_count.fetch_add(1, std::memory_order_relaxed);
+        });
+    ASSERT_NE(worker, nullptr);
+    worker->AddChannel(std::make_unique<TcpChannelSession>(
         std::make_unique<SocketPairChannel>(fds[0]), peer, queue, tracker,
-        metrics, tracer, worker.id()));
-    worker.Wake(peer);
+        metrics, tracer, worker->id()));
+    worker->Wake(peer);
   }
   ASSERT_EQ(::close(fds[1]), 0);
   EXPECT_EQ(close_count.load(std::memory_order_relaxed), 0);
@@ -392,19 +398,21 @@ TEST(WorkerTest, DestructorDoesNotInvokeOnChannelClosed) {
 
 TEST(WorkerTest, NullChannelReturnsInvalidIdWithoutCallback) {
   std::atomic<int> close_count{0};
-  Worker worker(/*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{},
-                [&](const PeerId&, ChannelId) {
-                  close_count.fetch_add(1, std::memory_order_relaxed);
-                });
-  EXPECT_EQ(worker.AddChannel(nullptr), kInvalidChannelId);
+  auto worker = Worker::Create(
+      /*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{}, [&](const PeerId&, ChannelId) {
+        close_count.fetch_add(1, std::memory_order_relaxed);
+      });
+  ASSERT_NE(worker, nullptr);
+  EXPECT_EQ(worker->AddChannel(nullptr), kInvalidChannelId);
   EXPECT_EQ(close_count.load(std::memory_order_relaxed), 0);
 }
 
 TEST(WorkerTest, StopIsIdempotentAndRemainsSafeToWakeUntilDestroyed) {
-  Worker worker(/*id=*/0, /*rail_id=*/0);
-  worker.Stop();
-  worker.Stop();
-  worker.Wake(Endpoint::Create("127.0.0.1:10022"));
+  auto worker = Worker::Create(/*id=*/0, /*rail_id=*/0);
+  ASSERT_NE(worker, nullptr);
+  worker->Stop();
+  worker->Stop();
+  worker->Wake(Endpoint::Create("127.0.0.1:10022"));
 }
 
 TEST(WorkerTest, CloseChannelClosesOnlyTargetAndInvokesCallbackOnce) {
@@ -425,18 +433,20 @@ TEST(WorkerTest, CloseChannelClosesOnlyTargetAndInvokesCallbackOnce) {
 
   absl::Mutex mu;
   std::vector<std::pair<PeerId, ChannelId>> closed_events;
-  Worker worker(/*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{},
-                [&](const PeerId& p, ChannelId cid) {
-                  absl::MutexLock lock(mu);
-                  closed_events.emplace_back(p, cid);
-                });
+  auto worker = Worker::Create(
+      /*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{},
+      [&](const PeerId& p, ChannelId cid) {
+        absl::MutexLock lock(mu);
+        closed_events.emplace_back(p, cid);
+      });
+  ASSERT_NE(worker, nullptr);
 
-  const ChannelId id1 = worker.AddChannel(std::make_unique<TcpChannelSession>(
+  const ChannelId id1 = worker->AddChannel(std::make_unique<TcpChannelSession>(
       std::make_unique<SocketPairChannel>(fds1[0]), peer, queue, tracker,
-      metrics, tracer, worker.id()));
-  const ChannelId id2 = worker.AddChannel(std::make_unique<TcpChannelSession>(
+      metrics, tracer, worker->id()));
+  const ChannelId id2 = worker->AddChannel(std::make_unique<TcpChannelSession>(
       std::make_unique<SocketPairChannel>(fds2[0]), peer, queue, tracker,
-      metrics, tracer, worker.id()));
+      metrics, tracer, worker->id()));
   EXPECT_NE(id1, kInvalidChannelId);
   EXPECT_NE(id2, kInvalidChannelId);
   EXPECT_NE(id1, id2);
@@ -444,10 +454,10 @@ TEST(WorkerTest, CloseChannelClosesOnlyTargetAndInvokesCallbackOnce) {
   // Closing channel 1 via `CloseChannel` closes its socket and invokes the
   // close callback once, while duplicate/invalid/unknown closes are no-ops and
   // channel 2 stays open.
-  worker.CloseChannel(id1);
-  worker.CloseChannel(kInvalidChannelId);
-  worker.CloseChannel(ChannelId(999999));
-  worker.CloseChannel(id1);
+  worker->CloseChannel(id1);
+  worker->CloseChannel(kInvalidChannelId);
+  worker->CloseChannel(ChannelId(999999));
+  worker->CloseChannel(id1);
 
   {
     absl::MutexLock lock(mu);

@@ -36,9 +36,11 @@ class Worker final {
   // Creates and starts a worker for a local rail. When a CPU set is provided,
   // the worker thread pins itself to those CPUs; otherwise it inherits the
   // process affinity. If a close callback is provided, it runs on the worker
-  // thread once a channel closes or fails registration.
-  Worker(int id, int32_t rail_id, std::vector<int> cpu_ids = {},
-         OnChannelClosedFn on_channel_closed = nullptr);
+  // thread once a channel closes or fails registration. Returns nullptr if
+  // creating or registering the event loop or wakeup descriptor fails.
+  static std::unique_ptr<Worker> Create(
+      int id, int32_t rail_id, std::vector<int> cpu_ids = {},
+      OnChannelClosedFn on_channel_closed = nullptr);
 
   DISALLOW_COPY(Worker);
   DISALLOW_MOVE(Worker);
@@ -87,6 +89,10 @@ class Worker final {
   };
 
  private:
+  Worker(int id, int32_t rail_id, std::vector<int> cpu_ids,
+         OnChannelClosedFn on_channel_closed, fd_t wake_fd,
+         std::unique_ptr<Poller> poller);
+
   // Wakes the event loop immediately.
   void signalWake();
 

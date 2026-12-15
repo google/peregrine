@@ -77,6 +77,10 @@ std::unique_ptr<TransferManager> TransferManager::Create(
 
   auto tm = absl::WrapUnique(new TransferManager(self, tracker, metrics, tracer,
                                                  std::move(peer_connector)));
+  if (ABSL_PREDICT_FALSE(!tm->initWorkers())) {
+    LOG(ERROR) << "failed to initialize workers";
+    return nullptr;
+  }
   TransferManager* const raw = tm.get();
   tm->peer_connector_->Start(
       absl::bind_front(&TransferManager::onChannelReady, raw),
@@ -92,7 +96,9 @@ TransferManager::TransferManager(const HostInfo& self, PostTracker& tracker,
       tracker_(tracker),
       metrics_(metrics),
       tracer_(tracer),
-      peer_connector_(std::move(peer_connector)) {
+      peer_connector_(std::move(peer_connector)) {}
+
+bool TransferManager::initWorkers() {
   const bool is_loopback =
       self_.control_plane_listener.GetIpAddr().IsLoopback();
   const std::vector<int32_t> rails = ActiveRailIds(self_);
@@ -115,13 +121,16 @@ TransferManager::TransferManager(const HostInfo& self, PostTracker& tracker,
     if (pool == nullptr) pool = std::make_unique<RailWorkers>();
     pool->workers.reserve(pool->workers.size() + workers_per_rail);
     for (size_t i = 0; i < workers_per_rail; ++i) {
-      workers_.push_back(std::make_unique<Worker>(
+      std::unique_ptr<Worker> worker = Worker::Create(
           next_worker_id++, rail_id, worker_cpus,
           absl::bind_front(&PeerConnector::OnChannelClosed,
-                           peer_connector_.get())));
-      pool->workers.push_back(workers_.back().get());
+                           peer_connector_.get()));
+      if (ABSL_PREDICT_FALSE(worker == nullptr)) return false;
+      pool->workers.push_back(worker.get());
+      workers_.push_back(std::move(worker));
     }
   }
+  return true;
 }
 
 TransferManager::~TransferManager() {

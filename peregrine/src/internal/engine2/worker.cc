@@ -18,6 +18,7 @@
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/synchronization/mutex.h"
 #include "peregrine/src/internal/base/endpoint.h"
@@ -42,19 +43,42 @@ ChannelId NextChannelId() {
 
 }  // namespace
 
+std::unique_ptr<Worker> Worker::Create(const int id, const int32_t rail_id,
+                                       std::vector<int> cpu_ids,
+                                       OnChannelClosedFn on_channel_closed) {
+  std::unique_ptr<Poller> poller = Poller::Create();
+  if (ABSL_PREDICT_FALSE(poller == nullptr)) {
+    LOG(ERROR) << "worker #" << id << " failed to create poller";
+    return nullptr;
+  }
+  const int raw_wake_fd = ::eventfd(/*initval=*/0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (ABSL_PREDICT_FALSE(raw_wake_fd < 0)) {
+    LOG(ERROR) << "worker #" << id
+               << " failed to create eventfd: errno=" << errno;
+    return nullptr;
+  }
+  const fd_t wake_fd(raw_wake_fd);
+  if (ABSL_PREDICT_FALSE(
+          poller->Register(wake_fd, EPOLLIN, kInvalidChannelId.value()) < 0)) {
+    LOG(ERROR) << "worker #" << id << " failed to register wake_fd";
+    ::close(raw_wake_fd);
+    return nullptr;
+  }
+  return absl::WrapUnique(new Worker(id, rail_id, std::move(cpu_ids),
+                                     std::move(on_channel_closed), wake_fd,
+                                     std::move(poller)));
+}
+
 Worker::Worker(const int id, const int32_t rail_id, std::vector<int> cpu_ids,
-               OnChannelClosedFn on_channel_closed)
+               OnChannelClosedFn on_channel_closed, const fd_t wake_fd,
+               std::unique_ptr<Poller> poller)
     : id_(id),
       rail_id_(rail_id),
       cpu_ids_(std::move(cpu_ids)),
       on_channel_closed_(std::move(on_channel_closed)),
-      wake_fd_(fd_t(::eventfd(/*initval=*/0, EFD_NONBLOCK | EFD_CLOEXEC))),
-      poller_(Poller::Create()) {
-  CHECK(poller_ != nullptr);
-  CHECK_GE(wake_fd_.value(), 0);
-  CHECK_EQ(poller_->Register(wake_fd_, EPOLLIN, kInvalidChannelId.value()), 0);
-  thread_ = util::Jthread([this] { run(); });
-}
+      wake_fd_(wake_fd),
+      poller_(std::move(poller)),
+      thread_([this] { run(); }) {}
 
 Worker::~Worker() {
   Stop();
