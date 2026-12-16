@@ -13,6 +13,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/bind_front.h"
+#include "absl/hash/hash.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -59,6 +60,44 @@ size_t TargetWorkersForRail(const bool is_loopback,
   if (!numa_cpus.empty()) return std::min(kWorkersPerRail, numa_cpus.size());
   const size_t allowed = GetAllowedCpus().size();
   return allowed > 0 ? std::min(kWorkersPerRail, allowed) : kWorkersPerRail;
+}
+
+// Reorders a peer's wake list into interleaved rounds of one worker per rail
+// (`[R0_0, R1_0, ..., R0_1, R1_1, ...]`) so rotating wakes alternate across
+// NICs regardless of connection arrival or removal order.
+void InterleaveByRail(absl::InlinedVector<Worker*, 16>& workers) {
+  // Up to two workers are already alternating across rails.
+  if (workers.size() <= 2) return;
+
+  // Group workers into contiguous runs per rail (ordered by ID within a rail).
+  std::sort(workers.begin(), workers.end(),
+            [](const Worker* a, const Worker* b) {
+              return std::pair(a->rail_id(), a->id()) <
+                     std::pair(b->rail_id(), b->id());
+            });
+
+  // Record the `[cur, end)` slice for each distinct rail run.
+  absl::InlinedVector<std::pair<size_t, size_t>, 8> rails;
+  for (size_t i = 0; i < workers.size();) {
+    size_t j = i + 1;
+    while (j < workers.size() &&
+           workers[j]->rail_id() == workers[i]->rail_id()) {
+      ++j;
+    }
+    rails.emplace_back(i, j);
+    i = j;
+  }
+  if (rails.size() <= 1) return;
+
+  // Round-robin peel one worker from each rail slice until all are placed.
+  absl::InlinedVector<Worker*, 16> out;
+  out.reserve(workers.size());
+  while (out.size() < workers.size()) {
+    for (auto& [cur, end] : rails) {
+      if (cur < end) out.push_back(workers[cur++]);
+    }
+  }
+  workers = std::move(out);
 }
 
 }  // namespace
@@ -192,7 +231,10 @@ TransferManager::PeerQueue& TransferManager::getOrCreatePeerQueue(
     const PeerId& peer) {
   absl::MutexLock lock(peer_queues_mu_);
   std::unique_ptr<PeerQueue>& pq = peer_queues_[peer];
-  if (pq == nullptr) pq = std::make_unique<PeerQueue>();
+  if (pq == nullptr) {
+    pq = std::make_unique<PeerQueue>(
+        absl::HashOf(self_.control_plane_listener, peer));
+  }
   return *pq;
 }
 
@@ -207,6 +249,7 @@ void TransferManager::enqueuePost(PeerQueue& pq, const PeerId& peer,
   const Handle handle = post->handle();
   const TraceContext trace_ctx = post->trace_ctx();
   absl::InlinedVector<Worker*, 16> to_wake;
+  size_t wake_start = 0;
   bool need_connect = false;
   {
     absl::MutexLock lock(pq.mu);
@@ -215,7 +258,9 @@ void TransferManager::enqueuePost(PeerQueue& pq, const PeerId& peer,
     if (ABSL_PREDICT_FALSE(!post->IsInProgress())) return;
     pq.work_queue.Enqueue(std::move(post));
     to_wake.assign(pq.workers.begin(), pq.workers.end());
-    if (to_wake.empty() && !pq.connect_requested) {
+    if (!to_wake.empty()) {
+      wake_start = pq.next_wake++ % to_wake.size();
+    } else if (!pq.connect_requested) {
       pq.connect_requested = true;
       need_connect = true;
     }
@@ -223,8 +268,9 @@ void TransferManager::enqueuePost(PeerQueue& pq, const PeerId& peer,
   if (need_connect) {
     peer_connector_->RequestConnect(peer, handle, trace_ctx);
   } else {
-    for (Worker* worker : to_wake) {
-      worker->Wake(peer);
+    const size_t n = to_wake.size();
+    for (size_t i = 0; i < n; ++i) {
+      to_wake[(wake_start + i) % n]->Wake(peer);
     }
   }
 }
@@ -244,6 +290,7 @@ ChannelId TransferManager::onChannelReady(const PeerId& peer,
     if (std::find(pq.workers.begin(), pq.workers.end(), worker) ==
         pq.workers.end()) {
       pq.workers.push_back(worker);
+      if (rail_workers_.size() > 1) InterleaveByRail(pq.workers);
     }
     pq.connect_requested = false;
   }

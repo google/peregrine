@@ -58,6 +58,9 @@ class Worker final {
   // Returns the worker's numeric identifier.
   int id() const { return id_; }
 
+  // Returns the local rail ID served by this worker.
+  int32_t rail_id() const { return rail_id_; }
+
   // Hands a channel session to the worker's event loop, wakes it, and returns
   // a process-unique handle that can later be passed to `CloseChannel()`.
   // Returns `kInvalidChannelId` if the session is null.

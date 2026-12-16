@@ -1054,5 +1054,80 @@ TEST_F(TransferManagerTest, SingleChannelDisconnectReleasesWorkerLoad) {
   EXPECT_EQ(probe(peer_c), w_b);
 }
 
+TEST_F(TransferManagerTest, ConsecutiveSmallWritesRotateAcrossWorkers) {
+  Config cfg;
+  cfg.allowed_devices = {"lo"};
+  auto tm = TransferManager::Create(
+      cfg, self_, tracker_, metrics_, tracer_,
+      [](const PeerId&) -> absl::StatusOr<HostInfo> {
+        return absl::UnavailableError("unused");
+      });
+  ASSERT_THAT(tm, NotNull());
+  ASSERT_EQ(tm->NumWorkersForRail(0), 2);
+
+  InboundPeer peer;
+  ASSERT_NO_FATAL_FAILURE(peer.Init(cfg, "127.0.0.1:20024", peer_metrics_));
+  ASSERT_NO_FATAL_FAILURE(peer.ConnectTo(cfg, self_));
+  const int w0 = ProbeChannelWorker(tracker_, tracer_, next_handle_, buf_,
+                                    *peer.channels[0],
+                                    peer.info.control_plane_listener);
+  ASSERT_NO_FATAL_FAILURE(peer.ConnectTo(cfg, self_));
+  const int w1 = ProbeChannelWorker(tracker_, tracer_, next_handle_, buf_,
+                                    *peer.channels[1],
+                                    peer.info.control_plane_listener);
+  ASSERT_GT(w0, 0);
+  ASSERT_GT(w1, 0);
+  ASSERT_NE(w0, w1);
+
+  const size_t expected_bytes = HeaderUtil::PostInfoFrameSize(1).value() +
+                                HeaderUtil::kSize + buf_.size();
+  constexpr int kNumWrites = 40;
+  std::array<int, 2> sent_on = {0, 0};
+
+  for (int i = 0; i < kNumWrites; ++i) {
+    absl::Notification done;
+    const Handle handle = SubmitWrite(*tm, peer.info.control_plane_listener,
+                                      [&](Status s) {
+                                        EXPECT_EQ(s, Status::kSuccess);
+                                        done.Notify();
+                                      });
+    ASSERT_NE(handle, kInvalidHandle);
+
+    int sender_ch = -1;
+    size_t received = 0;
+    const absl::Time deadline = absl::Now() + kWaitTimeout;
+    while (received < expected_bytes && absl::Now() < deadline) {
+      for (int c = 0; c < 2 && received < expected_bytes; ++c) {
+        const ssize_t n = peer.channels[c]->Discard(expected_bytes - received);
+        if (n > 0) {
+          if (sender_ch < 0) sender_ch = c;
+          received += static_cast<size_t>(n);
+        }
+      }
+      if (received < expected_bytes) absl::SleepFor(absl::Milliseconds(1));
+    }
+    ASSERT_EQ(received, expected_bytes);
+    ASSERT_GE(sender_ch, 0);
+    ++sent_on[sender_ch];
+
+    DataHeader ack{};
+    ack.opcode = Opcode::kData;
+    ack.handle = handle;
+    ack.len = 0;
+    ack.reqid = ReqId(1);
+    ack.index = chunk_t(0);
+    std::array<Byte, HeaderUtil::kSize> wire = {};
+    HeaderUtil::Serialize(ack, wire);
+    ASSERT_EQ(::send(peer.channels[sender_ch]->GetFd().value(), wire.data(),
+                     wire.size(), 0),
+              static_cast<ssize_t>(wire.size()));
+    ASSERT_TRUE(done.WaitForNotificationWithTimeout(kWaitTimeout));
+  }
+
+  EXPECT_EQ(sent_on[0] + sent_on[1], kNumWrites);
+  EXPECT_GE(sent_on[0], kNumWrites / 4);
+  EXPECT_GE(sent_on[1], kNumWrites / 4);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::engine2

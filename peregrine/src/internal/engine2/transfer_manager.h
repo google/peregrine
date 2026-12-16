@@ -79,10 +79,18 @@ class TransferManager final {
   // are never erased while alive so worker sessions keep stable
   // `PeerWorkQueue&` references without locking.
   struct PeerQueue {
+    explicit PeerQueue(const size_t initial_wake = 0)
+        : next_wake(initial_wake) {}
+
     PeerWorkQueue work_queue;
 
     absl::Mutex mu;
+    // Active workers kept interleaved across rails so rotating wakes alternate
+    // across NICs regardless of channel handshake arrival order.
     absl::InlinedVector<Worker*, 16> workers ABSL_GUARDED_BY(mu);
+    // Starting index rotated on each post so small transfers spread across
+    // rails and workers instead of starving behind the first-connected channel.
+    size_t next_wake ABSL_GUARDED_BY(mu) = 0;
     // Avoids spamming connection requests during cold-start bursts.
     bool connect_requested ABSL_GUARDED_BY(mu) = false;
   };
