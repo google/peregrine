@@ -1,7 +1,6 @@
 #include "peregrine/src/internal/engine2/transfer_manager.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -119,19 +118,19 @@ bool TransferManager::initWorkers() {
     const std::vector<int>& worker_cpus = it->second;
     const size_t workers_per_rail =
         TargetWorkersForRail(is_loopback, worker_cpus);
-    std::unique_ptr<RailWorkers>& pool = rail_workers_[rail_id];
-    if (pool == nullptr) pool = std::make_unique<RailWorkers>();
-    pool->workers.reserve(pool->workers.size() + workers_per_rail);
+    std::vector<Worker*>& pool = rail_workers_[rail_id];
+    pool.reserve(pool.size() + workers_per_rail);
     for (size_t i = 0; i < workers_per_rail; ++i) {
       std::unique_ptr<Worker> worker = Worker::Create(
           next_worker_id++, rail_id, worker_cpus,
           absl::bind_front(&PeerConnector::OnChannelClosed,
                            peer_connector_.get()));
       if (ABSL_PREDICT_FALSE(worker == nullptr)) return false;
-      pool->workers.push_back(worker.get());
+      pool.push_back(worker.get());
       workers_.push_back(std::move(worker));
     }
   }
+  worker_load_.assign(workers_.size(), 0);
   return true;
 }
 
@@ -186,7 +185,7 @@ void TransferManager::Cancel(const PeerId& peer, const Handle handle,
 
 size_t TransferManager::NumWorkersForRail(const int32_t rail_id) const {
   const auto it = rail_workers_.find(rail_id);
-  return it == rail_workers_.end() ? 0 : it->second->workers.size();
+  return it == rail_workers_.end() ? 0 : it->second.size();
 }
 
 TransferManager::PeerQueue& TransferManager::getOrCreatePeerQueue(
@@ -233,7 +232,7 @@ void TransferManager::enqueuePost(PeerQueue& pq, const PeerId& peer,
 ChannelId TransferManager::onChannelReady(const PeerId& peer,
                                           const int32_t local_rail_id,
                                           std::unique_ptr<Channel> ch) {
-  Worker* worker = pickWorker(local_rail_id);
+  Worker* worker = pickWorker(peer, local_rail_id);
   DCHECK(worker != nullptr);
   PeerQueue& pq = getOrCreatePeerQueue(peer);
 
@@ -256,6 +255,7 @@ ChannelId TransferManager::onChannelReady(const PeerId& peer,
       });
   const ChannelId id = worker->AddChannel(std::move(session));
   DCHECK_NE(id, kInvalidChannelId);
+  ++worker_load_[worker->id()];
   peer_channels_[peer].emplace_back(id, worker);
   return id;
 }
@@ -264,6 +264,8 @@ void TransferManager::onCloseChannels(const PeerId& peer) {
   if (const auto it = peer_channels_.find(peer); it != peer_channels_.end()) {
     for (const auto& [id, worker] : it->second) {
       worker->CloseChannel(id);
+      DCHECK_GT(worker_load_[worker->id()], 0);
+      --worker_load_[worker->id()];
     }
     peer_channels_.erase(it);
   }
@@ -271,7 +273,13 @@ void TransferManager::onCloseChannels(const PeerId& peer) {
 
 void TransferManager::onPeerDead(const PeerId& peer) {
   static_assert(assumptions::kSetupFailuresAbortQueuedPosts);
-  peer_channels_.erase(peer);
+  if (const auto it = peer_channels_.find(peer); it != peer_channels_.end()) {
+    for (const auto& [id, worker] : it->second) {
+      DCHECK_GT(worker_load_[worker->id()], 0);
+      --worker_load_[worker->id()];
+    }
+    peer_channels_.erase(it);
+  }
   if (PeerQueue* pq = findPeerQueue(peer); pq != nullptr) {
     // Declared before the lock so `~ActivePost()` callbacks run unlocked.
     std::vector<std::shared_ptr<ActivePost>> to_drop;
@@ -288,18 +296,33 @@ void TransferManager::onPeerDead(const PeerId& peer) {
   }
 }
 
-Worker* TransferManager::pickWorker(const int32_t local_rail_id) {
-  RailWorkers* pool = nullptr;
+Worker* TransferManager::pickWorker(const PeerId& peer,
+                                    const int32_t local_rail_id) {
+  const std::vector<Worker*>* pool = nullptr;
   if (const auto it = rail_workers_.find(local_rail_id);
-      it != rail_workers_.end() && !it->second->workers.empty()) {
-    pool = it->second.get();
+      it != rail_workers_.end() && !it->second.empty()) {
+    pool = &it->second;
   } else if (!rail_workers_.empty() &&
-             !rail_workers_.begin()->second->workers.empty()) {
-    pool = rail_workers_.begin()->second.get();
+             !rail_workers_.begin()->second.empty()) {
+    pool = &rail_workers_.begin()->second;
   }
   if (pool == nullptr) return nullptr;
-  const size_t idx = pool->next.fetch_add(1, std::memory_order_relaxed);
-  return pool->workers[idx % pool->workers.size()];
+
+  absl::InlinedVector<size_t, kWorkersPerRail * 2> peer_conns(workers_.size(),
+                                                              0);
+  for (const auto& [id, w] : peer_channels_[peer]) ++peer_conns[w->id()];
+
+  Worker* best = nullptr;
+  std::pair<size_t, size_t> best_key;
+  for (Worker* w : *pool) {
+    const std::pair<size_t, size_t> key{peer_conns[w->id()],
+                                        worker_load_[w->id()]};
+    if (best == nullptr || key < best_key) {
+      best = w;
+      best_key = key;
+    }
+  }
+  return best;
 }
 
 }  // namespace peregrine::internal::engine2

@@ -1,7 +1,6 @@
 #ifndef PEREGRINE_SRC_INTERNAL_ENGINE2_TRANSFER_MANAGER_H_
 #define PEREGRINE_SRC_INTERNAL_ENGINE2_TRANSFER_MANAGER_H_
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -88,12 +87,6 @@ class TransferManager final {
     bool connect_requested ABSL_GUARDED_BY(mu) = false;
   };
 
-  // Workers assigned to a single local rail, with a round-robin cursor.
-  struct RailWorkers {
-    std::vector<Worker*> workers;
-    std::atomic<size_t> next = 0;
-  };
-
  private:
   TransferManager(const HostInfo& self, PostTracker& tracker,
                   EngineMetrics& metrics, TraceRecorder& tracer,
@@ -129,9 +122,10 @@ class TransferManager final {
   // once `PeerConnector` confirms no old channels remain for the peer.
   void onPeerDead(const PeerId& peer);
 
-  // Picks the next worker for a local rail (round-robin), falling back to any
-  // worker if that rail has none.
-  Worker* pickWorker(int32_t local_rail_id);
+  // Selects a worker on the requested local rail by minimizing the peer's
+  // existing channels on that worker first and total active channels second,
+  // falling back to any rail if none exist.
+  Worker* pickWorker(const PeerId& peer, int32_t local_rail_id);
 
  private:
   // Immutable identity and non-owning engine services.
@@ -146,17 +140,20 @@ class TransferManager final {
   absl::flat_hash_map<PeerId, std::unique_ptr<PeerQueue>> peer_queues_
       ABSL_GUARDED_BY(peer_queues_mu_);
 
-  // Active channel handles per peer, accessed exclusively on `PeerConnector`'s
-  // serialized control callbacks (`onChannelReady` / `onPeerDead`).
+  // Active channel handles per peer and per-worker active channel counts
+  // (indexed by worker ID), accessed exclusively on `PeerConnector`'s
+  // serialized control callbacks (`onChannelReady` / `onCloseChannels` /
+  // `onPeerDead`).
   absl::flat_hash_map<PeerId, std::vector<std::pair<ChannelId, Worker*>>>
       peer_channels_;
+  std::vector<size_t> worker_load_;
 
   // Peer connection lifecycle coordinator (outlives workers on shutdown).
   std::unique_ptr<PeerConnector> peer_connector_;
 
   // Fixed worker pools after construction, so read without a lock.
   std::vector<std::unique_ptr<Worker>> workers_;
-  absl::flat_hash_map<int32_t, std::unique_ptr<RailWorkers>> rail_workers_;
+  absl::flat_hash_map<int32_t, std::vector<Worker*>> rail_workers_;
 };
 
 }  // namespace peregrine::internal::engine2

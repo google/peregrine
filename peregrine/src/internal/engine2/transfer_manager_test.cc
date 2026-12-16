@@ -874,5 +874,185 @@ TEST_F(TransferManagerTest, LoopbackWorkerCountIsCappedIndependentlyOfConns) {
   EXPECT_EQ(tm->NumWorkers(), 2);
 }
 
+struct InboundPeer {
+  HostInfo info;
+  std::unique_ptr<ChannelManager> cm;
+  std::vector<std::unique_ptr<Channel>> channels;
+
+  void Init(const Config& cfg, const char* addr, EngineMetrics& metrics) {
+    info.control_plane_listener = Endpoint::Create(addr);
+    info.tcp_nics = {{.rail_id = 0, .if_name = "lo"}};
+    cm = ChannelManager::Create(cfg, info, metrics);
+    ASSERT_THAT(cm, NotNull());
+    cm->Start([](const PeerId&, int32_t, int32_t, std::unique_ptr<Channel>) {});
+  }
+
+  void ConnectTo(const Config& cfg, const HostInfo& target) {
+    const std::vector<ConnectionSpec> specs =
+        PlanConnections(cfg, info, target);
+    ASSERT_FALSE(specs.empty());
+    absl::Notification done;
+    std::unique_ptr<Channel> ch;
+    cm->Connect(specs[0], [&](absl::StatusOr<std::unique_ptr<Channel>> res) {
+      EXPECT_TRUE(res.ok()) << res.status();
+      if (res.ok()) ch = std::move(*res);
+      done.Notify();
+    });
+    ASSERT_TRUE(done.WaitForNotificationWithTimeout(kWaitTimeout));
+    ASSERT_THAT(ch, NotNull());
+    channels.push_back(std::move(ch));
+  }
+};
+
+// Probes which local worker owns a connected peer channel by registering a
+// traced 1-chunk write and sending its ACK directly over that channel.
+int ProbeChannelWorker(PostTracker& tracker, TraceRecorder& tracer,
+                       uint32_t& next_handle, std::array<Byte, 64>& buf,
+                       Channel& peer_ch, const PeerId& peer) {
+  const Handle handle(next_handle++);
+  std::vector<Request> reqs = {
+      {.op = Op::kWrite, .laddr = buf.data(), .len = buf.size()}};
+  std::vector<RequestInfo> req_infos = {RequestInfo{
+      .reqid = ReqId(1),
+      .nchunks = 1,
+      .total_len = buf.size(),
+      .op = Op::kWrite,
+      .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+  }};
+  absl::Notification done;
+  {
+    auto state = tracker.AddInitiator(
+        handle, peer, reqs, req_infos, [&](Status) { done.Notify(); },
+        /*start_mono_us=*/0, TraceContext(/*is_traced=*/true));
+    EXPECT_TRUE(state.ok());
+  }
+
+  DataHeader ack{};
+  ack.opcode = Opcode::kData;
+  ack.handle = handle;
+  ack.len = 0;
+  ack.reqid = ReqId(1);
+  ack.index = chunk_t(0);
+  std::array<Byte, HeaderUtil::kSize> wire = {};
+  HeaderUtil::Serialize(ack, wire);
+  EXPECT_EQ(::send(peer_ch.GetFd().value(), wire.data(), wire.size(), 0),
+            static_cast<ssize_t>(wire.size()));
+  EXPECT_TRUE(done.WaitForNotificationWithTimeout(kWaitTimeout));
+
+  for (const TraceEvent& ev : tracer.Buffer().Snapshot()) {
+    if (ev.handle == handle.value() && ev.stage == TraceStage::kRequestDone) {
+      return ev.worker_id;
+    }
+  }
+  return 0;
+}
+
+TEST_F(TransferManagerTest,
+       InterleavedMultiPeerConnectionsSpreadAcrossWorkers) {
+  Config cfg;
+  cfg.allowed_devices = {"lo"};
+  auto tm = TransferManager::Create(
+      cfg, self_, tracker_, metrics_, tracer_,
+      [](const PeerId&) -> absl::StatusOr<HostInfo> {
+        return absl::UnavailableError("unused");
+      });
+  ASSERT_THAT(tm, NotNull());
+  ASSERT_EQ(tm->NumWorkersForRail(0), 2);
+
+  InboundPeer peer_a;
+  InboundPeer peer_b;
+  ASSERT_NO_FATAL_FAILURE(peer_a.Init(cfg, "127.0.0.1:20019", peer_metrics_));
+  ASSERT_NO_FATAL_FAILURE(peer_b.Init(cfg, "127.0.0.1:20020", peer_metrics_));
+
+  auto probe = [&](InboundPeer& p) {
+    return ProbeChannelWorker(tracker_, tracer_, next_handle_, buf_,
+                              *p.channels.back(),
+                              p.info.control_plane_listener);
+  };
+
+  // Interleave A1, B1, A2, B2: global round-robin would collide both peers onto
+  // one worker; peer-spread places each peer across both workers.
+  ASSERT_NO_FATAL_FAILURE(peer_a.ConnectTo(cfg, self_));
+  const int w_a1 = probe(peer_a);
+  ASSERT_GT(w_a1, 0);
+
+  ASSERT_NO_FATAL_FAILURE(peer_b.ConnectTo(cfg, self_));
+  const int w_b1 = probe(peer_b);
+  ASSERT_GT(w_b1, 0);
+  EXPECT_NE(w_a1, w_b1);
+
+  ASSERT_NO_FATAL_FAILURE(peer_a.ConnectTo(cfg, self_));
+  const int w_a2 = probe(peer_a);
+  EXPECT_GT(w_a2, 0);
+  EXPECT_NE(w_a1, w_a2);
+
+  ASSERT_NO_FATAL_FAILURE(peer_b.ConnectTo(cfg, self_));
+  const int w_b2 = probe(peer_b);
+  EXPECT_GT(w_b2, 0);
+  EXPECT_NE(w_b1, w_b2);
+
+  // Multi-channel disconnect releases load cleanly so reconnect spreads again.
+  absl::Notification peer_a_dead;
+  SubmitWrite(*tm, peer_a.info.control_plane_listener,
+              [&](Status) { peer_a_dead.Notify(); });
+  peer_a.channels.clear();
+  ASSERT_TRUE(peer_a_dead.WaitForNotificationWithTimeout(kWaitTimeout));
+
+  ASSERT_NO_FATAL_FAILURE(peer_a.ConnectTo(cfg, self_));
+  const int w_a3 = probe(peer_a);
+  ASSERT_NO_FATAL_FAILURE(peer_a.ConnectTo(cfg, self_));
+  const int w_a4 = probe(peer_a);
+  EXPECT_GT(w_a3, 0);
+  EXPECT_GT(w_a4, 0);
+  EXPECT_NE(w_a3, w_a4);
+}
+
+TEST_F(TransferManagerTest, SingleChannelDisconnectReleasesWorkerLoad) {
+  Config cfg;
+  cfg.allowed_devices = {"lo"};
+  auto tm = TransferManager::Create(
+      cfg, self_, tracker_, metrics_, tracer_,
+      [](const PeerId&) -> absl::StatusOr<HostInfo> {
+        return absl::UnavailableError("unused");
+      });
+  ASSERT_THAT(tm, NotNull());
+  ASSERT_EQ(tm->NumWorkersForRail(0), 2);
+
+  InboundPeer peer_a;
+  InboundPeer peer_b;
+  InboundPeer peer_c;
+  ASSERT_NO_FATAL_FAILURE(peer_a.Init(cfg, "127.0.0.1:20021", peer_metrics_));
+  ASSERT_NO_FATAL_FAILURE(peer_b.Init(cfg, "127.0.0.1:20022", peer_metrics_));
+  ASSERT_NO_FATAL_FAILURE(peer_c.Init(cfg, "127.0.0.1:20023", peer_metrics_));
+
+  auto probe = [&](InboundPeer& p) {
+    return ProbeChannelWorker(tracker_, tracer_, next_handle_, buf_,
+                              *p.channels.back(),
+                              p.info.control_plane_listener);
+  };
+
+  // A takes worker 0, B takes worker 1.
+  ASSERT_NO_FATAL_FAILURE(peer_a.ConnectTo(cfg, self_));
+  const int w_a = probe(peer_a);
+  ASSERT_GT(w_a, 0);
+
+  ASSERT_NO_FATAL_FAILURE(peer_b.ConnectTo(cfg, self_));
+  const int w_b = probe(peer_b);
+  ASSERT_GT(w_b, 0);
+  ASSERT_NE(w_a, w_b);
+
+  // Dropping B's sole channel triggers peer teardown directly without
+  // `onCloseChannels`; releasing B's load lets C take B's idle worker instead
+  // of defaulting back to A's busy worker 0.
+  absl::Notification peer_b_dead;
+  SubmitWrite(*tm, peer_b.info.control_plane_listener,
+              [&](Status) { peer_b_dead.Notify(); });
+  peer_b.channels.clear();
+  ASSERT_TRUE(peer_b_dead.WaitForNotificationWithTimeout(kWaitTimeout));
+
+  ASSERT_NO_FATAL_FAILURE(peer_c.ConnectTo(cfg, self_));
+  EXPECT_EQ(probe(peer_c), w_b);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::engine2
