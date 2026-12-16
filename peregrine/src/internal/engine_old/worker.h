@@ -1,5 +1,5 @@
-#ifndef PEREGRINE_SRC_INTERNAL_ENGINE_WORKER_H_
-#define PEREGRINE_SRC_INTERNAL_ENGINE_WORKER_H_
+#ifndef PEREGRINE_SRC_INTERNAL_ENGINE_OLD_WORKER_H_
+#define PEREGRINE_SRC_INTERNAL_ENGINE_OLD_WORKER_H_
 
 #include <deque>
 #include <memory>
@@ -98,4 +98,4 @@ class Worker {
 
 }  // namespace peregrine::internal
 
-#endif  // PEREGRINE_SRC_INTERNAL_ENGINE_WORKER_H_
+#endif  // PEREGRINE_SRC_INTERNAL_ENGINE_OLD_WORKER_H_

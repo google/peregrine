@@ -1,5 +1,5 @@
-#ifndef PEREGRINE_SRC_INTERNAL_ENGINE_ENGINE_H_
-#define PEREGRINE_SRC_INTERNAL_ENGINE_ENGINE_H_
+#ifndef PEREGRINE_SRC_INTERNAL_ENGINE_OLD_ENGINE_H_
+#define PEREGRINE_SRC_INTERNAL_ENGINE_OLD_ENGINE_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -32,8 +32,8 @@
 #include "peregrine/src/internal/control/control.h"
 #include "peregrine/src/internal/control/message.pb.h"
 #include "peregrine/src/internal/control/message_internal.pb.h"
-#include "peregrine/src/internal/engine/engine_helper.h"
-#include "peregrine/src/internal/engine/worker.h"
+#include "peregrine/src/internal/engine_old/engine_helper.h"
+#include "peregrine/src/internal/engine_old/worker.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
 #include "peregrine/src/internal/request/request_tracker.h"
 #include "peregrine/src/internal/trace/trace_context.h"
@@ -196,4 +196,4 @@ class Engine final {
 
 }  // namespace peregrine::internal
 
-#endif  // PEREGRINE_SRC_INTERNAL_ENGINE_ENGINE_H_
+#endif  // PEREGRINE_SRC_INTERNAL_ENGINE_OLD_ENGINE_H_
