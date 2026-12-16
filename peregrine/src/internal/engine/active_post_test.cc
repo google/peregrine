@@ -13,7 +13,7 @@
 #include "peregrine/src/internal/engine/post.h"
 #include "peregrine/src/internal/trace/trace_context.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal::testing {
 namespace {
 
 RequestInfo MakeReqInfo(const ReqId reqid, const Op op, const uint64_t len,
@@ -288,4 +288,4 @@ TEST(ActivePostTest, SetPostInfoStoresWireBytes) {
 }
 
 }  // namespace
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal::testing

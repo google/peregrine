@@ -12,7 +12,7 @@
 #include "peregrine/src/internal/trace/trace_event.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal::testing {
 namespace {
 
 using ::absl_testing::IsOkAndHolds;
@@ -64,4 +64,4 @@ TEST(PollTableTest, FailureStatusReapedOnce) {
 }
 
 }  // namespace
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal::testing

@@ -30,7 +30,7 @@
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/macro.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Executes data-plane transfers across peers.
 //
@@ -164,6 +164,6 @@ class TransferManager final {
   absl::flat_hash_map<int32_t, std::vector<Worker*>> rail_workers_;
 };
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_TRANSFER_MANAGER_H_

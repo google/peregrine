@@ -7,7 +7,7 @@
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/internal/trace/trace_context.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 bool PollTable::Register(const Handle handle, const TraceContext& trace_ctx) {
   if (ABSL_PREDICT_FALSE(handle == kInvalidHandle)) return false;
@@ -50,4 +50,4 @@ absl::StatusOr<Status> PollTable::Poll(const Handle handle) {
   return status;
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal

@@ -40,7 +40,7 @@
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 namespace {
 
 // Target workers per real NIC rail to saturate high-bandwidth (e.g. 200 Gbps)
@@ -371,4 +371,4 @@ Worker* TransferManager::pickWorker(const PeerId& peer,
   return best;
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal

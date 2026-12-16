@@ -38,7 +38,7 @@
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/clock.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 namespace {
 
 using ChunkStatus = ChunkTracker::ChunkStatus;
@@ -439,4 +439,4 @@ void TcpChannelSession::onPayload() {
   rx_.phase.emplace<RxState::ReadingHeader>();
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal

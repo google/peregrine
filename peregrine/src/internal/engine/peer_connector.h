@@ -28,7 +28,7 @@
 #include "peregrine/src/util/macro.h"
 #include "peregrine/src/util/thread.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Coordinates per-peer connection setup, active channel tracking, and
 // disconnect fate-sharing on a single serialized control thread.
@@ -234,6 +234,6 @@ class PeerConnector final {
   util::Jthread control_thread_;
 };
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_PEER_CONNECTOR_H_

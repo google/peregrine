@@ -27,7 +27,7 @@
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/macro.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Drives non-blocking TCP wire framing (writes, reads, and ACKs) on one
 // `Channel`.
@@ -278,6 +278,6 @@ class TcpChannelSession final {
   RxState rx_;
 };
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_TCP_CHANNEL_SESSION_H_

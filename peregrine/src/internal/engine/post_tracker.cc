@@ -26,7 +26,7 @@
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/clock.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 namespace {
 
 constexpr size_t kMaxFailedResponders = 256;
@@ -424,4 +424,4 @@ void PostTracker::evictIfMatch(const std::shared_ptr<ActivePost>& post) {
   }
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal

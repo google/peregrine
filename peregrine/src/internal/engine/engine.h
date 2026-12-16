@@ -29,7 +29,7 @@
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/macro.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Transport data plane accepting asynchronous transfer batches to remote peers.
 //
@@ -120,6 +120,6 @@ class Engine final {
   std::unique_ptr<TransferManager> transfer_manager_;
 };
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_ENGINE_H_

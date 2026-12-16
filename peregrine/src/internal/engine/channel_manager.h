@@ -15,7 +15,7 @@
 #include "peregrine/src/internal/metrics/engine_metrics.h"
 #include "peregrine/src/util/macro.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Creates data-plane channels.
 //
@@ -62,12 +62,12 @@ class ChannelManager final {
   void Connect(const ConnectionSpec& spec, OnConnectDoneFn on_done);
 
  private:
-  explicit ChannelManager(std::unique_ptr<TcpManager> tcp_manager);
+  explicit ChannelManager(std::unique_ptr<TcpManager2> tcp_manager);
 
  private:
-  std::unique_ptr<TcpManager> tcp_manager_;
+  std::unique_ptr<TcpManager2> tcp_manager_;
 };
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_CHANNEL_MANAGER_H_

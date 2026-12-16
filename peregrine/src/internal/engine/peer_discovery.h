@@ -7,7 +7,7 @@
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/engine/assumptions.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Synchronous peer discovery hook that resolves a peer endpoint to its host
 // info. Invoked on `PeerConnector`'s dedicated lookup thread; see
@@ -22,6 +22,6 @@ using GetPeerHostInfoFn =
 // completes, so implementations must be non-blocking.
 using InvalidatePeerHostInfoFn = absl::AnyInvocable<void(const PeerId& peer)>;
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_PEER_DISCOVERY_H_

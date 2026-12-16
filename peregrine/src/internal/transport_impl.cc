@@ -75,9 +75,9 @@ std::unique_ptr<TransportImpl> TransportImpl::Create(
 
   // Create data plane, which will populate host info.
   if (ShouldUseEngine2(t->config_)) {
-    LOG(INFO) << "using engine2";
+    LOG(INFO) << "using new engine";
     Control* const control = t->control_.get();
-    t->engine2_ = engine2::Engine::Create(
+    t->engine_ = Engine::Create(
         t->config_, t->self_,
         [control](const Endpoint& peer) {
           return control->GetPeerHostInfo(peer);
@@ -91,7 +91,7 @@ std::unique_ptr<TransportImpl> TransportImpl::Create(
                                        std::move(recv_post_callback),
                                        std::move(resolve_addr_callback));
   }
-  if ABSL_PREDICT_FALSE (t->engine_old_ == nullptr && t->engine2_ == nullptr) {
+  if ABSL_PREDICT_FALSE (t->engine_ == nullptr && t->engine_old_ == nullptr) {
     LOG(ERROR) << "failed to create data plane for " << t->self_;
     return nullptr;
   }
@@ -110,8 +110,8 @@ absl::StatusOr<Handle> TransportImpl::Post(
     absl::AnyInvocable<void(Status)> on_complete, const Metadata& metadata) {
   const uint64_t start_mono_us = util::MonoNowUs();
   const TraceContext trace_ctx =
-      engine2_ ? engine2_->Tracer().MaybeStartTrace()
-               : engine_old_->Helper()->Tracer().MaybeStartTrace();
+      engine_ ? engine_->Tracer().MaybeStartTrace()
+              : engine_old_->Helper()->Tracer().MaybeStartTrace();
   const Endpoint endpoint = Endpoint::Create(peer);
   if ABSL_PREDICT_FALSE (!endpoint.HasNonzeroIpPort()) {
     return absl::InvalidArgumentError(
@@ -137,9 +137,9 @@ absl::StatusOr<Handle> TransportImpl::Post(
         "All requests must have the same op type");
   }
 
-  if (engine2_ != nullptr) {
-    return engine2_->Enqueue(endpoint, {requests, std::move(on_complete),
-                                        metadata, start_mono_us, trace_ctx});
+  if (engine_ != nullptr) {
+    return engine_->Enqueue(endpoint, {requests, std::move(on_complete),
+                                       metadata, start_mono_us, trace_ctx});
   }
   return engine_old_->Enqueue(endpoint, {requests, std::move(on_complete),
                                          metadata, start_mono_us, trace_ctx});
@@ -149,7 +149,7 @@ TransportMetrics TransportImpl::GetTransportMetrics() const {
   static_assert(assumptions::kRulesToFollowWhenAddingNewMetrics);
   TransportMetrics m;
   control_->GetMetrics(m);
-  engine2_ ? engine2_->GetMetrics(m) : engine_old_->GetMetrics(m);
+  engine_ ? engine_->GetMetrics(m) : engine_old_->GetMetrics(m);
   return m;
 }
 
