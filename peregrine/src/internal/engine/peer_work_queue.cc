@@ -15,7 +15,7 @@
 #include "peregrine/src/api/transport_types.h"
 #include "peregrine/src/internal/engine/active_post.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 void PeerWorkQueue::Enqueue(std::shared_ptr<ActivePost> post) {
   DCHECK(post != nullptr);
@@ -83,4 +83,4 @@ std::vector<std::shared_ptr<ActivePost>> PeerWorkQueue::Drain() {
   return posts;
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal

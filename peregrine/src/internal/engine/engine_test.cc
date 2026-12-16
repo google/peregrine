@@ -29,7 +29,7 @@
 #include "peregrine/src/internal/engine/peer_discovery.h"
 #include "peregrine/src/internal/engine/post.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal::testing {
 namespace {
 
 using ::absl_testing::IsOk;
@@ -928,4 +928,4 @@ TEST(EngineEndToEndTest,
 }
 
 }  // namespace
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal::testing

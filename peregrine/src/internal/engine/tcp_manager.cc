@@ -44,7 +44,7 @@
 #include "peregrine/src/util/ipaddr.h"
 #include "peregrine/src/util/thread.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 namespace {
 
 constexpr uint32_t kIncomingEvents = EPOLLIN;
@@ -120,9 +120,9 @@ std::unique_ptr<TcpSocket> CreateListener(Endpoint& endpoint, Poller& poller) {
 
 }  // namespace
 
-std::unique_ptr<TcpManager> TcpManager::Create(const Config& config,
-                                               HostInfo& self,
-                                               EngineMetrics& metrics) {
+std::unique_ptr<TcpManager2> TcpManager2::Create(const Config& config,
+                                                 HostInfo& self,
+                                                 EngineMetrics& metrics) {
   if (ABSL_PREDICT_FALSE(!config.IsValid())) {
     LOG(ERROR) << "invalid config";
     return nullptr;
@@ -173,13 +173,13 @@ std::unique_ptr<TcpManager> TcpManager::Create(const Config& config,
   }
 
   self = std::move(host);
-  return absl::WrapUnique(new TcpManager(self, metrics, std::move(poller),
-                                         event_fd, std::move(listeners)));
+  return absl::WrapUnique(new TcpManager2(self, metrics, std::move(poller),
+                                          event_fd, std::move(listeners)));
 }
 
-TcpManager::TcpManager(const HostInfo& self, EngineMetrics& metrics,
-                       std::unique_ptr<Poller> poller, const fd_t event_fd,
-                       absl::flat_hash_map<fd_t, Listener> listeners)
+TcpManager2::TcpManager2(const HostInfo& self, EngineMetrics& metrics,
+                         std::unique_ptr<Poller> poller, const fd_t event_fd,
+                         absl::flat_hash_map<fd_t, Listener> listeners)
     : self_(self),
       metrics_(metrics),
       poller_(std::move(poller)),
@@ -188,7 +188,7 @@ TcpManager::TcpManager(const HostInfo& self, EngineMetrics& metrics,
   static_assert(sizeof(Hello) == kHelloSize);
 }
 
-TcpManager::~TcpManager() {
+TcpManager2::~TcpManager2() {
   Stop();
   if (poll_thread_.joinable()) poll_thread_.join();
   inits_.clear();
@@ -196,7 +196,7 @@ TcpManager::~TcpManager() {
   ::close(event_fd_.value());
 }
 
-void TcpManager::Start(OnInboundChannelFn on_inbound_channel) {
+void TcpManager2::Start(OnInboundChannelFn on_inbound_channel) {
   static_assert(assumptions::kChannelManagerCallbacksMayRunOnAnyThread);
   DCHECK(on_inbound_channel != nullptr);
   DCHECK(on_inbound_channel_ == nullptr) << "Start() called twice";
@@ -204,7 +204,7 @@ void TcpManager::Start(OnInboundChannelFn on_inbound_channel) {
   poll_thread_ = util::Jthread([this] { runLoop(); });
 }
 
-void TcpManager::Stop() {
+void TcpManager2::Stop() {
   {
     absl::MutexLock lock(mu_);
     sealed_ = true;
@@ -214,7 +214,7 @@ void TcpManager::Stop() {
   wake();
 }
 
-void TcpManager::Connect(const ConnectionSpec& spec, OnConnectDoneFn on_done) {
+void TcpManager2::Connect(const ConnectionSpec& spec, OnConnectDoneFn on_done) {
   DCHECK(on_inbound_channel_ != nullptr) << "Connect() called before Start()";
   bool should_wake = false;
   {
@@ -229,12 +229,12 @@ void TcpManager::Connect(const ConnectionSpec& spec, OnConnectDoneFn on_done) {
   if (should_wake) wake();
 }
 
-void TcpManager::wake() {
+void TcpManager2::wake() {
   uint64_t one = 1;
   (void)::write(event_fd_.value(), &one, sizeof(one));
 }
 
-void TcpManager::drainPending() {
+void TcpManager2::drainPending() {
   std::vector<PendingConnect> batch;
   {
     absl::MutexLock lock(mu_);
@@ -246,7 +246,7 @@ void TcpManager::drainPending() {
   }
 }
 
-void TcpManager::startConnect(PendingConnect req) {
+void TcpManager2::startConnect(PendingConnect req) {
   const ConnectionSpec& spec = req.spec;
   if (ABSL_PREDICT_FALSE(
           !spec.peer.HasNonzeroIpPort() || !spec.remote_ep.HasNonzeroIpPort() ||
@@ -294,7 +294,7 @@ void TcpManager::startConnect(PendingConnect req) {
   }
 }
 
-void TcpManager::beginHandshake(ChannelInit init) {
+void TcpManager2::beginHandshake(ChannelInit init) {
   static_assert(assumptions::kLocalIdentityIsReadOnlyAfterControlPlaneStarts);
   if (ABSL_PREDICT_FALSE(!WriteHello(*init.socket, self_.control_plane_listener,
                                      init.local_rail_id))) {
@@ -312,7 +312,7 @@ void TcpManager::beginHandshake(ChannelInit init) {
   inits_.emplace(fd, std::move(init));
 }
 
-bool TcpManager::handleAccept(const fd_t fd, const uint32_t flag) {
+bool TcpManager2::handleAccept(const fd_t fd, const uint32_t flag) {
   const auto it = listeners_.find(fd);
   if (it == listeners_.end()) return false;
 
@@ -353,7 +353,7 @@ bool TcpManager::handleAccept(const fd_t fd, const uint32_t flag) {
   return true;
 }
 
-bool TcpManager::handleInit(const fd_t fd, const uint32_t flag) {
+bool TcpManager2::handleInit(const fd_t fd, const uint32_t flag) {
   const auto it = inits_.find(fd);
   if (it == inits_.end()) return false;
 
@@ -398,7 +398,7 @@ bool TcpManager::handleInit(const fd_t fd, const uint32_t flag) {
   return true;
 }
 
-void TcpManager::finishInit(ChannelInit init, absl::Status status) {
+void TcpManager2::finishInit(ChannelInit init, absl::Status status) {
   const bool outbound = init.expected.has_value();
   std::optional<PeerRail> remote;
   if (status.ok()) {
@@ -430,12 +430,12 @@ void TcpManager::finishInit(ChannelInit init, absl::Status status) {
   }
 }
 
-void TcpManager::failConnect(OnConnectDoneFn on_done, absl::Status status) {
+void TcpManager2::failConnect(OnConnectDoneFn on_done, absl::Status status) {
   metrics_.tcp_connect_failures.Add(1);
   if (on_done != nullptr) std::move(on_done)(std::move(status));
 }
 
-void TcpManager::expireInits() {
+void TcpManager2::expireInits() {
   const absl::Duration now = util::MonotonicNow();
   for (auto it = inits_.begin(); it != inits_.end();) {
     const auto cur = it++;
@@ -449,7 +449,7 @@ void TcpManager::expireInits() {
   }
 }
 
-void TcpManager::runLoop() {
+void TcpManager2::runLoop() {
   LOG(INFO) << "tcp manager starting with " << listeners_.size()
             << " listeners";
   epoll_event events[kEpollMaxNumEvents];
@@ -482,4 +482,4 @@ void TcpManager::runLoop() {
   LOG(INFO) << "tcp manager stopped";
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal

@@ -29,7 +29,7 @@
 #include "peregrine/src/internal/lib/numa.h"
 #include "peregrine/src/util/thread.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 namespace {
 
 constexpr int kMaxEvents = 64;
@@ -383,4 +383,4 @@ void Worker::closeSession(const ChannelId id) {
   }
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal

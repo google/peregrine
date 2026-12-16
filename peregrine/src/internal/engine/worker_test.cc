@@ -41,7 +41,7 @@
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal::testing {
 namespace {
 
 // Non-blocking stream `Channel` backed by a real kernel `socketpair` fd.
@@ -493,4 +493,4 @@ TEST(WorkerTest, CloseChannelClosesOnlyTargetAndInvokesCallbackOnce) {
 }
 
 }  // namespace
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal::testing

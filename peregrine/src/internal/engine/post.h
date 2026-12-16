@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Fixed chunk size used to slice requests into work items.
 inline constexpr size_t kChunkSize = 2 * 1024 * 1024;
@@ -14,6 +14,6 @@ constexpr uint64_t ChunkCount(uint64_t total_len) {
   return (total_len - 1) / kChunkSize + 1;
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_POST_H_

@@ -17,7 +17,7 @@
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/util/macro.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Per-chunk receive state for incoming payload transfers.
 enum class ChunkState : uint8_t {
@@ -170,6 +170,6 @@ class ActivePost final {
   OnDone on_done_ ABSL_GUARDED_BY(mu_);
 };
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_ACTIVE_POST_H_

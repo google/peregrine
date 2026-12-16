@@ -27,7 +27,7 @@
 #include "peregrine/src/internal/socket/socket_tcp.h"
 #include "peregrine/src/internal/socket/tcp_manager.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal::testing {
 namespace {
 
 using ::absl_testing::StatusIs;
@@ -396,4 +396,4 @@ TEST(ChannelManagerTest, AcceptBurstExceedingBatchCompletesAllChannels) {
 }
 
 }  // namespace
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal::testing

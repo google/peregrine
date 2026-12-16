@@ -39,7 +39,7 @@
 #include "peregrine/src/internal/trace/trace_event.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal::testing {
 namespace {
 
 using ::testing::ElementsAre;
@@ -1129,4 +1129,4 @@ TEST_F(TransferManagerTest, ConsecutiveSmallWritesRotateAcrossWorkers) {
 }
 
 }  // namespace
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal::testing

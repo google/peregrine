@@ -18,7 +18,7 @@
 #include "peregrine/src/internal/chunk/header.h"
 #include "peregrine/src/internal/engine/post.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 namespace {
 
 bool IsValidBufferRange(const Byte* const buf, const uint64_t len) {
@@ -254,4 +254,4 @@ std::optional<uint32_t> ActivePost::chunkIndex(const DataHeader& chunk) const {
   return req->chunk_base + idx;
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal

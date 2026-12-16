@@ -19,7 +19,7 @@
 #include "peregrine/src/util/macro.h"
 #include "peregrine/src/util/thread.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Drives non-blocking I/O over assigned channel sessions for one local rail on
 // a dedicated epoll thread.
@@ -148,6 +148,6 @@ class Worker final {
   util::Jthread thread_;
 };
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_WORKER_H_

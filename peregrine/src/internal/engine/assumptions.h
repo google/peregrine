@@ -1,7 +1,7 @@
 #ifndef PEREGRINE_SRC_INTERNAL_ENGINE_ASSUMPTIONS_H_
 #define PEREGRINE_SRC_INTERNAL_ENGINE_ASSUMPTIONS_H_
 
-namespace peregrine::internal::engine2::assumptions {
+namespace peregrine::assumptions {
 
 // Assumptions about peer host info lookup.
 // ---------------------------------------------------------------------------
@@ -77,6 +77,6 @@ inline constexpr bool kDuplicateChannelsAllowedOnSimultaneousConnect = true;
 // `FailureHeader` padding so same-peer handle collisions stay unambiguous.
 inline constexpr bool kFailureHeaderIsResponderToInitiatorOnly = true;
 
-}  // namespace peregrine::internal::engine2::assumptions
+}  // namespace peregrine::assumptions
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_ASSUMPTIONS_H_

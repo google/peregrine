@@ -11,7 +11,7 @@
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Sentinel rail ID used when `HostInfo::tcp_nics` has no topology/rail mapping.
 inline constexpr int32_t kNoRail = -1;
@@ -49,6 +49,6 @@ std::vector<ConnectionSpec> PlanConnections(
     const Config& config, const HostInfo& self, const HostInfo& peer,
     absl::Span<const ConnectionSpec> existing = {});
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_CONNECTION_PLANNER_H_

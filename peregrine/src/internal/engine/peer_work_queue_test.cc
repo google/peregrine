@@ -21,7 +21,7 @@
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal::testing {
 namespace {
 
 std::shared_ptr<ActivePost> MakePost(Handle handle,
@@ -171,4 +171,4 @@ TEST(PeerWorkQueueTest, ControlOnlyPostYieldsSingleClaim) {
 }
 
 }  // namespace
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal::testing
