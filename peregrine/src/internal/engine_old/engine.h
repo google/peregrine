@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
-#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -48,7 +47,7 @@ namespace peregrine::internal {
 // CPU/memory/PCIe/NIC locality and network multipaths are key in this class
 // to improve the transport performance.
 // It is thread-safe.
-class Engine final {
+class EngineOld final {
   static_assert(assumptions::kTransportImplementationHasItsOwnThreads);
   static_assert(coding_style::kClassPrivateFunctionNamesStartWithLowercase);
   static_assert(coding_style::kClassLastPrivateBlockHasAllNonStaticDataMembers);
@@ -66,17 +65,17 @@ class Engine final {
   };
 
   // Creates an engine.
-  static std::unique_ptr<Engine> Create(
+  static std::unique_ptr<EngineOld> Create(
       const Config& config, HostInfo& self, Control& control,
       RecvPostCallback recv_post_callback = nullptr,
       ResolveAddrCallback resolve_addr_callback = nullptr);
 
   // Disallows copy and move.
-  DISALLOW_COPY(Engine);
-  DISALLOW_MOVE(Engine);
+  DISALLOW_COPY(EngineOld);
+  DISALLOW_MOVE(EngineOld);
 
   // Destructor.
-  ~Engine();
+  ~EngineOld();
 
   // Returns the engine helper.
   EngineHelper* absl_nonnull Helper() const { return helper_.get(); }
@@ -102,10 +101,10 @@ class Engine final {
 
  private:
   // Constructor.
-  Engine(const Config& config, const HostInfo& self,
-         std::unique_ptr<EngineHelper> helper,
-         RecvPostCallback recv_post_callback,
-         ResolveAddrCallback resolve_addr_callback);
+  EngineOld(const Config& config, const HostInfo& self,
+            std::unique_ptr<EngineHelper> helper,
+            RecvPostCallback recv_post_callback,
+            ResolveAddrCallback resolve_addr_callback);
 
   // Generates a unique handle.
   Handle genHandle() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
@@ -136,12 +135,12 @@ class Engine final {
   void mainLoop() ABSL_LOCKS_EXCLUDED(mu_);
 
  private:
-  using Workers = std::vector<std::unique_ptr<Worker>>;
+  using Workers = std::vector<std::unique_ptr<WorkerOld>>;
 
   // Creates a worker, using positive/negative id for send/recv respectively.
-  std::unique_ptr<Worker> createWorker(int id, std::unique_ptr<Channel> ch) {
-    return std::make_unique<Worker>(id, self_, outgoing_, incoming_, metrics_,
-                                    tracer_, std::move(ch));
+  std::unique_ptr<WorkerOld> createWorker(int id, std::unique_ptr<Channel> ch) {
+    return std::make_unique<WorkerOld>(id, self_, outgoing_, incoming_,
+                                       metrics_, tracer_, std::move(ch));
   }
 
   // Creates send workers for a `peer`.

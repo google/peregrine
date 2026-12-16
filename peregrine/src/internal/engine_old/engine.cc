@@ -53,7 +53,7 @@ absl::Status NotFoundError(const Handle h) {
 }
 }  // namespace
 
-std::unique_ptr<Engine> Engine::Create(
+std::unique_ptr<EngineOld> EngineOld::Create(
     const Config& config, HostInfo& self, Control& control,
     RecvPostCallback recv_post_callback,
     ResolveAddrCallback resolve_addr_callback) {
@@ -69,15 +69,15 @@ std::unique_ptr<Engine> Engine::Create(
     return nullptr;
   }
   DCHECK(self.IsDataPlaneValid());
-  return absl::WrapUnique(new Engine(config, self, std::move(helper),
-                                     std::move(recv_post_callback),
-                                     std::move(resolve_addr_callback)));
+  return absl::WrapUnique(new EngineOld(config, self, std::move(helper),
+                                        std::move(recv_post_callback),
+                                        std::move(resolve_addr_callback)));
 }
 
-Engine::Engine(const Config& config, const HostInfo& self,
-               std::unique_ptr<EngineHelper> helper,
-               RecvPostCallback recv_post_callback,
-               ResolveAddrCallback resolve_addr_callback)
+EngineOld::EngineOld(const Config& config, const HostInfo& self,
+                     std::unique_ptr<EngineHelper> helper,
+                     RecvPostCallback recv_post_callback,
+                     ResolveAddrCallback resolve_addr_callback)
     : config_(config),
       self_(self),
       stop_(false),
@@ -100,7 +100,7 @@ Engine::Engine(const Config& config, const HostInfo& self,
   LOG(INFO) << "created @ " << self_;
 }
 
-Engine::~Engine() {
+EngineOld::~EngineOld() {
   {
     absl::MutexLock _(mu_);
     stop_ = true;
@@ -109,9 +109,9 @@ Engine::~Engine() {
   LOG(INFO) << "engine destroyed @ " << self_;
 }
 
-void Engine::createSendWorkers(const Endpoint& peer,
-                               const TraceContext& trace_ctx,
-                               const Handle handle) {
+void EngineOld::createSendWorkers(const Endpoint& peer,
+                                  const TraceContext& trace_ctx,
+                                  const Handle handle) {
   // TODO(yongx): helper_->Connect(), called at start time, is blocking.
   Workers& workers = send_workers_[peer];
   for (std::unique_ptr<Channel>& ch :
@@ -121,7 +121,7 @@ void Engine::createSendWorkers(const Endpoint& peer,
   }
 }
 
-void Engine::createRecvWorkers() {
+void EngineOld::createRecvWorkers() {
   auto channels = helper_->GetAcceptedChannels();
   if (channels.empty()) {
     return;
@@ -134,7 +134,7 @@ void Engine::createRecvWorkers() {
   }
 }
 
-void Engine::tcpmgrLoop() {
+void EngineOld::tcpmgrLoop() {
   while (true) {
     {
       absl::MutexLock _(mu_);
@@ -144,14 +144,14 @@ void Engine::tcpmgrLoop() {
   }
 }
 
-bool Engine::hasWork() const { return !posts_.empty() || stop_; }
+bool EngineOld::hasWork() const { return !posts_.empty() || stop_; }
 
-void Engine::mainLoop() {
+void EngineOld::mainLoop() {
   while (true) {
     PostEntry post;
     {  // step 1: get a post entry.
       absl::MutexLock _(mu_);
-      mu_.Await(absl::Condition(this, &Engine::hasWork));
+      mu_.Await(absl::Condition(this, &EngineOld::hasWork));
       if (posts_.empty()) {
         DCHECK(stop_);  // destructor called
         return;
@@ -170,13 +170,13 @@ void Engine::mainLoop() {
   }
 }
 
-bool Engine::Item::IsValid() const {
+bool EngineOld::Item::IsValid() const {
   return !requests.empty() &&
          std::all_of(requests.begin(), requests.end(),
                      [](const Request& r) { return r.IsValid(); });
 }
 
-absl::StatusOr<Handle> Engine::Enqueue(const Endpoint& peer, Item item) {
+absl::StatusOr<Handle> EngineOld::Enqueue(const Endpoint& peer, Item item) {
   DCHECK(peer.HasNonzeroIpPort());
   DCHECK(item.IsValid());
 
@@ -202,7 +202,7 @@ absl::StatusOr<Handle> Engine::Enqueue(const Endpoint& peer, Item item) {
   return handle;
 }
 
-absl::StatusOr<Status> Engine::QueryUpdate(const Handle handle) {
+absl::StatusOr<Status> EngineOld::QueryUpdate(const Handle handle) {
   for (auto* tracker : {&outgoing_, &incoming_}) {
     if (const Status s = tracker->Check(handle); IsInProgress(s)) {
       return s;
@@ -214,7 +214,7 @@ absl::StatusOr<Status> Engine::QueryUpdate(const Handle handle) {
   return NotFoundError(handle);
 }
 
-void Engine::process(PostEntry& post) {
+void EngineOld::process(PostEntry& post) {
   DCHECK(!post.reqs.empty());
   const bool is_write = post.reqs[0].op == Op::kWrite;
   auto& op_metrics = is_write ? metrics_.write : metrics_.read;
@@ -289,10 +289,10 @@ void Engine::process(PostEntry& post) {
   }
 }
 
-void Engine::processWrite(Workers& workers, size_t& next_worker,
-                          const Handle handle, const Byte* const laddr,
-                          const RequestInfo& req_info,
-                          const TraceContext& trace_ctx) {
+void EngineOld::processWrite(Workers& workers, size_t& next_worker,
+                             const Handle handle, const Byte* const laddr,
+                             const RequestInfo& req_info,
+                             const TraceContext& trace_ctx) {
   DCHECK(!workers.empty());
   DCHECK(req_info.IsValid());
   const size_t len = req_info.total_len;
@@ -327,7 +327,7 @@ void Engine::processWrite(Workers& workers, size_t& next_worker,
   DCHECK_EQ(offset, len);
 }
 
-uint32_t Engine::numChunks(const size_t num_workers, const size_t len) {
+uint32_t EngineOld::numChunks(const size_t num_workers, const size_t len) {
   DCHECK_GE(num_workers, 1);
   DCHECK_GE(len, 1);
   // Split a request across workers only while each chunk stays at least
@@ -336,8 +336,8 @@ uint32_t Engine::numChunks(const size_t num_workers, const size_t len) {
   return static_cast<uint32_t>(std::min(num_workers, num_chunks));
 }
 
-void Engine::processRecvRead(const Endpoint& peer, const Handle handle,
-                             absl::Span<const RequestInfo> reqs) {
+void EngineOld::processRecvRead(const Endpoint& peer, const Handle handle,
+                                absl::Span<const RequestInfo> reqs) {
   if (!outgoing_.Add(
           handle, util::MonoNowUs(),
           [this, peer, handle](Status) {

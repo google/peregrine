@@ -87,11 +87,11 @@ std::unique_ptr<TransportImpl> TransportImpl::Create(
           control->InvalidatePeerHostInfo(peer);
         });
   } else {
-    t->engine_ = Engine::Create(t->config_, t->self_, *t->control_,
-                                std::move(recv_post_callback),
-                                std::move(resolve_addr_callback));
+    t->engine_old_ = EngineOld::Create(t->config_, t->self_, *t->control_,
+                                       std::move(recv_post_callback),
+                                       std::move(resolve_addr_callback));
   }
-  if ABSL_PREDICT_FALSE (t->engine_ == nullptr && t->engine2_ == nullptr) {
+  if ABSL_PREDICT_FALSE (t->engine_old_ == nullptr && t->engine2_ == nullptr) {
     LOG(ERROR) << "failed to create data plane for " << t->self_;
     return nullptr;
   }
@@ -111,7 +111,7 @@ absl::StatusOr<Handle> TransportImpl::Post(
   const uint64_t start_mono_us = util::MonoNowUs();
   const TraceContext trace_ctx =
       engine2_ ? engine2_->Tracer().MaybeStartTrace()
-               : engine_->Helper()->Tracer().MaybeStartTrace();
+               : engine_old_->Helper()->Tracer().MaybeStartTrace();
   const Endpoint endpoint = Endpoint::Create(peer);
   if ABSL_PREDICT_FALSE (!endpoint.HasNonzeroIpPort()) {
     return absl::InvalidArgumentError(
@@ -141,15 +141,15 @@ absl::StatusOr<Handle> TransportImpl::Post(
     return engine2_->Enqueue(endpoint, {requests, std::move(on_complete),
                                         metadata, start_mono_us, trace_ctx});
   }
-  return engine_->Enqueue(endpoint, {requests, std::move(on_complete), metadata,
-                                     start_mono_us, trace_ctx});
+  return engine_old_->Enqueue(endpoint, {requests, std::move(on_complete),
+                                         metadata, start_mono_us, trace_ctx});
 }
 
 TransportMetrics TransportImpl::GetTransportMetrics() const {
   static_assert(assumptions::kRulesToFollowWhenAddingNewMetrics);
   TransportMetrics m;
   control_->GetMetrics(m);
-  engine2_ ? engine2_->GetMetrics(m) : engine_->GetMetrics(m);
+  engine2_ ? engine2_->GetMetrics(m) : engine_old_->GetMetrics(m);
   return m;
 }
 

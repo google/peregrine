@@ -135,7 +135,7 @@ class WorkerTest : public ::testing::TestWithParam<Param> {
     TraceRecorder tracer;
     RequestTracker outgoing;
     RequestTracker incoming;
-    Worker worker;
+    WorkerOld worker;
     explicit Host(int id, const HostInfo& self,
                   std::unique_ptr<Channel> channel,
                   ResolveAddrCallback resolve_addr_callback = nullptr)

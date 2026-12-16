@@ -23,13 +23,13 @@
 
 namespace peregrine::internal {
 
-void Worker::log(std::string_view msg) const {
+void WorkerOld::log(std::string_view msg) const {
   VLOG(1) << "worker #" << id_ << " " << msg << " @ " << self_;
 }
 
-Worker::Worker(int id, const HostInfo& self, RequestTracker& outgoing,
-               RequestTracker& incoming, EngineMetrics& metrics,
-               TraceRecorder& tracer, std::unique_ptr<Channel> channel)
+WorkerOld::WorkerOld(int id, const HostInfo& self, RequestTracker& outgoing,
+                     RequestTracker& incoming, EngineMetrics& metrics,
+                     TraceRecorder& tracer, std::unique_ptr<Channel> channel)
     : id_(id),
       self_(self),
       stop_(false),
@@ -46,7 +46,7 @@ Worker::Worker(int id, const HostInfo& self, RequestTracker& outgoing,
   log("created");
 }
 
-Worker::~Worker() {
+WorkerOld::~WorkerOld() {
   {
     absl::MutexLock _(mu_);
     stop_ = true;
@@ -56,8 +56,8 @@ Worker::~Worker() {
   log("destroyed");
 }
 
-void Worker::EnqueueInfo(const PostInfoHeader& info,
-                         absl::Span<const RequestInfo> reqs) {
+void WorkerOld::EnqueueInfo(const PostInfoHeader& info,
+                            absl::Span<const RequestInfo> reqs) {
   DCHECK(info.IsValid());
   DCHECK(!reqs.empty());
   if (channel_->Type().IsOneSidedChannel()) return;
@@ -67,8 +67,8 @@ void Worker::EnqueueInfo(const PostInfoHeader& info,
       InfoEntry{info, std::vector<RequestInfo>(reqs.begin(), reqs.end())});
 }
 
-void Worker::EnqueueChunk(const Byte* const chunk_src_addr,
-                          const DataHeader& chunk) {
+void WorkerOld::EnqueueChunk(const Byte* const chunk_src_addr,
+                             const DataHeader& chunk) {
   DCHECK_NE(chunk_src_addr, nullptr);
   DCHECK(chunk.IsData());
 
@@ -78,11 +78,11 @@ void Worker::EnqueueChunk(const Byte* const chunk_src_addr,
   chunks_.push_back(ChunkEntry{chunk_src_addr, chunk});
 }
 
-bool Worker::hasSendWork() const {
+bool WorkerOld::hasSendWork() const {
   return !infos_.empty() || !chunks_.empty() || stop_;
 }
 
-void Worker::SendLoop() {
+void WorkerOld::SendLoop() {
   log("send loop started");
   while (true) {
     bool is_info = false;
@@ -90,7 +90,7 @@ void Worker::SendLoop() {
     ChunkEntry chunk_entry;
     {
       absl::MutexLock _(mu_);
-      mu_.Await(absl::Condition(this, &Worker::hasSendWork));
+      mu_.Await(absl::Condition(this, &WorkerOld::hasSendWork));
       if (!infos_.empty()) {
         is_info = true;
         info_entry = std::move(infos_.front());
@@ -141,7 +141,7 @@ void Worker::SendLoop() {
   }
 }
 
-void Worker::RecvLoop() {
+void WorkerOld::RecvLoop() {
   log("recv loop started");
   if (channel_->Type().IsOneSidedChannel()) {
     // One-sided channels like RDMA do not run software code on recv side.

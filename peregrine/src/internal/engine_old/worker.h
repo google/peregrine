@@ -24,19 +24,19 @@ namespace peregrine::internal {
 // This class implements a worker that sends and/or receives chunks over a
 // set of channels.
 // It is thread-compatible but not thread-safe.
-class Worker {
+class WorkerOld {
  public:
   // Constructor.
-  Worker(int id, const HostInfo& self, RequestTracker& outgoing,
-         RequestTracker& incoming, EngineMetrics& metrics,
-         TraceRecorder& tracer, std::unique_ptr<Channel> channel);
+  WorkerOld(int id, const HostInfo& self, RequestTracker& outgoing,
+            RequestTracker& incoming, EngineMetrics& metrics,
+            TraceRecorder& tracer, std::unique_ptr<Channel> channel);
 
   // Disallows copy and assign.
-  DISALLOW_COPY(Worker);
-  DISALLOW_MOVE(Worker);
+  DISALLOW_COPY(WorkerOld);
+  DISALLOW_MOVE(WorkerOld);
 
   // Destructor.
-  ~Worker();
+  ~WorkerOld();
 
   // Enqueues post info to be sent later.
   void EnqueueInfo(const PostInfoHeader& info,
