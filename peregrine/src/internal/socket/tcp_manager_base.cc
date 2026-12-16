@@ -91,7 +91,7 @@ bool TcpManagerBase::Connectors::Add(const fd_t fd, Connector connector,
   {
     absl::MutexLock _(mu_);
     if ABSL_PREDICT_TRUE (!sealed_ && !fd2cs_.contains(fd) && on_add(fd)) {
-      LOG(INFO) << "added connector " << *connector.socket;
+      VLOG(1) << "added connector " << *connector.socket;
       fd2cs_.emplace(fd, std::move(connector));
       return true;
     }
@@ -158,7 +158,7 @@ bool TcpManagerBase::Produced::Add(std::unique_ptr<TcpSocket> socket) {
   {
     absl::MutexLock _(mu_);
     if ABSL_PREDICT_TRUE (!sealed_) {
-      LOG(INFO) << "added socket " << *socket;
+      VLOG(1) << "added socket " << *socket;
       sockets_.emplace_back(std::move(socket));
       return true;
     }

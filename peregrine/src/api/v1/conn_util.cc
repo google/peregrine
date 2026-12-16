@@ -257,7 +257,7 @@ absl::StatusOr<int> ConnectToPeer(std::string_view peer,
         last_status.ok() ? std::strerror(last_errno) : last_status.message()));
   }
 
-  LOG(INFO) << absl::StrCat("connected tcp socket ", sock_fd, ": ",
+  VLOG(1) << absl::StrCat("connected tcp socket ", sock_fd, ": ",
                             GetAddrPortPair(sock_fd));
   return sock_fd;
 }

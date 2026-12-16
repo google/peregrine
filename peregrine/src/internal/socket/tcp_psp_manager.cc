@@ -102,7 +102,7 @@ std::unique_ptr<TcpSocket> PspTcpManager::ConnectPsp(
   if (!CheckPspToken(fd, self_token.value())) return nullptr;
 
   DCHECK(socket->IsConnected());
-  LOG(INFO) << "made psp " << *socket;
+  VLOG(1) << "made psp " << *socket;
   return socket;
 }
 

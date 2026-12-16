@@ -24,7 +24,7 @@
 namespace peregrine::internal {
 
 void Worker::log(std::string_view msg) const {
-  LOG(INFO) << "worker #" << id_ << " " << msg << " @ " << self_;
+  VLOG(1) << "worker #" << id_ << " " << msg << " @ " << self_;
 }
 
 Worker::Worker(int id, const HostInfo& self, RequestTracker& outgoing,
@@ -130,7 +130,7 @@ void Worker::SendLoop() {
       if (channel_->Type().IsMessageChannel()) {
         absl::MutexLock _(mu_);
         if (!stop_) continue;
-        LOG(INFO) << "send loop stopped";
+        VLOG(1) << "send loop stopped";
         return;
       }
       // TODO(yongx): Handle errors.
@@ -165,7 +165,7 @@ void Worker::RecvLoop() {
       if (channel_->Type().IsMessageChannel()) {
         absl::MutexLock _(mu_);
         if (!stop_) continue;
-        LOG(INFO) << "recv loop stopped";
+        VLOG(1) << "recv loop stopped";
         return;
       }
       // TODO(yongx): Handle errors.

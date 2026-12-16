@@ -126,7 +126,7 @@ bool TcpChannelSession::DriveRx(bool& has_more, const bool peer_closed) {
     if (remaining > 0) {
       if (peer_closed) {
         if (n == 0) {
-          LOG(INFO) << "worker #" << worker_id_ << " peer closed " << *channel_;
+          VLOG(1) << "worker #" << worker_id_ << " peer closed " << *channel_;
           return false;
         }
         // `TcpSocket::Recv`/`Discard` returns `n > 0` when EOF follows partial

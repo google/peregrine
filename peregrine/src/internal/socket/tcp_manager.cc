@@ -148,7 +148,7 @@ std::unique_ptr<TcpSocket> TcpManager::connectSync(
       DCHECK_GE(timeout_ms, 1);
       DCHECK(socket->IsNonBlocking());
       DCHECK(!socket->IsConnected());
-      LOG(INFO) << "connecting " << *socket;
+      VLOG(1) << "connecting " << *socket;
       const fd_t fd = socket->fd();
       struct pollfd pfd = {.fd = fd.value(), .events = POLLOUT};
       if (const int n = poll(&pfd, 1, timeout_ms); n < 0) {
@@ -168,7 +168,7 @@ std::unique_ptr<TcpSocket> TcpManager::connectSync(
 
   DCHECK(socket->IsConnected());
   if (socket->SetBlocking(/*blocking=*/true) < 0) return nullptr;
-  LOG(INFO) << "made " << *socket;
+  VLOG(1) << "made " << *socket;
   return socket;
 }
 
@@ -212,7 +212,7 @@ int TcpManager::Connect(const Endpoint& self, const Endpoint& peer,
 
 int TcpManager::addConnected(std::unique_ptr<TcpSocket> socket) {
   DCHECK(socket->IsConnected());
-  LOG(INFO) << "made " << *socket;
+  VLOG(1) << "made " << *socket;
   return outgoing_.Add(std::move(socket)) ? kConnectSuccess : kConnectError;
 }
 
@@ -232,7 +232,7 @@ int TcpManager::connectNonBlocking(std::unique_ptr<TcpSocket> socket,
       return addConnected(std::move(socket));
     case kConnectInProgress: {
       DCHECK(!socket->IsConnected());
-      LOG(INFO) << "connecting " << *socket;
+      VLOG(1) << "connecting " << *socket;
       // Registers under the connectors_ lock, so that Close() cannot close
       // (and the OS reuse) `fd` before registration, and the poller thread
       // cannot see an event for `fd` before it is added.
@@ -291,7 +291,7 @@ bool TcpManager::handleAllIncoming(const fd_t fd, const uint32_t flag,
       auto socket = TcpSocket::Create(new_fd, family, gen_blocking);
       DCHECK(socket->MatchesBlocking());
       DCHECK(socket->IsConnected());
-      LOG(INFO) << "made " << *socket;
+      VLOG(1) << "made " << *socket;
       if (!incoming_.Add(std::move(socket))) break;
     }
   }

@@ -37,7 +37,7 @@ int RegisterEvent(const fd_t epoll_fd, const fd_t fd, epoll_event& ev) {
     LOG(ERROR) << ErrMsg("epoll_ctl", err);
     return -1;
   }
-  LOG(INFO) << OkMsg("registered", fd);
+  VLOG(1) << OkMsg("registered", fd);
   return 0;
 }
 }  // namespace
@@ -83,7 +83,7 @@ int Poller::Unregister(const fd_t fd) {
     LOG(ERROR) << ErrMsg("epoll_ctl", err);
     return -1;
   }
-  LOG(INFO) << OkMsg("unregistered", fd);
+  VLOG(1) << OkMsg("unregistered", fd);
   return 0;
 }
 

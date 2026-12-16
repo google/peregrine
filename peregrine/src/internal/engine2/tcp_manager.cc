@@ -279,7 +279,7 @@ void TcpManager::startConnect(PendingConnect req) {
                    absl::InternalError("failed to register connector"));
         return;
       }
-      LOG(INFO) << "connecting " << *init.socket;
+      VLOG(1) << "connecting " << *init.socket;
       inits_.emplace(fd, std::move(init));
       return;
     }
@@ -338,7 +338,7 @@ bool TcpManager::handleAccept(const fd_t fd, const uint32_t flag) {
     }
     auto socket = TcpSocket::Create(fd_t(ret), family, /*blocking=*/false);
     if (ABSL_PREDICT_FALSE(socket == nullptr)) continue;
-    LOG(INFO) << "accepted " << *socket;
+    VLOG(1) << "accepted " << *socket;
     beginHandshake(ChannelInit{
         .socket = std::move(socket),
         .local_rail_id = rail_id,

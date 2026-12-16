@@ -45,7 +45,7 @@ std::unique_ptr<TcpSocket> TcpSocket::Create(int family, bool blocking) {
                          skt->setKeepAlive() < 0) {
     return nullptr;
   }
-  LOG(INFO) << okMsg("created", fd);
+  VLOG(1) << okMsg("created", fd);
   return skt;
 }
 
@@ -64,7 +64,7 @@ TcpSocket::~TcpSocket() {
   DCHECK(invariant());
   if (connected_) Shutdown();
   DCHECK(!connected_);
-  LOG(INFO) << okMsg("closing");
+  VLOG(1) << okMsg("closing");
   DCHECK(invariant());
   ::close(fd_.value());
   fd_ = fd_t(-1);
@@ -72,7 +72,7 @@ TcpSocket::~TcpSocket() {
 
 void TcpSocket::Shutdown() {
   DCHECK(invariant());
-  LOG(INFO) << okMsg("shutdown");
+  VLOG(1) << okMsg("shutdown");
   ::shutdown(fd_.value(), SHUT_RDWR);
   connected_ = false;
   DCHECK(invariant());
@@ -163,7 +163,7 @@ int TcpSocket::Bind(const Endpoint& local) const {
     LOG(WARNING) << errMsg("bind", err);
     return -1;
   } else {
-    LOG(INFO) << okMsg("bound");
+    VLOG(1) << okMsg("bound");
     return 0;
   }
 }
@@ -217,7 +217,7 @@ int TcpSocket::Accept(bool gen_blocking) const {
     } else {
       const fd_t new_fd(ret);
       DCHECK(MatchesBlockingMode(new_fd, gen_blocking));
-      LOG(INFO) << okMsg("accepted", new_fd);
+      VLOG(1) << okMsg("accepted", new_fd);
       return ret;
     }
   }
@@ -235,7 +235,7 @@ int TcpSocket::Connect(const Endpoint& peer) {
     LOG(WARNING) << errMsg("connect", err);
     return kConnectError;
   } else {
-    LOG(INFO) << okMsg("connected");
+    VLOG(1) << okMsg("connected");
     connected_ = true;
     return kConnectSuccess;
   }
@@ -293,7 +293,7 @@ ssize_t TcpSocket::Recv(IoVecCursor& iovs) const {
       rcvd += bytes;
       if (iovs.Advance(bytes)) break;
     } else if (bytes == 0) {  // peer closed connection
-      LOG(INFO) << ioMsg("recvmsg eof", 0);
+      VLOG(1) << ioMsg("recvmsg eof", 0);
       return rcvd;
     } else {
       const Errno err(errno);
@@ -326,7 +326,7 @@ ssize_t TcpSocket::Discard(const size_t len) const {
       discarded += bytes;
       remaining -= static_cast<size_t>(bytes);
     } else if (bytes == 0) {  // peer closed connection
-      LOG(INFO) << ioMsg("recv discard eof", 0);
+      VLOG(1) << ioMsg("recv discard eof", 0);
       return discarded;
     } else {
       const Errno err(errno);

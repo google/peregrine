@@ -35,7 +35,7 @@ std::unique_ptr<UdpSocket> UdpSocket::Create(int family, bool blocking) {
   if ABSL_PREDICT_FALSE (fd.value() < 0) {
     return nullptr;
   } else {
-    LOG(INFO) << okMsg("created", fd);
+    VLOG(1) << okMsg("created", fd);
     return absl::WrapUnique(new UdpSocket(fd, family, blocking));
   }
 }
@@ -44,7 +44,7 @@ UdpSocket::~UdpSocket() {
   DCHECK(invariant());
   if (connected_) Shutdown();
   DCHECK(!connected_);
-  LOG(INFO) << okMsg("closing");
+  VLOG(1) << okMsg("closing");
   DCHECK(invariant());
   ::close(fd_.value());
   fd_ = fd_t(-1);
@@ -52,7 +52,7 @@ UdpSocket::~UdpSocket() {
 
 void UdpSocket::Shutdown() {
   DCHECK(invariant());
-  LOG(INFO) << okMsg("shutdown");
+  VLOG(1) << okMsg("shutdown");
   ::shutdown(fd_.value(), SHUT_RDWR);
   connected_ = false;
   DCHECK(invariant());
@@ -65,7 +65,7 @@ int UdpSocket::Bind(const Endpoint& local) const {
     LOG(WARNING) << errMsg("bind", err);
     return -1;
   } else {
-    LOG(INFO) << okMsg("bound");
+    VLOG(1) << okMsg("bound");
     return 0;
   }
 }
@@ -77,7 +77,7 @@ int UdpSocket::Connect(const Endpoint& peer) {
     LOG(WARNING) << errMsg("connect", err);
     return -1;
   } else {
-    LOG(INFO) << okMsg("connected");
+    VLOG(1) << okMsg("connected");
     connected_ = true;
     return 0;
   }
@@ -138,7 +138,7 @@ ssize_t UdpSocket::Recv(IoVecCursor& iovs) const {
       return -1;
     } else {
       DCHECK_EQ(bytes, 0);
-      LOG(INFO) << ioMsg("recvmsg no payload", 0);
+      VLOG(1) << ioMsg("recvmsg no payload", 0);
       return 0;
     }
   }
