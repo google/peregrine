@@ -22,7 +22,7 @@
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/control/control.h"
-#include "peregrine/src/internal/engine2/engine.h"
+#include "peregrine/src/internal/engine/engine.h"
 #include "peregrine/src/internal/engine_old/engine.h"
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
