@@ -152,8 +152,6 @@ cc_binary(
     ],
 )
 
-# Not run automatically: breaks live connections and is expected to fail until
-# the transport fails transfers on a disconnect.
 cc_test(
     name = "fault_injection_test",
     size = "medium",
