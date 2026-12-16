@@ -3,7 +3,7 @@
 
 module(
     name = "peregrine",
-    version = "0.1.31",
+    version = "0.1.32",
 )
 
 # Keep modules in each section sorted alphabetically.
@@ -11,7 +11,7 @@ module(
 # Bazel
 bazel_dep(name = "bazel_features", version = "1.58.0")
 bazel_dep(name = "platforms", version = "1.1.0")
-bazel_dep(name = "rules_cc", version = "0.2.30")
+bazel_dep(name = "rules_cc", version = "0.2.31")
 bazel_dep(name = "rules_proto", version = "7.1.0")
 bazel_dep(name = "rules_python", version = "2.5.2")
 bazel_dep(name = "rules_shell", version = "0.10.0")
