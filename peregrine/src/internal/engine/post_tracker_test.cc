@@ -27,7 +27,7 @@
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/clock.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal::testing {
 namespace {
 
 using ::absl_testing::IsOk;
@@ -898,4 +898,4 @@ TEST_F(PostTrackerTest, FlatStorageMultiWordTxBitsetAndMultiReqRxOffsets) {
 }
 
 }  // namespace
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal::testing

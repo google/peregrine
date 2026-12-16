@@ -22,7 +22,7 @@
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/macro.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Tracks active posts for an engine, partitioned by transfer role (initiator
 // vs. responder):
@@ -166,6 +166,6 @@ class PostTracker final {
       ABSL_GUARDED_BY(responder_mu_);
 };
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_POST_TRACKER_H_

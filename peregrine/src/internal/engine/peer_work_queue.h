@@ -14,7 +14,7 @@
 #include "peregrine/src/internal/engine/active_post.h"
 #include "peregrine/src/util/macro.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // One chunk of one request (or a control-only post-info frame), claimed by a
 // worker to send.
@@ -64,6 +64,6 @@ class PeerWorkQueue final {
   std::deque<Entry> queue_ ABSL_GUARDED_BY(mu_);
 };
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_PEER_WORK_QUEUE_H_

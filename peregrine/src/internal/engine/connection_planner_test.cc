@@ -16,7 +16,7 @@
 #include "peregrine/src/internal/lib/numa.h"
 #include "peregrine/src/util/nic.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal::testing {
 namespace {
 
 using ::testing::AnyOf;
@@ -428,4 +428,4 @@ TEST(ConnectionPlannerTest, NumaNodeForRailResolvesKnownAndUnknownRails) {
 }
 
 }  // namespace
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal::testing

@@ -28,12 +28,12 @@
 #include "peregrine/src/util/macro.h"
 #include "peregrine/src/util/thread.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Manages asynchronous TCP listeners and channel establishment.
 //
 // Thread-safety: This class is thread-safe.
-class TcpManager final {
+class TcpManager2 final {
  public:
   // Called with each accepted inbound channel between a local rail and a remote
   // peer rail.
@@ -49,16 +49,16 @@ class TcpManager final {
   // Creates a TCP manager with per-NIC non-blocking listening sockets and
   // populates the local host's data-plane listeners. The host info and metrics
   // must outlive the manager. Returns nullptr on failure.
-  static std::unique_ptr<TcpManager> Create(const Config& config,
-                                            HostInfo& self,
-                                            EngineMetrics& metrics);
+  static std::unique_ptr<TcpManager2> Create(const Config& config,
+                                             HostInfo& self,
+                                             EngineMetrics& metrics);
 
-  DISALLOW_COPY(TcpManager);
-  DISALLOW_MOVE(TcpManager);
+  DISALLOW_COPY(TcpManager2);
+  DISALLOW_MOVE(TcpManager2);
 
   // Stops the manager and closes all listeners and in-flight channel setups
   // without invoking callbacks.
-  ~TcpManager();
+  ~TcpManager2();
 
   // Registers the inbound channel callback and starts the event loop. Must be
   // called at most once, before `Connect()`.
@@ -109,9 +109,9 @@ class TcpManager final {
     size_t received = 0;
   };
 
-  TcpManager(const HostInfo& self, EngineMetrics& metrics,
-             std::unique_ptr<Poller> poller, fd_t event_fd,
-             absl::flat_hash_map<fd_t, Listener> listeners);
+  TcpManager2(const HostInfo& self, EngineMetrics& metrics,
+              std::unique_ptr<Poller> poller, fd_t event_fd,
+              absl::flat_hash_map<fd_t, Listener> listeners);
 
   // Returns true iff `Stop()` has been called.
   bool isStopped() const { return stop_.load(std::memory_order_acquire); }
@@ -171,6 +171,6 @@ class TcpManager final {
   util::Jthread poll_thread_;
 };
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_TCP_MANAGER_H_

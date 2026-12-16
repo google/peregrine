@@ -10,7 +10,7 @@
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/macro.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 // Tracks completion statuses for polled handles.
 //
@@ -53,6 +53,6 @@ class PollTable final {
   absl::flat_hash_map<Handle, Entry> entries_ ABSL_GUARDED_BY(mu_);
 };
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
 
 #endif  // PEREGRINE_SRC_INTERNAL_ENGINE_POLL_TABLE_H_

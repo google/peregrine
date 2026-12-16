@@ -36,7 +36,7 @@
 #include "peregrine/src/util/clock.h"
 #include "peregrine/src/util/util.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 namespace {
 
 Handle::ValueType RandomStartHandle() {
@@ -235,4 +235,4 @@ std::string Engine::ExportChromeTraceJson() const {
                                      self_.control_plane_listener.ToString());
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal

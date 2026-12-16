@@ -1,6 +1,5 @@
 #include "peregrine/src/internal/engine/channel_manager.h"
 
-#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -13,7 +12,7 @@
 #include "peregrine/src/internal/engine/tcp_manager.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 std::unique_ptr<ChannelManager> ChannelManager::Create(const Config& config,
                                                        HostInfo& self,
@@ -22,8 +21,8 @@ std::unique_ptr<ChannelManager> ChannelManager::Create(const Config& config,
     LOG(ERROR) << "invalid config";
     return nullptr;
   }
-  std::unique_ptr<TcpManager> tcp_manager =
-      TcpManager::Create(config, self, metrics);
+  std::unique_ptr<TcpManager2> tcp_manager =
+      TcpManager2::Create(config, self, metrics);
   if (ABSL_PREDICT_FALSE(tcp_manager == nullptr)) {
     LOG(ERROR) << "failed to create tcp manager for " << self;
     return nullptr;
@@ -31,7 +30,7 @@ std::unique_ptr<ChannelManager> ChannelManager::Create(const Config& config,
   return absl::WrapUnique(new ChannelManager(std::move(tcp_manager)));
 }
 
-ChannelManager::ChannelManager(std::unique_ptr<TcpManager> tcp_manager)
+ChannelManager::ChannelManager(std::unique_ptr<TcpManager2> tcp_manager)
     : tcp_manager_(std::move(tcp_manager)) {}
 
 void ChannelManager::Start(OnInboundChannelFn on_inbound_channel) {
@@ -43,4 +42,4 @@ void ChannelManager::Connect(const ConnectionSpec& spec,
   tcp_manager_->Connect(spec, std::move(on_done));
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal

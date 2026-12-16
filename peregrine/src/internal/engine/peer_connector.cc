@@ -32,7 +32,7 @@
 #include "peregrine/src/internal/trace/trace_recorder.h"
 #include "peregrine/src/util/thread.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 
 std::unique_ptr<PeerConnector> PeerConnector::Create(
     const Config& config, HostInfo& self, EngineMetrics& metrics,
@@ -381,4 +381,4 @@ void PeerConnector::onInboundChannel(const PeerId& peer,
   });
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal

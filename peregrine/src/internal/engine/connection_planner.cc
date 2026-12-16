@@ -21,7 +21,7 @@
 #include "peregrine/src/internal/nic/nic_inventory.h"
 #include "peregrine/src/util/nic.h"
 
-namespace peregrine::internal::engine2 {
+namespace peregrine::internal {
 namespace {
 
 struct RailEndpoints {
@@ -259,4 +259,4 @@ std::vector<ConnectionSpec> PlanConnections(
   return fallback;
 }
 
-}  // namespace peregrine::internal::engine2
+}  // namespace peregrine::internal
