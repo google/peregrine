@@ -12,6 +12,7 @@
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/base/nicinfo.h"
+#include "peregrine/src/internal/base/types.h"
 #include "peregrine/src/internal/lib/numa.h"
 #include "peregrine/src/util/nic.h"
 
@@ -110,7 +111,8 @@ TEST(ConnectionPlannerTest, PlanRailAlignedResolvesRailsAndEndpoints) {
       .remote_ep = Endpoint::Create("[::1]:6001"),
   };
   EXPECT_THAT(PlanConnections(config, self, peer),
-              ElementsAre(spec0, spec1, spec0, spec1));
+              AnyOf(ElementsAre(spec0, spec1, spec0, spec1),
+                    ElementsAre(spec1, spec0, spec1, spec0)));
 }
 
 TEST(ConnectionPlannerTest, PlanReturnsEmptyWhenNoActiveListeners) {
@@ -164,7 +166,8 @@ TEST(ConnectionPlannerTest, PlanRailAlignedFillsLeastLoadedRailsFirst) {
   const std::vector<ConnectionSpec> cross_rail = {
       ConnectionSpec{.local_rail_id = 0, .remote_rail_id = 1}};
   EXPECT_THAT(PlanConnections(config, self, peer, cross_rail),
-              ElementsAre(spec0, spec1, spec0));
+              AnyOf(ElementsAre(spec0, spec1, spec0),
+                    ElementsAre(spec1, spec0, spec1)));
 
   // Already at or above desired count -> no new connections.
   const std::vector<ConnectionSpec> full = {spec0, spec1, spec0, spec1};
@@ -192,8 +195,10 @@ TEST(ConnectionPlannerTest, PlanAlignsRailsRegardlessOfListenerOrder) {
 
   Config config;
   config.num_conns_per_peer = 2;
-  EXPECT_THAT(PlanConnections(config, self, peer),
-              ElementsAre(
+  const std::vector<ConnectionSpec> reversed_plan =
+      PlanConnections(config, self, peer);
+  EXPECT_THAT(reversed_plan,
+              UnorderedElementsAre(
                   ConnectionSpec{
                       .peer = peer.control_plane_listener,
                       .local_rail_id = 0,
@@ -208,6 +213,10 @@ TEST(ConnectionPlannerTest, PlanAlignsRailsRegardlessOfListenerOrder) {
                       .local_bind = Endpoint::Create("10.0.0.2:0"),
                       .remote_ep = Endpoint::Create("10.0.1.2:6001"),
                   }));
+
+  // Flipping listener order must yield the exact same starting rail and order.
+  std::swap(self.data_plane_listeners[0], self.data_plane_listeners[1]);
+  EXPECT_EQ(PlanConnections(config, self, peer), reversed_plan);
 }
 
 TEST(ConnectionPlannerTest, PlanAlignsCommonRailsWhenOneHostMissingRail) {
@@ -236,7 +245,7 @@ TEST(ConnectionPlannerTest, PlanAlignsCommonRailsWhenOneHostMissingRail) {
   Config config;
   config.num_conns_per_peer = 2;
   EXPECT_THAT(PlanConnections(config, self, peer),
-              ElementsAre(
+              UnorderedElementsAre(
                   ConnectionSpec{
                       .peer = peer.control_plane_listener,
                       .local_rail_id = 0,
@@ -251,6 +260,43 @@ TEST(ConnectionPlannerTest, PlanAlignsCommonRailsWhenOneHostMissingRail) {
                       .local_bind = Endpoint::Create("10.0.0.3:0"),
                       .remote_ep = Endpoint::Create("10.0.1.3:6002"),
                   }));
+}
+
+TEST(ConnectionPlannerTest, PlanRailAlignedSpreadsStartingRailAcrossPeers) {
+  HostInfo self;
+  self.control_plane_listener = Endpoint::Create("10.0.0.1:1000");
+  self.tcp_nics = {
+      {.rail_id = 0, .if_name = "eth0"},
+      {.rail_id = 1, .if_name = "eth1"},
+  };
+  self.data_plane_listeners = {
+      IpListener("eth0", {Endpoint::Create("10.0.0.1:5000")}),
+      IpListener("eth1", {Endpoint::Create("10.0.0.2:5001")}),
+  };
+
+  Config config;
+  config.num_conns_per_peer = 1;
+  int rail0_starts = 0;
+  int rail1_starts = 0;
+  for (uint16_t port = 2000; port < 2032; ++port) {
+    HostInfo peer;
+    peer.control_plane_listener =
+        Endpoint(self.control_plane_listener.GetIpAddr(), port_t(port));
+    peer.tcp_nics = self.tcp_nics;
+    peer.data_plane_listeners = {
+        IpListener("eth0", {Endpoint::Create("10.0.1.1:6000")}),
+        IpListener("eth1", {Endpoint::Create("10.0.1.2:6001")}),
+    };
+    const std::vector<ConnectionSpec> plan =
+        PlanConnections(config, self, peer);
+    ASSERT_EQ(plan.size(), 1);
+    EXPECT_EQ(plan[0].local_rail_id, plan[0].remote_rail_id);
+    if (plan[0].local_rail_id == 0) ++rail0_starts;
+    if (plan[0].local_rail_id == 1) ++rail1_starts;
+  }
+  EXPECT_EQ(rail0_starts + rail1_starts, 32);
+  EXPECT_GT(rail0_starts, 0);
+  EXPECT_GT(rail1_starts, 0);
 }
 
 TEST(ConnectionPlannerTest, PlanDefaultUnrailedSelectsCompatibleFamilyUnbound) {

@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "absl/hash/hash.h"
 #include "absl/log/log.h"
 #include "absl/types/span.h"
 #include "peregrine/src/internal/base/config.h"
@@ -121,11 +122,19 @@ std::vector<ConnectionSpec> PlanRailAligned(
   }
   if (slots.empty()) return {};
 
-  // Sort by rail ID for deterministic tie-breaking across equal-count rails.
+  // Sort by rail ID so listener order does not matter, then rotate by a
+  // process-salted peer hash so equal-count rails (and odd connection counts)
+  // spread across NICs instead of biasing every peer toward the lowest rail.
   std::sort(slots.begin(), slots.end(),
             [](const RailSlot& a, const RailSlot& b) {
               return a.spec.local_rail_id < b.spec.local_rail_id;
             });
+  if (slots.size() > 1) {
+    const size_t start =
+        absl::HashOf(self.control_plane_listener, peer.control_plane_listener) %
+        slots.size();
+    std::rotate(slots.begin(), slots.begin() + start, slots.end());
+  }
 
   // Greedily assign each new connection to the least-loaded rail.
   std::vector<ConnectionSpec> plan;
