@@ -19,7 +19,7 @@
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/control/control.h"
-#include "peregrine/src/internal/engine2/engine.h"
+#include "peregrine/src/internal/engine/engine.h"
 #include "peregrine/src/internal/engine_old/engine.h"
 
 namespace peregrine::internal {
@@ -31,9 +31,10 @@ namespace peregrine::internal {
 // It is thread-safe.
 class TransportImpl final : public Transport {
  public:
-  // Returns true iff `config` should use `engine2` based on the
-  // `PEREGRINE_ENGINE2` environment variable. Built-in RDMA always stays on
-  // `engine1` because `engine2` does not support RDMA yet.
+  // Returns true iff `config` should use the new engine (`engine2::Engine`).
+  // Defaults to true unless the `PEREGRINE_ENGINE_OLD` environment variable is
+  // enabled. Built-in RDMA always stays on `engine_old` because the new engine
+  // does not support RDMA yet.
   static bool ShouldUseEngine2(const Config& config);
 
   // Creates a transport with the given `config` and control `endpoint`.

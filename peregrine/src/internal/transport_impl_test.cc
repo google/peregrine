@@ -45,7 +45,7 @@ using ::testing::Pointwise;
 using ::testing::TestParamInfo;
 using ::testing::Values;
 
-constexpr char kEngine2EnvVar[] = "PEREGRINE_ENGINE2";
+constexpr char kEngineOldEnvVar[] = "PEREGRINE_ENGINE_OLD";
 
 // Sets or unsets an environment variable for the lifetime of this object,
 // restoring its previous value on destruction.
@@ -90,7 +90,7 @@ std::string ToString(const TestParamInfo<Param>& info) {
 class TransportImplTest : public ::testing::TestWithParam<Param> {
  protected:
   TransportImplTest()
-      : engine_env_(kEngine2EnvVar, std::get<2>(GetParam()) ? "1" : "0"),
+      : engine_env_(kEngineOldEnvVar, std::get<2>(GetParam()) ? "0" : "1"),
         size_(std::get<0>(GetParam())),
         size1_(std::max(1UL, size_ / 2)),
         size2_(size_ - size1_),
@@ -246,37 +246,41 @@ TEST_P(TransportImplTest, Write) {
   EXPECT_THAT(b_.Data(), Pointwise(Eq(), a_.Data()));
 }
 
-TEST(TransportImplEngineSelectionTest, UnsetAndDisabledDefaultToEngine1) {
+TEST(TransportImplEngineSelectionTest, UnsetAndDisabledDefaultToEngine2) {
   for (const char* val :
        {static_cast<const char*>(nullptr), "", "0", "false", "no", "off"}) {
-    ScopedEnvVar env(kEngine2EnvVar, val);
+    ScopedEnvVar env(kEngineOldEnvVar, val);
+    EXPECT_TRUE(TransportImpl::ShouldUseEngine2(
+        {.transport_type = TransportType::kAny}))
+        << (val ? val : "<unset>");
+    EXPECT_TRUE(TransportImpl::ShouldUseEngine2(
+        {.transport_type = TransportType::kTcp}))
+        << (val ? val : "<unset>");
+    EXPECT_FALSE(TransportImpl::ShouldUseEngine2(
+        {.transport_type = TransportType::kRdma}))
+        << (val ? val : "<unset>");
+  }
+}
+
+TEST(TransportImplEngineSelectionTest, EnabledSelectsEngineOldForAllTypes) {
+  for (const char* val : {"1", "true", "TRUE", "yes", "on"}) {
+    ScopedEnvVar env(kEngineOldEnvVar, val);
     for (const TransportType type :
          {TransportType::kAny, TransportType::kTcp, TransportType::kRdma}) {
-      EXPECT_FALSE(TransportImpl::ShouldUseEngine2({.transport_type = type}));
+      EXPECT_FALSE(TransportImpl::ShouldUseEngine2({.transport_type = type}))
+          << val;
     }
   }
 }
 
-TEST(TransportImplEngineSelectionTest, EnabledSelectsEngine2ForTcpAndAny) {
-  for (const char* val : {"1", "true", "TRUE", "yes", "on"}) {
-    ScopedEnvVar env(kEngine2EnvVar, val);
-    EXPECT_TRUE(TransportImpl::ShouldUseEngine2(
-        {.transport_type = TransportType::kAny}))
-        << val;
-    EXPECT_TRUE(TransportImpl::ShouldUseEngine2(
-        {.transport_type = TransportType::kTcp}))
-        << val;
-  }
-}
-
-TEST(TransportImplEngineSelectionTest, BuiltInRdmaFallsBackToEngine1) {
-  ScopedEnvVar env(kEngine2EnvVar, "1");
+TEST(TransportImplEngineSelectionTest, BuiltInRdmaFallsBackToEngineOld) {
+  ScopedEnvVar env(kEngineOldEnvVar, "0");
   EXPECT_FALSE(TransportImpl::ShouldUseEngine2(
       {.transport_type = TransportType::kRdma}));
 }
 
 TEST(TransportImplEngine2Test, WriteWithCallbackMetricsTraceAndMemoryReg) {
-  ScopedEnvVar env(kEngine2EnvVar, "1");
+  ScopedEnvVar env(kEngineOldEnvVar, nullptr);
   constexpr size_t kBufSize = 64 * 1024;
   constexpr Metadata kPostMeta = {1, 2, 3};
   constexpr Metadata kReqMeta = {4, 5, 6};
@@ -357,7 +361,7 @@ TEST(TransportImplEngine2Test, WriteWithCallbackMetricsTraceAndMemoryReg) {
 }
 
 TEST(TransportImplEngine2Test, ReconnectsAfterPeerRestartsOnNewDataPlanePort) {
-  ScopedEnvVar env(kEngine2EnvVar, "1");
+  ScopedEnvVar env(kEngineOldEnvVar, nullptr);
   constexpr size_t kBufSize = 32 * 1024;
   constexpr Metadata kMeta = {7, 8, 9};
 

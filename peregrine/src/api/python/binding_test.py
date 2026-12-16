@@ -125,8 +125,8 @@ class BindTest(absltest.TestCase):
     self.assertEqual(metrics.recv_post_latency_us.count(), 0)
 
   def test_tracing(self):
-    # 1 MiB over 2 connections is sent as 2 chunks of 512 KiB.
-    size = 1 << 20
+    # 4 MiB is split into 2 chunks of 2 MiB (kChunkSize).
+    size = 4 << 20
     lbuf = ctypes.create_string_buffer(size)
     rbuf = ctypes.create_string_buffer(size)
 

@@ -22,7 +22,7 @@
 #include "peregrine/src/internal/base/endpoint.h"
 #include "peregrine/src/internal/base/hostinfo.h"
 #include "peregrine/src/internal/control/control.h"
-#include "peregrine/src/internal/engine2/engine.h"
+#include "peregrine/src/internal/engine/engine.h"
 #include "peregrine/src/internal/engine_old/engine.h"
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_recorder.h"
@@ -32,15 +32,14 @@
 namespace peregrine::internal {
 
 namespace {
-constexpr char kEngine2EnvVar[] = "PEREGRINE_ENGINE2";
+constexpr char kEngineOldEnvVar[] = "PEREGRINE_ENGINE_OLD";
 }  // namespace
 
 bool TransportImpl::ShouldUseEngine2(const Config& config) {
-  if (!util::IsEnvVarEnabled(kEngine2EnvVar)) return false;
+  if (util::IsEnvVarEnabled(kEngineOldEnvVar)) return false;
   if (config.transport_type == TransportType::kRdma) {
-    LOG(WARNING) << kEngine2EnvVar
-                 << " is enabled, but RDMA is not supported in engine2; "
-                    "falling back to engine1";
+    LOG(WARNING) << "RDMA is not supported in the new engine; "
+                    "falling back to engine_old";
     return false;
   }
   return true;
