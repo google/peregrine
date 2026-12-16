@@ -32,18 +32,13 @@
 namespace peregrine::internal {
 
 namespace {
-constexpr char kEngine2EnvVar[] = "PEREGRINE_ENGINE2";
+constexpr char kOldEngineEnvVar[] = "PEREGRINE_OLD_ENGINE";
 }  // namespace
 
-bool TransportImpl::ShouldUseEngine2(const Config& config) {
-  if (!util::IsEnvVarEnabled(kEngine2EnvVar)) return false;
-  if (config.transport_type == TransportType::kRdma) {
-    LOG(WARNING) << kEngine2EnvVar
-                 << " is enabled, but RDMA is not supported in engine2; "
-                    "falling back to engine1";
-    return false;
-  }
-  return true;
+bool TransportImpl::ShouldUseOldEngine(const Config& config) {
+  if (util::IsEnvVarEnabled(kOldEngineEnvVar)) return true;
+  if (config.transport_type == TransportType::kRdma) return true;
+  return false;
 }
 
 std::unique_ptr<TransportImpl> TransportImpl::Create(
@@ -74,7 +69,7 @@ std::unique_ptr<TransportImpl> TransportImpl::Create(
   }
 
   // Create data plane, which will populate host info.
-  if (ShouldUseEngine2(t->config_)) {
+  if (!ShouldUseOldEngine(t->config_)) {
     LOG(INFO) << "using new engine";
     Control* const control = t->control_.get();
     t->engine_ = Engine::Create(

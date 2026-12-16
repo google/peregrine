@@ -31,10 +31,9 @@ namespace peregrine::internal {
 // It is thread-safe.
 class TransportImpl final : public Transport {
  public:
-  // Returns true iff `config` should use `engine2` based on the
-  // `PEREGRINE_ENGINE2` environment variable. Built-in RDMA always stays on
-  // `engine1` because `engine2` does not support RDMA yet.
-  static bool ShouldUseEngine2(const Config& config);
+  // Returns true iff `config` should use the old engine based on the
+  // `PEREGRINE_OLD_ENGINE` environment variable.
+  static bool ShouldUseOldEngine(const Config& config);
 
   // Creates a transport with the given `config` and control `endpoint`.
   static std::unique_ptr<TransportImpl> Create(

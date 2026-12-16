@@ -264,7 +264,7 @@ TEST_P(TransportTest, Write) {
               Not(HasSubstr("TransportImpl::Post(")));
 }
 
-TEST_P(TransportTest, SmallWriteRequestsRoundRobinAcrossSendWorkers) {
+TEST_P(TransportTest, SmallWriteRequestsSentAsSingleChunk) {
   constexpr size_t kReqSize = 64UL << 10;
   constexpr size_t kNumReqs = 4;
   ASSERT_LE(kReqSize * kNumReqs, l_.DataSize());
@@ -303,13 +303,10 @@ TEST_P(TransportTest, SmallWriteRequestsRoundRobinAcrossSendWorkers) {
   const std::string json = lt.ExportChromeTraceJson();
   EXPECT_THAT(json, HasSubstr("65536 B -> 1 chunks)"));
   EXPECT_THAT(json, Not(HasSubstr("chunk=1")));
-  EXPECT_THAT(json, HasSubstr(R"("tid":101)"));
-  EXPECT_THAT(json, HasSubstr(R"("tid":102)"));
-  EXPECT_THAT(json, HasSubstr(R"("tid":103)"));
-  EXPECT_THAT(json, HasSubstr(R"("tid":104)"));
+  EXPECT_THAT(json, HasSubstr("SendChunk("));
 }
 
-TEST_P(TransportTest, ConsecutiveSmallPostsRoundRobinAcrossSendWorkers) {
+TEST_P(TransportTest, ConsecutiveSmallPostsSentAsSingleChunk) {
   constexpr size_t kSmallSize = 32UL << 10;
   constexpr int kNumConns = 4;
   ASSERT_LE(kSmallSize * kNumConns, l_.DataSize());
@@ -370,10 +367,7 @@ TEST_P(TransportTest, ConsecutiveSmallPostsRoundRobinAcrossSendWorkers) {
   const std::string small_json = lt.ExportChromeTraceJson();
   EXPECT_THAT(small_json, HasSubstr("32768 B -> 1 chunks)"));
   EXPECT_THAT(small_json, Not(HasSubstr("chunk=1")));
-  EXPECT_THAT(small_json, HasSubstr(R"("tid":101)"));
-  EXPECT_THAT(small_json, HasSubstr(R"("tid":102)"));
-  EXPECT_THAT(small_json, HasSubstr(R"("tid":103)"));
-  EXPECT_THAT(small_json, HasSubstr(R"("tid":104)"));
+  EXPECT_THAT(small_json, HasSubstr("SendChunk("));
   EXPECT_EQ(std::memcmp(r_.DataPtr(), l_.DataPtr(), kSmallSize * kNumConns), 0);
 }
 

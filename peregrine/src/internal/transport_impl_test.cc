@@ -45,7 +45,7 @@ using ::testing::Pointwise;
 using ::testing::TestParamInfo;
 using ::testing::Values;
 
-constexpr char kEngine2EnvVar[] = "PEREGRINE_ENGINE2";
+constexpr char kOldEngineEnvVar[] = "PEREGRINE_OLD_ENGINE";
 
 // Sets or unsets an environment variable for the lifetime of this object,
 // restoring its previous value on destruction.
@@ -77,20 +77,20 @@ class ScopedEnvVar {
 };
 
 using Param = std::tuple</*buf_size=*/size_t, /*num_conns_per_peer=*/int,
-                         /*use_engine2=*/bool>;
+                         /*use_old_engine=*/bool>;
 
 std::string ToString(const TestParamInfo<Param>& info) {
   const size_t size = std::get<0>(info.param);
   const int nconns = std::get<1>(info.param);
-  const bool use_engine2 = std::get<2>(info.param);
+  const bool use_old_engine = std::get<2>(info.param);
   return absl::StrFormat("BufSize_%zu_NumConnsPerPeer_%d_%s", size, nconns,
-                         use_engine2 ? "Engine2" : "Engine1");
+                         use_old_engine ? "OldEngine" : "NewEngine");
 }
 
 class TransportImplTest : public ::testing::TestWithParam<Param> {
  protected:
   TransportImplTest()
-      : engine_env_(kEngine2EnvVar, std::get<2>(GetParam()) ? "1" : "0"),
+      : engine_env_(kOldEngineEnvVar, std::get<2>(GetParam()) ? "1" : "0"),
         size_(std::get<0>(GetParam())),
         size1_(std::max(1UL, size_ / 2)),
         size2_(size_ - size1_),
@@ -246,37 +246,39 @@ TEST_P(TransportImplTest, Write) {
   EXPECT_THAT(b_.Data(), Pointwise(Eq(), a_.Data()));
 }
 
-TEST(TransportImplEngineSelectionTest, UnsetAndDisabledDefaultToEngine1) {
-  for (const char* val :
-       {static_cast<const char*>(nullptr), "", "0", "false", "no", "off"}) {
-    ScopedEnvVar env(kEngine2EnvVar, val);
+TEST(TransportImplEngineSelectionTest, EnabledSelectsOldEngineForAllTypes) {
+  for (const char* val : {"1", "true", "TRUE", "yes", "on"}) {
+    ScopedEnvVar env(kOldEngineEnvVar, val);
     for (const TransportType type :
          {TransportType::kAny, TransportType::kTcp, TransportType::kRdma}) {
-      EXPECT_FALSE(TransportImpl::ShouldUseEngine2({.transport_type = type}));
+      EXPECT_TRUE(TransportImpl::ShouldUseOldEngine({.transport_type = type}))
+          << val;
     }
   }
 }
 
-TEST(TransportImplEngineSelectionTest, EnabledSelectsEngine2ForTcpAndAny) {
-  for (const char* val : {"1", "true", "TRUE", "yes", "on"}) {
-    ScopedEnvVar env(kEngine2EnvVar, val);
-    EXPECT_TRUE(TransportImpl::ShouldUseEngine2(
+TEST(TransportImplEngineSelectionTest,
+     UnsetAndDisabledSelectNewEngineForTcpAndAny) {
+  for (const char* val :
+       {static_cast<const char*>(nullptr), "", "0", "false", "no", "off"}) {
+    ScopedEnvVar env(kOldEngineEnvVar, val);
+    EXPECT_FALSE(TransportImpl::ShouldUseOldEngine(
         {.transport_type = TransportType::kAny}))
-        << val;
-    EXPECT_TRUE(TransportImpl::ShouldUseEngine2(
+        << (val ? val : "<unset>");
+    EXPECT_FALSE(TransportImpl::ShouldUseOldEngine(
         {.transport_type = TransportType::kTcp}))
-        << val;
+        << (val ? val : "<unset>");
   }
 }
 
-TEST(TransportImplEngineSelectionTest, BuiltInRdmaFallsBackToEngine1) {
-  ScopedEnvVar env(kEngine2EnvVar, "1");
-  EXPECT_FALSE(TransportImpl::ShouldUseEngine2(
+TEST(TransportImplEngineSelectionTest, BuiltInRdmaFallsBackToOldEngine) {
+  ScopedEnvVar env(kOldEngineEnvVar, "0");
+  EXPECT_TRUE(TransportImpl::ShouldUseOldEngine(
       {.transport_type = TransportType::kRdma}));
 }
 
 TEST(TransportImplEngine2Test, WriteWithCallbackMetricsTraceAndMemoryReg) {
-  ScopedEnvVar env(kEngine2EnvVar, "1");
+  ScopedEnvVar env(kOldEngineEnvVar, "0");
   constexpr size_t kBufSize = 64 * 1024;
   constexpr Metadata kPostMeta = {1, 2, 3};
   constexpr Metadata kReqMeta = {4, 5, 6};
@@ -357,7 +359,7 @@ TEST(TransportImplEngine2Test, WriteWithCallbackMetricsTraceAndMemoryReg) {
 }
 
 TEST(TransportImplEngine2Test, ReconnectsAfterPeerRestartsOnNewDataPlanePort) {
-  ScopedEnvVar env(kEngine2EnvVar, "1");
+  ScopedEnvVar env(kOldEngineEnvVar, "0");
   constexpr size_t kBufSize = 32 * 1024;
   constexpr Metadata kMeta = {7, 8, 9};
 
