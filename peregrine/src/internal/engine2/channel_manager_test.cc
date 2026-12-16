@@ -367,5 +367,33 @@ TEST(ChannelManagerTest, ConnectCallbackReceivesPerAttemptOutcome) {
   EXPECT_THAT(bad_status, StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
+TEST(ChannelManagerTest, AcceptBurstExceedingBatchCompletesAllChannels) {
+  Recorder a_rec;
+  Recorder b_rec;
+  EngineMetrics a_metrics;
+  EngineMetrics b_metrics;
+  HostInfo a = LoopbackHost("127.0.0.1:10001");
+  HostInfo b = LoopbackHost("127.0.0.1:10002");
+  std::unique_ptr<ChannelManager> a_mgr =
+      ChannelManager::Create(Config{}, a, a_metrics);
+  std::unique_ptr<ChannelManager> b_mgr =
+      ChannelManager::Create(Config{}, b, b_metrics);
+  ASSERT_THAT(a_mgr, NotNull());
+  ASSERT_THAT(b_mgr, NotNull());
+  a_rec.Start(*a_mgr);
+  b_rec.Start(*b_mgr);
+
+  constexpr int kNumChannels = 80;
+  Config plan_config;
+  plan_config.num_conns_per_peer = kNumChannels;
+  for (const ConnectionSpec& spec : PlanConnections(plan_config, a, b)) {
+    a_rec.Connect(*a_mgr, spec);
+  }
+
+  EXPECT_EQ(a_rec.WaitForReady(kNumChannels).size(), kNumChannels);
+  EXPECT_EQ(b_rec.WaitForReady(kNumChannels).size(), kNumChannels);
+  EXPECT_EQ(a_metrics.tcp_connect_failures.Value(), 0);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::engine2

@@ -51,6 +51,11 @@ constexpr uint32_t kIncomingEvents = EPOLLIN;
 constexpr uint32_t kConnectingEvents = EPOLLOUT | EPOLLRDHUP;
 constexpr uint32_t kHandshakeEvents = EPOLLIN | EPOLLRDHUP;
 constexpr absl::Duration kInitTimeout = absl::Seconds(5);
+// Bounds per-wakeup accepts so sibling rail listeners, active handshakes, and
+// queued outbound connects make fair progress during connection bursts. Relies
+// on level-triggered `EPOLLIN` to re-fire immediately if more sockets remain.
+constexpr int kMaxAcceptBatch = 32;
+static_assert((kIncomingEvents & EPOLLET) == 0);
 
 struct Hello {
   uint8_t ip[16];
@@ -322,7 +327,8 @@ bool TcpManager::handleAccept(const fd_t fd, const uint32_t flag) {
   const TcpSocket& listener = *it->second.socket;
   const int32_t rail_id = it->second.local_rail_id;
   const int family = listener.family();
-  while (!isStopped()) {
+  for (int accepted = 0; accepted < kMaxAcceptBatch && !isStopped();
+       ++accepted) {
     const int ret = listener.Accept(/*gen_blocking=*/false);
     if (ABSL_PREDICT_FALSE(ret < 0)) {
       if (IsShutdown(ret)) {
