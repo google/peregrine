@@ -69,6 +69,13 @@ class TcpChannelSession final {
   // Returns true iff control frames (ACK or failure) are waiting to be sent.
   bool HasPendingControl() const { return !tx_.control.Empty(); }
 
+  // Flushes queued control frames immediately when the transmit path is idle
+  // and no partial frame is in flight, releasing completed RX chunks once the
+  // batch writes out. No-ops without disturbing stream framing when a write is
+  // already in progress or paused on backpressure; returns false on fatal write
+  // error.
+  bool FlushControl();
+
   // Sends pending control frames and outgoing data chunks until backpressure or
   // the per-turn data frame or payload byte budget is reached. Indicates via
   // the output flag when more work may remain; returns false on fatal write
@@ -225,10 +232,6 @@ class TcpChannelSession final {
     std::variant<ReadingHeader, ReadingPostInfo, ReadingData, Draining> phase;
     std::optional<IoVecCursor> cursor;
   };
-
-  // Flushes coalesced control frames when the transmit path is idle with no
-  // partial frame in flight. Returns false on fatal write error.
-  bool flushControl();
 
   // Drives the staged transmit cursor to completion, backpressure, or error,
   // recording data metrics/traces and releasing any in-flight control batch on

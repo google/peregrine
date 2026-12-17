@@ -56,7 +56,10 @@ class SocketPairChannel final : public Channel {
   bool IsBlocking() const override { return false; }
   fd_t GetFd() const override { return fd_t(fd_); }
 
+  void FailWrites() { fail_writes_ = true; }
+
   ssize_t Write(IoVecCursor& iovecs) override {
+    if (fail_writes_) return -1;
     const absl::Span<const IoVec> span = iovecs.RemainingSpan();
     const ssize_t n = ::writev(fd_, span.data(), static_cast<int>(span.size()));
     if (n > 0) {
@@ -96,6 +99,7 @@ class SocketPairChannel final : public Channel {
 
  private:
   int fd_;
+  bool fail_writes_ = false;
 };
 
 TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
@@ -490,6 +494,186 @@ TEST(WorkerTest, CloseChannelClosesOnlyTargetAndInvokesCallbackOnce) {
     EXPECT_EQ(closed_events[1].second, id2);
   }
   ASSERT_EQ(::close(fds1[1]), 0);
+}
+
+TEST(WorkerTest, InlineControlFlushClosesChannelOnWriteFailure) {
+  int fds[2] = {-1, -1};
+  ASSERT_EQ(
+      ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds),
+      0);
+
+  const PeerId peer = Endpoint::Create("127.0.0.1:10024");
+  std::vector<Byte> dst(64, 0);
+  EngineMetrics metrics;
+  TraceRecorder tracer(TraceConfig{.sample_every_n = 0});
+  PostTracker tracker(
+      metrics, tracer, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst);
+      });
+  PeerWorkQueue queue;
+
+  absl::Notification closed;
+  PeerId closed_peer;
+  ChannelId closed_id = kInvalidChannelId;
+  auto worker = Worker::Create(/*id=*/0, /*rail_id=*/0, /*cpu_ids=*/{},
+                               [&](const PeerId& p, ChannelId cid) {
+                                 closed_peer = p;
+                                 closed_id = cid;
+                                 closed.Notify();
+                               });
+  ASSERT_NE(worker, nullptr);
+
+  auto channel = std::make_unique<SocketPairChannel>(fds[0]);
+  channel->FailWrites();
+  const ChannelId id = worker->AddChannel(std::make_unique<TcpChannelSession>(
+      std::move(channel), peer, queue, tracker, metrics, tracer, worker->id()));
+  ASSERT_NE(id, kInvalidChannelId);
+
+  // Send a valid PostInfo + Data frame so DriveRx queues an ACK and inline
+  // FlushControl triggers the write failure path.
+  const Handle handle(42);
+  const std::vector<RequestInfo> req_infos = {RequestInfo{
+      .reqid = ReqId(1),
+      .nchunks = 1,
+      .raddr = addr_t(0),
+      .total_len = dst.size(),
+      .op = Op::kWrite,
+      .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+  }};
+  std::vector<Byte> post_info(
+      HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
+  ASSERT_TRUE(HeaderUtil::SerializePostInfo(handle, peer, Metadata{}, req_infos,
+                                            absl::MakeSpan(post_info)));
+  DataHeader data_hdr = {};
+  data_hdr.opcode = Opcode::kData;
+  data_hdr.handle = handle;
+  data_hdr.len = static_cast<uint32_t>(dst.size());
+  data_hdr.reqid = ReqId(1);
+  data_hdr.index = chunk_t(0);
+  data_hdr.byte_offset = 0;
+  const std::string data_hdr_wire = HeaderUtil::Serialize(data_hdr);
+  std::vector<Byte> wire;
+  wire.insert(wire.end(), post_info.begin(), post_info.end());
+  wire.insert(wire.end(), data_hdr_wire.begin(), data_hdr_wire.end());
+  wire.insert(wire.end(), dst.size(), 0x7E);
+  ASSERT_EQ(::write(fds[1], wire.data(), wire.size()),
+            static_cast<ssize_t>(wire.size()));
+
+  ASSERT_TRUE(closed.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(closed_peer, peer);
+  EXPECT_EQ(closed_id, id);
+  ASSERT_EQ(::close(fds[1]), 0);
+}
+
+TEST(WorkerTest,
+     InlineControlFlushCompletesSimultaneousBidirectionalTransfers) {
+  int fds[2] = {-1, -1};
+  ASSERT_EQ(
+      ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds),
+      0);
+  // Small socket buffers force partial writes to coincide with incoming RX and
+  // inline control flushes in both directions.
+  constexpr int kSmallBufBytes = 64 * 1024;
+  for (int fd : fds) {
+    ASSERT_EQ(::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &kSmallBufBytes,
+                           sizeof(kSmallBufBytes)),
+              0);
+    ASSERT_EQ(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &kSmallBufBytes,
+                           sizeof(kSmallBufBytes)),
+              0);
+  }
+
+  const PeerId peer_a = Endpoint::Create("127.0.0.1:10031");
+  const PeerId peer_b = Endpoint::Create("127.0.0.1:10032");
+  const size_t len = 2 * kChunkSize + 777;
+  std::vector<Byte> src_ab(len);
+  std::vector<Byte> src_ba(len);
+  for (size_t i = 0; i < len; ++i) {
+    src_ab[i] = static_cast<Byte>((i * 13 + 5) & 0xff);
+    src_ba[i] = static_cast<Byte>((i * 29 + 11) & 0xff);
+  }
+  std::vector<Byte> dst_ab(len, 0);
+  std::vector<Byte> dst_ba(len, 0);
+  Status status_ab = Status::kInProgress;
+  Status status_ba = Status::kInProgress;
+  absl::Notification done_ab;
+  absl::Notification done_ba;
+
+  EngineMetrics metrics_a;
+  EngineMetrics metrics_b;
+  TraceRecorder tracer_a(TraceConfig{.sample_every_n = 0});
+  TraceRecorder tracer_b(TraceConfig{.sample_every_n = 0});
+  PostTracker tracker_a(
+      metrics_a, tracer_a, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst_ba);
+      });
+  PostTracker tracker_b(
+      metrics_b, tracer_b, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst_ab);
+      });
+  PeerWorkQueue queue_a;
+  PeerWorkQueue queue_b;
+
+  auto worker_a = Worker::Create(/*id=*/0, /*rail_id=*/0);
+  auto worker_b = Worker::Create(/*id=*/1, /*rail_id=*/0);
+  ASSERT_NE(worker_a, nullptr);
+  ASSERT_NE(worker_b, nullptr);
+
+  worker_a->AddChannel(std::make_unique<TcpChannelSession>(
+      std::make_unique<SocketPairChannel>(fds[0]), peer_b, queue_a, tracker_a,
+      metrics_a, tracer_a, worker_a->id()));
+  worker_b->AddChannel(std::make_unique<TcpChannelSession>(
+      std::make_unique<SocketPairChannel>(fds[1]), peer_a, queue_b, tracker_b,
+      metrics_b, tracer_b, worker_b->id()));
+
+  const uint32_t nchunks = static_cast<uint32_t>((len - 1) / kChunkSize + 1);
+  auto enqueue = [&](PostTracker& tracker, PeerWorkQueue& queue,
+                     const PeerId& self, const PeerId& remote, Handle handle,
+                     Byte* src, Byte* dst, Status& out_status,
+                     absl::Notification& done) {
+    const std::vector<Request> reqs = {
+        {.op = Op::kWrite, .laddr = src, .raddr = dst, .len = len}};
+    const std::vector<RequestInfo> req_infos = {RequestInfo{
+        .reqid = ReqId(1),
+        .nchunks = nchunks,
+        .raddr = addr_t(0),
+        .total_len = len,
+        .op = Op::kWrite,
+        .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+    }};
+    auto state = tracker.AddInitiator(
+        handle, remote, reqs, req_infos,
+        [&](Status s) {
+          out_status = s;
+          done.Notify();
+        },
+        /*start_mono_us=*/0, TraceContext{});
+    ASSERT_TRUE(state.ok());
+    std::vector<Byte> post_info(
+        HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
+    ASSERT_TRUE(HeaderUtil::SerializePostInfo(
+        handle, self, Metadata{}, req_infos, absl::MakeSpan(post_info)));
+    (*state)->SetPostInfo(std::move(post_info));
+    queue.Enqueue(std::move(*state));
+  };
+
+  enqueue(tracker_a, queue_a, peer_a, peer_b, Handle(1), src_ab.data(),
+          dst_ab.data(), status_ab, done_ab);
+  enqueue(tracker_b, queue_b, peer_b, peer_a, Handle(2), src_ba.data(),
+          dst_ba.data(), status_ba, done_ba);
+
+  worker_a->Wake(peer_b);
+  worker_b->Wake(peer_a);
+
+  ASSERT_TRUE(done_ab.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  ASSERT_TRUE(done_ba.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(status_ab, Status::kSuccess);
+  EXPECT_EQ(status_ba, Status::kSuccess);
+  EXPECT_EQ(dst_ab, src_ab);
+  EXPECT_EQ(dst_ba, src_ba);
 }
 
 }  // namespace

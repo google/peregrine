@@ -1785,5 +1785,198 @@ TEST_F(TcpChannelSessionTest, DriveRxYieldsAtControlBudget) {
   EXPECT_EQ(done_status, Status::kSuccess);
 }
 
+TEST_F(TcpChannelSessionTest,
+       FlushControlSendsQueuedAcksAndCompletesRxImmediately) {
+  std::vector<Byte> src(1024, 0x4E);
+  std::vector<Byte> dst(src.size(), 0);
+  Status recv_status = Status::kInProgress;
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_,
+      [&](Status s, const Metadata&, absl::Span<const Metadata>) {
+        recv_status = s;
+      },
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst);
+      });
+
+  auto pipe = std::make_shared<Pipe>();
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
+
+  Status send_status = Status::kInProgress;
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src.data(), dst.data(),
+                                       src.size(),
+                                       [&](Status s) { send_status = s; }));
+
+  // No-op when nothing is queued.
+  ASSERT_TRUE(receiver.FlushControl());
+  EXPECT_EQ(pipe->b_to_a_writes, 0);
+
+  bool has_more = false;
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  EXPECT_TRUE(receiver.HasPendingControl());
+  EXPECT_EQ(recv_status, Status::kInProgress);
+
+  // FlushControl writes the ACK batch and completes the RX post without
+  // DriveTx.
+  ASSERT_TRUE(receiver.FlushControl());
+  EXPECT_FALSE(receiver.HasPendingControl());
+  EXPECT_EQ(pipe->b_to_a_writes, 1);
+  EXPECT_EQ(pipe->b_to_a.size(), HeaderUtil::kSize);
+  EXPECT_EQ(recv_status, Status::kSuccess);
+
+  ASSERT_TRUE(sender.DriveRx(has_more));
+  EXPECT_EQ(send_status, Status::kSuccess);
+  EXPECT_EQ(dst, src);
+}
+
+TEST_F(TcpChannelSessionTest, FlushControlNoOpsWhileDataFrameIsMidWrite) {
+  auto pipe = std::make_shared<Pipe>();
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
+
+  std::vector<Byte> src_ab(512, 0x11);
+  std::vector<Byte> dst_ab(src_ab.size(), 0);
+  resolve_dst_b_ = absl::MakeSpan(dst_ab);
+
+  std::vector<Byte> src_ba(512, 0x22);
+  std::vector<Byte> dst_ba(src_ba.size(), 0);
+  resolve_dst_a_ = absl::MakeSpan(dst_ba);
+
+  Status status_ab = Status::kInProgress;
+  Status status_ba = Status::kInProgress;
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src_ab.data(), dst_ab.data(),
+                                       src_ab.size(),
+                                       [&](Status s) { status_ab = s; }));
+  queue_b_.Enqueue(RegisterAndMakePost(tracker_b_, src_ba.data(), dst_ba.data(),
+                                       src_ba.size(),
+                                       [&](Status s) { status_ba = s; }));
+
+  // Stall receiver mid-way through its outgoing data frame, then clear the
+  // blocked flag to model simultaneous EPOLLIN and EPOLLOUT readiness.
+  bool has_more = false;
+  pipe->max_write = 16;
+  ASSERT_TRUE(receiver.DriveTx(has_more));
+  ASSERT_TRUE(receiver.IsTxBlocked());
+  EXPECT_EQ(pipe->b_to_a_writes, 1);
+  receiver.ClearTxBlocked();
+
+  // Deliver incoming data on receiver so an ACK is queued while the partial
+  // data cursor is still active; FlushControl must not interleave the ACK.
+  pipe->max_write = Pipe::kDefaultMaxIo;
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  ASSERT_TRUE(receiver.HasPendingControl());
+
+  ASSERT_TRUE(receiver.FlushControl());
+  EXPECT_TRUE(receiver.HasPendingControl());
+  EXPECT_EQ(pipe->b_to_a_writes, 1);
+
+  // Subsequent DriveTx finishes the partial data frame and then flushes the ACK
+  // without corrupting wire framing in either direction.
+  Pump(sender, receiver, *pipe);
+  EXPECT_EQ(status_ab, Status::kSuccess);
+  EXPECT_EQ(status_ba, Status::kSuccess);
+  EXPECT_EQ(dst_ab, src_ab);
+  EXPECT_EQ(dst_ba, src_ba);
+}
+
+TEST_F(TcpChannelSessionTest,
+       FlushControlPartialWriteBlocksTxAndResumesViaDriveTx) {
+  constexpr size_t kNumChunks = 4;
+  constexpr size_t kChunkLen = 64 * 1024;
+  const size_t len = kNumChunks * kChunkLen;
+  std::vector<Byte> src(len, 0x3A);
+  std::vector<Byte> dst(len, 0);
+  Status recv_status = Status::kInProgress;
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_,
+      [&](Status s, const Metadata&, absl::Span<const Metadata>) {
+        recv_status = s;
+      },
+      [&](const Metadata&, const Metadata& req_meta) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst.data() + req_meta[0] * kChunkLen, kChunkLen);
+      });
+
+  auto pipe = std::make_shared<Pipe>();
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
+
+  queue_a_.Enqueue(RegisterMultiRequestPost(tracker_a_, src.data(), dst.data(),
+                                            kNumChunks, kChunkLen));
+
+  bool has_more = false;
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  ASSERT_TRUE(receiver.HasPendingControl());
+
+  // Partial FlushControl write pauses TX and leaves completion deferred.
+  pipe->max_write = 100;
+  ASSERT_TRUE(receiver.FlushControl());
+  EXPECT_TRUE(receiver.IsTxBlocked());
+  EXPECT_TRUE(receiver.HasPendingControl());
+  EXPECT_EQ(pipe->b_to_a.size(), 100);
+  EXPECT_EQ(pipe->b_to_a_writes, 1);
+  EXPECT_EQ(recv_status, Status::kInProgress);
+
+  // Calling FlushControl again while blocked is a no-op.
+  ASSERT_TRUE(receiver.FlushControl());
+  EXPECT_EQ(pipe->b_to_a_writes, 1);
+
+  // Unblocking TX lets DriveTx finish the staged ACK batch and complete RX.
+  pipe->max_write = Pipe::kDefaultMaxIo;
+  receiver.ClearTxBlocked();
+  ASSERT_TRUE(receiver.DriveTx(has_more));
+  EXPECT_FALSE(receiver.HasPendingControl());
+  EXPECT_EQ(pipe->b_to_a.size(), kNumChunks * HeaderUtil::kSize);
+  EXPECT_EQ(recv_status, Status::kSuccess);
+}
+
+TEST_F(TcpChannelSessionTest, FlushControlWriteErrorReturnsFalse) {
+  std::vector<Byte> src(256, 0x5F);
+  std::vector<Byte> dst(src.size(), 0);
+  Status recv_status = Status::kInProgress;
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_,
+      [&](Status s, const Metadata&, absl::Span<const Metadata>) {
+        recv_status = s;
+      },
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst);
+      });
+
+  auto pipe = std::make_shared<Pipe>();
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
+
+  queue_a_.Enqueue(
+      RegisterAndMakePost(tracker_a_, src.data(), dst.data(), src.size()));
+
+  bool has_more = false;
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  ASSERT_TRUE(receiver.HasPendingControl());
+
+  pipe->fail_write = true;
+  EXPECT_FALSE(receiver.FlushControl());
+  EXPECT_EQ(recv_status, Status::kInProgress);
+}
 }  // namespace
 }  // namespace peregrine::internal::testing

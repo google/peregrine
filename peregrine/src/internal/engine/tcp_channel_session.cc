@@ -88,7 +88,7 @@ TcpChannelSession::TcpChannelSession(
 
 TcpChannelSession::~TcpChannelSession() { abortInFlight(); }
 
-bool TcpChannelSession::flushControl() {
+bool TcpChannelSession::FlushControl() {
   if (tx_.blocked || tx_.cursor.has_value()) return true;
   const std::optional<IoVec> iov = tx_.control.TakeBatch();
   if (!iov.has_value()) return true;
@@ -143,7 +143,7 @@ bool TcpChannelSession::DriveTx(bool& has_more) {
 
   // Flush coalesced control frames outside the data budget so queued ACKs never
   // consume data frame slots or wait behind a completed partial chunk.
-  if (!flushControl()) return false;
+  if (!FlushControl()) return false;
   if (tx_.blocked) return true;
 
   while (sent < kWriteBudget && payload_bytes < kWriteByteBudget) {
