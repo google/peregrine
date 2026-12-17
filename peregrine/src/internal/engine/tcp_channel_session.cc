@@ -43,12 +43,22 @@ namespace {
 
 using ChunkStatus = ChunkTracker::ChunkStatus;
 
-// Max frames written per `DriveTx()` call before yielding to RX/other channels.
+// Per-turn transmit fairness limits: stop once either the data frame count or
+// payload byte budget is reached so large chunks yield after one full chunk
+// while small frames still batch without extra epoll round-trips. Coalesced
+// control batches flush outside this budget.
 constexpr int kWriteBudget = 16;
+constexpr size_t kWriteByteBudget = kChunkSize;
 
-// Max header/payload steps read per `DriveRx()` call before yielding (32 steps
-// = 16 header+payload frames, matching `kWriteBudget`).
+// Per-turn receive fairness limits: stop once the data step count, data byte
+// budget, or lightweight control-frame cap is reached. Keeping the read byte
+// budget larger than the write budget drains already-buffered socket data and
+// coalesces ACKs, while giving 64-byte control frames (ACKs and failures) their
+// own generous cap avoids biasing data turns without allowing unbounded control
+// bursts to starve sibling channels.
 constexpr int kReadBudget = 32;
+constexpr size_t kReadByteBudget = 2 * kChunkSize;
+constexpr int kControlReadBudget = 128;
 
 // Stamps receiver timings into `chunk.trace` before ACK serialization.
 void StampRxTrace(DataHeader& chunk, int rx_worker_id, ChunkStatus status,
@@ -78,34 +88,71 @@ TcpChannelSession::TcpChannelSession(
 
 TcpChannelSession::~TcpChannelSession() { abortInFlight(); }
 
+bool TcpChannelSession::flushControl() {
+  if (tx_.blocked || tx_.cursor.has_value()) return true;
+  const std::optional<IoVec> iov = tx_.control.TakeBatch();
+  if (!iov.has_value()) return true;
+  const std::array<IoVec, 1> iovs = {*iov};
+  tx_.cursor.emplace(iovs);
+  return writeActiveTx();
+}
+
+bool TcpChannelSession::writeActiveTx() {
+  DCHECK(tx_.cursor.has_value());
+  const ssize_t n = channel_->Write(*tx_.cursor);
+  if (ABSL_PREDICT_FALSE(n < 0)) {
+    LOG(WARNING) << "worker #" << worker_id_
+                 << (tx_.control.HasInflight() ? " control write failed on "
+                                               : " write failed on ")
+                 << *channel_;
+    return false;
+  }
+  // Partial write / EAGAIN: pause until EPOLLOUT clears backpressure.
+  if (tx_.cursor->RemainingBytes() > 0) {
+    tx_.blocked = true;
+    return true;
+  }
+  if (tx_.payload_len > 0) {
+    metrics_.write.bytes.Add(tx_.payload_len);
+  }
+  if (ABSL_PREDICT_FALSE(tx_.traced_chunk.has_value())) {
+    tracer_.RecordTxWriteDone(*tx_.traced_chunk, traceTxWorkerId());
+  }
+  tx_.ResetFrame();
+  tx_.control.ReleaseBatch(tracker_);
+  return true;
+}
+
 bool TcpChannelSession::DriveTx(bool& has_more) {
   has_more = false;
   if (tx_.blocked) return true;
 
-  for (int sent = 0; sent < kWriteBudget; ++sent) {
-    // Stage the next frame if no partial write is in progress.
-    if (!tx_.cursor.has_value() && !prepareNextTx()) {
-      return true;
+  int sent = 0;
+  size_t payload_bytes = 0;
+  // Finish any partial frame already in flight before staging new work.
+  if (tx_.cursor.has_value()) {
+    const bool is_control = tx_.control.HasInflight();
+    const size_t frame_payload = tx_.payload_len;
+    if (!writeActiveTx()) return false;
+    if (tx_.blocked) return true;
+    if (!is_control) {
+      ++sent;
+      payload_bytes += frame_payload;
     }
-    const ssize_t n = channel_->Write(*tx_.cursor);
-    if (ABSL_PREDICT_FALSE(n < 0)) {
-      LOG(WARNING) << "worker #" << worker_id_ << " write failed on "
-                   << *channel_;
-      return false;
-    }
-    // Partial write / EAGAIN: pause until EPOLLOUT clears backpressure.
-    if (tx_.cursor->RemainingBytes() > 0) {
-      tx_.blocked = true;
-      return true;
-    }
-    if (tx_.payload_len > 0) {
-      metrics_.write.bytes.Add(tx_.payload_len);
-    }
-    if (ABSL_PREDICT_FALSE(tx_.traced_chunk.has_value())) {
-      tracer_.RecordTxWriteDone(*tx_.traced_chunk, traceTxWorkerId());
-    }
-    tx_.ResetFrame();
-    tx_.control.ReleaseBatch(tracker_);
+  }
+
+  // Flush coalesced control frames outside the data budget so queued ACKs never
+  // consume data frame slots or wait behind a completed partial chunk.
+  if (!flushControl()) return false;
+  if (tx_.blocked) return true;
+
+  while (sent < kWriteBudget && payload_bytes < kWriteByteBudget) {
+    if (!prepareNextDataTx()) return true;
+    const size_t frame_payload = tx_.payload_len;
+    if (!writeActiveTx()) return false;
+    if (tx_.blocked) return true;
+    ++sent;
+    payload_bytes += frame_payload;
   }
   // Hit fairness budget without blocking; caller should re-poll without sleep.
   has_more = true;
@@ -114,8 +161,14 @@ bool TcpChannelSession::DriveTx(bool& has_more) {
 
 bool TcpChannelSession::DriveRx(bool& has_more, const bool peer_closed) {
   has_more = false;
-  for (int steps = 0; steps < kReadBudget; ++steps) {
+  int data_steps = 0;
+  size_t data_bytes = 0;
+  int control_steps = 0;
+  while (data_steps < kReadBudget && data_bytes < kReadByteBudget &&
+         control_steps < kControlReadBudget) {
     size_t remaining = 0;
+    const bool reading_header =
+        std::holds_alternative<RxState::ReadingHeader>(rx_.phase);
     const ssize_t n = readOrDiscard(remaining);
     if (ABSL_PREDICT_FALSE(n < 0)) {
       LOG(WARNING) << "worker #" << worker_id_ << " read failed on "
@@ -129,8 +182,13 @@ bool TcpChannelSession::DriveRx(bool& has_more, const bool peer_closed) {
           VLOG(1) << "worker #" << worker_id_ << " peer closed " << *channel_;
           return false;
         }
-        // `TcpSocket::Recv`/`Discard` returns `n > 0` when EOF follows partial
-        // bytes; re-read so EOF is observed instead of stalling under EPOLLET.
+        // Partial bytes arrived ahead of EOF; charge them to the budget and
+        // keep reading so EOF is observed instead of stalling under
+        // edge-triggered epoll.
+        if (!reading_header) {
+          data_bytes += static_cast<size_t>(n);
+        }
+        ++data_steps;
         continue;
       }
       return true;
@@ -140,8 +198,19 @@ bool TcpChannelSession::DriveRx(bool& has_more, const bool peer_closed) {
     rx_.cursor.reset();
     if (auto* hdr = std::get_if<RxState::ReadingHeader>(&rx_.phase)) {
       if (ABSL_PREDICT_FALSE(!onHeader(*hdr))) return false;
+      // Header-only control frames (ACKs and failures) have no following
+      // payload; charge them to the separate control cap instead of the data
+      // budget.
+      if (std::holds_alternative<RxState::ReadingHeader>(rx_.phase)) {
+        ++control_steps;
+      } else {
+        ++data_steps;
+        if (n > 0) data_bytes += static_cast<size_t>(n);
+      }
     } else {
       onPayload();
+      ++data_steps;
+      if (n > 0) data_bytes += static_cast<size_t>(n);
     }
   }
   // Hit fairness budget before EAGAIN; caller must re-drive without sleeping.
@@ -178,15 +247,7 @@ void TcpChannelSession::abortInFlight() {
   tx_.ResetFrame();
 }
 
-bool TcpChannelSession::prepareNextTx() {
-  // 1. Flush all queued control frames together ahead of bulk data chunks.
-  if (const std::optional<IoVec> iov = tx_.control.TakeBatch();
-      iov.has_value()) {
-    const std::array<IoVec, 1> iovs = {*iov};
-    tx_.cursor.emplace(iovs);
-    return true;
-  }
-  // 2. Pull the next work item from the peer's queue.
+bool TcpChannelSession::prepareNextDataTx() {
   std::optional<ChunkClaim> claim = work_queue_.TryPull();
   if (!claim.has_value()) return false;
 

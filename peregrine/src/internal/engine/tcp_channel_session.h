@@ -69,15 +69,17 @@ class TcpChannelSession final {
   // Returns true iff control frames (ACK or failure) are waiting to be sent.
   bool HasPendingControl() const { return !tx_.control.Empty(); }
 
-  // Sends pending control frames and outgoing chunks until backpressure or the
-  // per-call write limit is reached. Sets `has_more` if more work remains;
-  // returns false on fatal write error.
+  // Sends pending control frames and outgoing data chunks until backpressure or
+  // the per-turn data frame or payload byte budget is reached. Indicates via
+  // the output flag when more work may remain; returns false on fatal write
+  // error.
   bool DriveTx(bool& has_more);
 
-  // Reads and processes incoming frames up to the per-call read limit until
-  // backpressure. Sets `has_more` if the limit was reached before EAGAIN. Pass
-  // `peer_closed = true` if the peer has closed its write side. Returns false
-  // on fatal error, protocol error, or EOF.
+  // Reads and processes incoming frames until backpressure or the per-turn
+  // data step, data byte, or control-frame budget is reached. Indicates via the
+  // output flag when a budget was reached before EAGAIN. Set the close flag
+  // when the peer has closed its write side. Returns false on fatal error,
+  // protocol error, or EOF.
   bool DriveRx(bool& has_more, bool peer_closed = false);
 
  private:
@@ -93,6 +95,8 @@ class TcpChannelSession final {
   class ControlBuffer {
    public:
     bool Empty() const { return pending_.empty() && inflight_.empty(); }
+
+    bool HasInflight() const { return !inflight_.empty(); }
 
     void AppendAck(DataHeader chunk,
                    std::shared_ptr<ActivePost> post = nullptr) {
@@ -222,8 +226,18 @@ class TcpChannelSession final {
     std::optional<IoVecCursor> cursor;
   };
 
-  // Stages the next outgoing frame to send. Returns false if idle.
-  bool prepareNextTx();
+  // Flushes coalesced control frames when the transmit path is idle with no
+  // partial frame in flight. Returns false on fatal write error.
+  bool flushControl();
+
+  // Drives the staged transmit cursor to completion, backpressure, or error,
+  // recording data metrics/traces and releasing any in-flight control batch on
+  // completion. Returns false on fatal write error.
+  bool writeActiveTx();
+
+  // Stages the next outgoing data or post-info frame from the peer queue.
+  // Returns false if idle.
+  bool prepareNextDataTx();
 
   // Stages a standalone `PostInfo` frame with no data payload (used for
   // `Op::kRead`).

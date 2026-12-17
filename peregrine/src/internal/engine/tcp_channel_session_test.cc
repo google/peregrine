@@ -189,6 +189,52 @@ class TcpChannelSessionTest : public ::testing::Test {
     return std::move(*state);
   }
 
+  std::shared_ptr<ActivePost> RegisterMultiRequestPost(
+      PostTracker& tracker, Byte* src, Byte* dst, size_t num_reqs,
+      size_t req_len, ActivePost::OnDone on_complete = nullptr) {
+    const uint32_t nchunks =
+        static_cast<uint32_t>((req_len - 1) / kChunkSize + 1);
+    std::vector<Request> reqs;
+    std::vector<RequestInfo> req_infos;
+    reqs.reserve(num_reqs);
+    req_infos.reserve(num_reqs);
+    for (size_t i = 0; i < num_reqs; ++i) {
+      Metadata meta = {};
+      meta[0] = static_cast<uint8_t>(i);
+      reqs.push_back(Request{
+          .op = Op::kWrite,
+          .laddr = src + i * req_len,
+          .raddr = dst != nullptr ? dst + i * req_len : nullptr,
+          .len = req_len,
+          .metadata = meta,
+      });
+      req_infos.push_back(RequestInfo{
+          .reqid = ReqId(static_cast<ReqId::ValueType>(i + 1)),
+          .nchunks = nchunks,
+          .raddr = addr_t(0),
+          .total_len = req_len,
+          .op = Op::kWrite,
+          .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+          .metadata = meta,
+      });
+    }
+    const PeerId& local_peer = &tracker == &tracker_a_ ? peer_a_ : peer_b_;
+    const PeerId& remote_peer = &tracker == &tracker_a_ ? peer_b_ : peer_a_;
+    const Handle handle(next_handle_++);
+    auto state = tracker.AddInitiator(handle, remote_peer, reqs, req_infos,
+                                      std::move(on_complete),
+                                      /*start_mono_us=*/0, TraceContext{});
+    EXPECT_TRUE(state.ok());
+    if (!state.ok()) return nullptr;
+    std::vector<Byte> post_info(
+        HeaderUtil::PostInfoFrameSize(req_infos.size()).value());
+    EXPECT_TRUE(HeaderUtil::SerializePostInfo((*state)->handle(), local_peer,
+                                              Metadata{}, req_infos,
+                                              absl::MakeSpan(post_info)));
+    (*state)->SetPostInfo(std::move(post_info));
+    return std::move(*state);
+  }
+
   uint32_t next_handle_ = 1;
   PeerId peer_a_;
   PeerId peer_b_;
@@ -393,24 +439,34 @@ TEST_F(TcpChannelSessionTest, DestructionReleasesInFlightPostWithoutFailingIt) {
 }
 
 TEST_F(TcpChannelSessionTest, DriveRxYieldsAtReadBudget) {
+  constexpr size_t kNumReqs = 20;
+  constexpr size_t kReqLen = 64;
+  std::vector<Byte> src(kNumReqs * kReqLen, 0x41);
+  std::vector<Byte> dst(src.size(), 0);
+
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata& req_meta) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst.data() + req_meta[0] * kReqLen, kReqLen);
+      });
+
   auto pipe = std::make_shared<Pipe>();
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, tracker_b_, metrics_b_,
-                             tracer_b_, /*worker_id=*/0);
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
 
-  // Queue 40 valid ACK headers (> kReadBudget = 32).
-  DataHeader ack = {};
-  ack.opcode = Opcode::kData;
-  ack.handle = Handle(77);
-  ack.len = 0;
-  ack.reqid = ReqId(1);
-  ack.index = chunk_t(0);
-  const std::string raw = HeaderUtil::Serialize(ack);
-  for (int i = 0; i < 40; ++i) {
-    pipe->a_to_b.insert(pipe->a_to_b.end(), raw.begin(), raw.end());
-  }
-
+  // Queue 20 small data frames (PostInfo + 20 Data = 42 steps > kReadBudget =
+  // 32, while total payload bytes remain well below kReadByteBudget).
+  queue_a_.Enqueue(RegisterMultiRequestPost(tracker_a_, src.data(), dst.data(),
+                                            kNumReqs, kReqLen));
   bool has_more = false;
+  do {
+    ASSERT_TRUE(sender.DriveTx(has_more));
+  } while (has_more);
+
   ASSERT_TRUE(receiver.DriveRx(has_more));
   EXPECT_TRUE(has_more);
   EXPECT_FALSE(pipe->a_to_b.empty());
@@ -418,6 +474,7 @@ TEST_F(TcpChannelSessionTest, DriveRxYieldsAtReadBudget) {
   ASSERT_TRUE(receiver.DriveRx(has_more));
   EXPECT_FALSE(has_more);
   EXPECT_TRUE(pipe->a_to_b.empty());
+  EXPECT_EQ(dst, src);
 }
 
 TEST_F(TcpChannelSessionTest, DriveRxClosesOnTruncatedFrameBeforePeerClose) {
@@ -540,24 +597,31 @@ TEST_F(TcpChannelSessionTest, TracedDuplicateChunkStampsDoneStatusInReAck) {
 }
 
 TEST_F(TcpChannelSessionTest, CoalescesMultipleAcksIntoSingleWrite) {
+  constexpr size_t kNumChunks = 8;
+  constexpr size_t kChunkLen = 64 * 1024;
+  const size_t len = kNumChunks * kChunkLen;
+  std::vector<Byte> src(len);
+  for (size_t i = 0; i < len; ++i) src[i] = static_cast<Byte>(i * 17 + 3);
+  std::vector<Byte> dst(len, 0);
+
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata& req_meta) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst.data() + req_meta[0] * kChunkLen, kChunkLen);
+      });
+
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
                            peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
                            /*worker_id=*/0);
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
                              tracer_b_, /*worker_id=*/1);
 
-  constexpr size_t kNumChunks = 8;
-  const size_t len = kNumChunks * kChunkSize;
-  std::vector<Byte> src(len);
-  for (size_t i = 0; i < len; ++i) src[i] = static_cast<Byte>(i * 17 + 3);
-  std::vector<Byte> dst(len, 0);
-  resolve_dst_b_ = absl::MakeSpan(dst);
-
   Status done_status = Status::kInProgress;
-  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src.data(), dst.data(), len,
-                                       [&](Status s) { done_status = s; }));
+  queue_a_.Enqueue(
+      RegisterMultiRequestPost(tracker_a_, src.data(), dst.data(), kNumChunks,
+                               kChunkLen, [&](Status s) { done_status = s; }));
 
   bool has_more = false;
   ASSERT_TRUE(sender.DriveTx(has_more));
@@ -581,27 +645,34 @@ TEST_F(TcpChannelSessionTest, CoalescesMultipleAcksIntoSingleWrite) {
 
 TEST_F(TcpChannelSessionTest,
        PartialControlWritePreservesInFlightBatchWhileQueueingMore) {
+  constexpr size_t kBatchChunks = 4;
+  constexpr size_t kChunkLen = 64 * 1024;
+  const size_t batch_len = kBatchChunks * kChunkLen;
+  std::vector<Byte> src1(batch_len, 0x7A);
+  std::vector<Byte> dst1(batch_len, 0);
+  std::vector<Byte> src2(batch_len, 0x3C);
+  std::vector<Byte> dst2(batch_len, 0);
+  Byte* active_dst = dst1.data();
+
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata& req_meta) -> absl::Span<Byte> {
+        return absl::MakeSpan(active_dst + req_meta[0] * kChunkLen, kChunkLen);
+      });
+
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
                            peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
                            /*worker_id=*/0);
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
                              tracer_b_, /*worker_id=*/1);
-
-  constexpr size_t kBatchChunks = 4;
-  const size_t batch_len = kBatchChunks * kChunkSize;
-  std::vector<Byte> src1(batch_len, 0x7A);
-  std::vector<Byte> dst1(batch_len, 0);
-  std::vector<Byte> src2(batch_len, 0x3C);
-  std::vector<Byte> dst2(batch_len, 0);
-  resolve_dst_b_ = absl::MakeSpan(dst1);
 
   Status status1 = Status::kInProgress;
   Status status2 = Status::kInProgress;
-  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src1.data(), dst1.data(),
-                                       src1.size(),
-                                       [&](Status s) { status1 = s; }));
+  queue_a_.Enqueue(RegisterMultiRequestPost(
+      tracker_a_, src1.data(), dst1.data(), kBatchChunks, kChunkLen,
+      [&](Status s) { status1 = s; }));
 
   // Deliver the first 4 chunks and stall mid-way through the 4-ACK batch.
   bool has_more = false;
@@ -618,10 +689,10 @@ TEST_F(TcpChannelSessionTest,
 
   // Send and receive 4 more chunks while the first control batch is blocked.
   pipe->max_write = Pipe::kDefaultMaxIo;
-  resolve_dst_b_ = absl::MakeSpan(dst2);
-  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src2.data(), dst2.data(),
-                                       src2.size(),
-                                       [&](Status s) { status2 = s; }));
+  active_dst = dst2.data();
+  queue_a_.Enqueue(RegisterMultiRequestPost(
+      tracker_a_, src2.data(), dst2.data(), kBatchChunks, kChunkLen,
+      [&](Status s) { status2 = s; }));
   ASSERT_TRUE(sender.DriveTx(has_more));
   ASSERT_TRUE(receiver.DriveRx(has_more));
   EXPECT_FALSE(has_more);
@@ -645,19 +716,26 @@ TEST_F(TcpChannelSessionTest,
 
 TEST_F(TcpChannelSessionTest,
        CoalescesControlBatchAheadOfOutgoingDataInSameTurn) {
+  constexpr size_t kNumChunks = 4;
+  constexpr size_t kChunkLen = 64 * 1024;
+  const size_t len_ab = kNumChunks * kChunkLen;
+  std::vector<Byte> src_ab(len_ab, 0x11);
+  std::vector<Byte> dst_ab(len_ab, 0);
+
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata& req_meta) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst_ab.data() + req_meta[0] * kChunkLen,
+                              kChunkLen);
+      });
+
   auto pipe = std::make_shared<Pipe>();
   TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
                            peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
                            /*worker_id=*/0);
   TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
-                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
                              tracer_b_, /*worker_id=*/1);
-
-  constexpr size_t kNumChunks = 4;
-  const size_t len_ab = kNumChunks * kChunkSize;
-  std::vector<Byte> src_ab(len_ab, 0x11);
-  std::vector<Byte> dst_ab(len_ab, 0);
-  resolve_dst_b_ = absl::MakeSpan(dst_ab);
 
   std::vector<Byte> src_ba(1024, 0x22);
   std::vector<Byte> dst_ba(src_ba.size(), 0);
@@ -665,10 +743,10 @@ TEST_F(TcpChannelSessionTest,
 
   Status status_ab = Status::kInProgress;
   Status status_ba = Status::kInProgress;
-  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src_ab.data(), dst_ab.data(),
-                                       src_ab.size(),
-                                       [&](Status s) { status_ab = s; }));
-  queue_b_.Enqueue(RegisterAndMakePost(tracker_b_, src_ba.data(), dst_ba.data(),
+  queue_a_.Enqueue(RegisterMultiRequestPost(
+      tracker_a_, src_ab.data(), dst_ab.data(), kNumChunks, kChunkLen,
+      [&](Status s) { status_ab = s; }));
+  queue_b_.Enqueue(RegisterAndMakePost(tracker_b, src_ba.data(), dst_ba.data(),
                                        src_ba.size(),
                                        [&](Status s) { status_ba = s; }));
 
@@ -1246,7 +1324,9 @@ TEST_F(TcpChannelSessionTest,
     // batch so post 1 sits in the in-flight control batch.
     bool has_more = false;
     pipe->max_write = 3 * kChunkSize;
-    ASSERT_TRUE(sender.DriveTx(has_more));
+    do {
+      ASSERT_TRUE(sender.DriveTx(has_more));
+    } while (has_more);
     pipe->max_read = 3 * kChunkSize;
     ASSERT_TRUE(receiver.DriveRx(has_more));
     pipe->max_write = 16;
@@ -1334,6 +1414,375 @@ TEST_F(TcpChannelSessionTest, MultiChannelRxCompletionWaitsForAllAckFlushes) {
   // Flushing receiver1's ACK completes the final pending chunk.
   ASSERT_TRUE(receiver1.DriveTx(has_more));
   EXPECT_EQ(recv_status, Status::kSuccess);
+}
+
+TEST_F(TcpChannelSessionTest, DriveTxYieldsAtByteBudget) {
+  auto pipe = std::make_shared<Pipe>();
+  pipe->max_write = 4 * kChunkSize;
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
+
+  const size_t len = 3 * kChunkSize;
+  std::vector<Byte> src(len, 0x2B);
+  std::vector<Byte> dst(len, 0);
+  resolve_dst_b_ = absl::MakeSpan(dst);
+  Status done_status = Status::kInProgress;
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src.data(), dst.data(), len,
+                                       [&](Status s) { done_status = s; }));
+
+  // Each DriveTx turn sends one full chunk (2 MiB) and yields without blocking.
+  bool has_more = false;
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  EXPECT_TRUE(has_more);
+  EXPECT_FALSE(sender.IsTxBlocked());
+  EXPECT_EQ(metrics_a_.write.bytes.Value(), kChunkSize);
+
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  EXPECT_TRUE(has_more);
+  EXPECT_EQ(metrics_a_.write.bytes.Value(), 2 * kChunkSize);
+
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  EXPECT_TRUE(has_more);
+  EXPECT_EQ(metrics_a_.write.bytes.Value(), 3 * kChunkSize);
+
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  EXPECT_FALSE(has_more);
+
+  Pump(sender, receiver, *pipe);
+  EXPECT_EQ(done_status, Status::kSuccess);
+  EXPECT_EQ(dst, src);
+}
+
+TEST_F(TcpChannelSessionTest, DriveTxYieldsAtFrameBudgetForSmallFrames) {
+  constexpr size_t kNumReqs = 20;
+  constexpr size_t kReqLen = 64;
+  std::vector<Byte> src(kNumReqs * kReqLen, 0x41);
+  std::vector<Byte> dst(src.size(), 0);
+
+  auto pipe = std::make_shared<Pipe>();
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  queue_a_.Enqueue(RegisterMultiRequestPost(tracker_a_, src.data(), dst.data(),
+                                            kNumReqs, kReqLen));
+
+  // Total payload (1280 B) is well under the byte cap, so DriveTx yields at the
+  // 16-frame cap and sends the remaining 4 frames on the next turn.
+  bool has_more = false;
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  EXPECT_TRUE(has_more);
+  EXPECT_EQ(metrics_a_.write.bytes.Value(), 16 * kReqLen);
+
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  EXPECT_FALSE(has_more);
+  EXPECT_EQ(metrics_a_.write.bytes.Value(), kNumReqs * kReqLen);
+}
+
+TEST_F(TcpChannelSessionTest, DriveTxControlBatchDoesNotConsumeDataByteBudget) {
+  auto pipe = std::make_shared<Pipe>();
+  pipe->max_write = 3 * kChunkSize;
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
+
+  std::vector<Byte> src_ab(1024, 0x11);
+  std::vector<Byte> dst_ab(src_ab.size(), 0);
+  resolve_dst_b_ = absl::MakeSpan(dst_ab);
+
+  std::vector<Byte> src_ba(kChunkSize, 0x22);
+  std::vector<Byte> dst_ba(src_ba.size(), 0);
+  resolve_dst_a_ = absl::MakeSpan(dst_ba);
+
+  Status status_ab = Status::kInProgress;
+  Status status_ba = Status::kInProgress;
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src_ab.data(), dst_ab.data(),
+                                       src_ab.size(),
+                                       [&](Status s) { status_ab = s; }));
+  queue_b_.Enqueue(RegisterAndMakePost(tracker_b_, src_ba.data(), dst_ba.data(),
+                                       src_ba.size(),
+                                       [&](Status s) { status_ba = s; }));
+
+  bool has_more = false;
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  ASSERT_TRUE(receiver.HasPendingControl());
+
+  // Flushing the queued ACK batch leaves the full 2 MiB data budget available
+  // for the outgoing chunk in the same DriveTx turn.
+  ASSERT_TRUE(receiver.DriveTx(has_more));
+  EXPECT_TRUE(has_more);
+  EXPECT_FALSE(receiver.HasPendingControl());
+  EXPECT_EQ(metrics_b_.write.bytes.Value(), kChunkSize);
+  EXPECT_EQ(pipe->b_to_a_writes, 2);
+
+  Pump(sender, receiver, *pipe);
+  EXPECT_EQ(status_ab, Status::kSuccess);
+  EXPECT_EQ(status_ba, Status::kSuccess);
+  EXPECT_EQ(dst_ab, src_ab);
+  EXPECT_EQ(dst_ba, src_ba);
+}
+
+TEST_F(TcpChannelSessionTest, DriveRxYieldsAtByteBudget) {
+  auto pipe = std::make_shared<Pipe>();
+  pipe->max_write = 4 * kChunkSize;
+  pipe->max_read = 4 * kChunkSize;
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
+
+  const size_t len = 3 * kChunkSize;
+  std::vector<Byte> src(len);
+  for (size_t i = 0; i < len; ++i) src[i] = static_cast<Byte>((i * 29) & 0xff);
+  std::vector<Byte> dst(len, 0);
+  resolve_dst_b_ = absl::MakeSpan(dst);
+
+  Status done_status = Status::kInProgress;
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src.data(), dst.data(), len,
+                                       [&](Status s) { done_status = s; }));
+
+  // Buffer all 3 chunks (6 MiB) in the pipe before driving RX.
+  bool has_more = false;
+  do {
+    ASSERT_TRUE(sender.DriveTx(has_more));
+  } while (has_more);
+
+  // First DriveRx reads 2 chunks (4 MiB byte budget) and yields with chunk 3
+  // still buffered in the pipe.
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  EXPECT_TRUE(has_more);
+  EXPECT_EQ(pipe->a_to_b.size(), HeaderUtil::kSize + kChunkSize);
+  EXPECT_TRUE(receiver.HasPendingControl());
+
+  // Second DriveRx finishes chunk 3 and drains the pipe.
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  EXPECT_FALSE(has_more);
+  EXPECT_TRUE(pipe->a_to_b.empty());
+
+  Pump(sender, receiver, *pipe);
+  EXPECT_EQ(done_status, Status::kSuccess);
+  EXPECT_EQ(dst, src);
+}
+
+TEST_F(TcpChannelSessionTest,
+       DriveTxControlBatchDoesNotConsumeDataFrameBudget) {
+  constexpr size_t kNumReqs = 20;
+  constexpr size_t kReqLen = 64;
+  std::vector<Byte> src_ab(128, 0x11);
+  std::vector<Byte> dst_ab(src_ab.size(), 0);
+  resolve_dst_b_ = absl::MakeSpan(dst_ab);
+
+  std::vector<Byte> src_ba(kNumReqs * kReqLen, 0x22);
+  std::vector<Byte> dst_ba(src_ba.size(), 0);
+
+  auto pipe = std::make_shared<Pipe>();
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
+
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src_ab.data(), dst_ab.data(),
+                                       src_ab.size()));
+  queue_b_.Enqueue(RegisterMultiRequestPost(tracker_b_, src_ba.data(),
+                                            dst_ba.data(), kNumReqs, kReqLen));
+
+  bool has_more = false;
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  ASSERT_TRUE(receiver.HasPendingControl());
+
+  // Flushing the queued ACK batch does not consume any of the 16 data-frame
+  // slots in the same DriveTx turn.
+  ASSERT_TRUE(receiver.DriveTx(has_more));
+  EXPECT_TRUE(has_more);
+  EXPECT_FALSE(receiver.HasPendingControl());
+  EXPECT_EQ(metrics_b_.write.bytes.Value(), 16 * kReqLen);
+  EXPECT_EQ(pipe->b_to_a_writes, 17);
+
+  ASSERT_TRUE(receiver.DriveTx(has_more));
+  EXPECT_FALSE(has_more);
+  EXPECT_EQ(metrics_b_.write.bytes.Value(), kNumReqs * kReqLen);
+}
+
+TEST_F(TcpChannelSessionTest,
+       DriveTxFlushesQueuedControlAfterFinishingPartialDataChunk) {
+  auto pipe = std::make_shared<Pipe>();
+  pipe->max_write = 3 * kChunkSize;
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b_, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
+
+  std::vector<Byte> src_ab(256, 0x11);
+  std::vector<Byte> dst_ab(src_ab.size(), 0);
+  resolve_dst_b_ = absl::MakeSpan(dst_ab);
+
+  std::vector<Byte> src_ba(kChunkSize, 0x22);
+  std::vector<Byte> dst_ba(src_ba.size(), 0);
+  resolve_dst_a_ = absl::MakeSpan(dst_ba);
+
+  Status status_ab = Status::kInProgress;
+  Status status_ba = Status::kInProgress;
+  queue_a_.Enqueue(RegisterAndMakePost(tracker_a_, src_ab.data(), dst_ab.data(),
+                                       src_ab.size(),
+                                       [&](Status s) { status_ab = s; }));
+  queue_b_.Enqueue(RegisterAndMakePost(tracker_b_, src_ba.data(), dst_ba.data(),
+                                       src_ba.size(),
+                                       [&](Status s) { status_ba = s; }));
+
+  // Stall receiver mid-way through a full 2 MiB chunk.
+  bool has_more = false;
+  pipe->max_write = 128;
+  ASSERT_TRUE(receiver.DriveTx(has_more));
+  ASSERT_TRUE(receiver.IsTxBlocked());
+
+  // Deliver incoming data so receiver queues an ACK while the chunk is stalled.
+  pipe->max_write = 3 * kChunkSize;
+  ASSERT_TRUE(sender.DriveTx(has_more));
+  ASSERT_TRUE(receiver.DriveRx(has_more));
+  ASSERT_TRUE(receiver.HasPendingControl());
+
+  // Finishing the stalled 2 MiB chunk fills the data byte budget, yet DriveTx
+  // still flushes the queued ACK batch immediately before yielding.
+  receiver.ClearTxBlocked();
+  ASSERT_TRUE(receiver.DriveTx(has_more));
+  EXPECT_TRUE(has_more);
+  EXPECT_FALSE(receiver.HasPendingControl());
+  EXPECT_EQ(metrics_b_.write.bytes.Value(), kChunkSize);
+
+  Pump(sender, receiver, *pipe);
+  EXPECT_EQ(status_ab, Status::kSuccess);
+  EXPECT_EQ(status_ba, Status::kSuccess);
+  EXPECT_EQ(dst_ab, src_ab);
+  EXPECT_EQ(dst_ba, src_ba);
+}
+
+TEST_F(TcpChannelSessionTest, DriveRxControlFramesDoNotConsumeDataBudget) {
+  constexpr size_t kNumAcks = 32;
+  constexpr size_t kAckReqLen = 64;
+  std::vector<Byte> src_ab(kNumAcks * kAckReqLen, 0x11);
+  std::vector<Byte> dst_ab(src_ab.size(), 0);
+
+  constexpr size_t kNumDataChunks = 2;
+  std::vector<Byte> src_ba(kNumDataChunks * kChunkSize, 0x22);
+  std::vector<Byte> dst_ba(src_ba.size(), 0);
+  resolve_dst_a_ = absl::MakeSpan(dst_ba);
+
+  PostTracker tracker_b(
+      metrics_b_, tracer_b_, /*recv_cb=*/nullptr,
+      [&](const Metadata&, const Metadata& req_meta) -> absl::Span<Byte> {
+        return absl::MakeSpan(dst_ab.data() + req_meta[0] * kAckReqLen,
+                              kAckReqLen);
+      });
+
+  auto pipe = std::make_shared<Pipe>();
+  pipe->max_write = 4 * kChunkSize;
+  pipe->max_read = 4 * kChunkSize;
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+  TcpChannelSession receiver(std::make_unique<FakeStreamChannel>(pipe, false),
+                             peer_a_, queue_b_, tracker_b, metrics_b_,
+                             tracer_b_, /*worker_id=*/1);
+
+  Status status_ab = Status::kInProgress;
+  Status status_ba = Status::kInProgress;
+  queue_a_.Enqueue(RegisterMultiRequestPost(tracker_a_, src_ab.data(),
+                                            dst_ab.data(), kNumAcks, kAckReqLen,
+                                            [&](Status s) { status_ab = s; }));
+  queue_b_.Enqueue(RegisterAndMakePost(tracker_b, src_ba.data(), dst_ba.data(),
+                                       src_ba.size(),
+                                       [&](Status s) { status_ba = s; }));
+
+  // Send all 32 small requests A -> B and receive them on B so B queues 32
+  // ACKs.
+  bool has_more = false;
+  do {
+    ASSERT_TRUE(sender.DriveTx(has_more));
+  } while (has_more);
+  do {
+    ASSERT_TRUE(receiver.DriveRx(has_more));
+  } while (has_more);
+  ASSERT_TRUE(receiver.HasPendingControl());
+
+  // Flush the 32 ACKs and both 2 MiB chunks B -> A into the pipe.
+  do {
+    ASSERT_TRUE(receiver.DriveTx(has_more));
+  } while (has_more);
+
+  // A single DriveRx turn on A drains all 32 ACKs and both 2 MiB chunks
+  // without the ACKs exhausting the 32-step data budget.
+  ASSERT_TRUE(sender.DriveRx(has_more));
+  EXPECT_TRUE(has_more);
+  EXPECT_EQ(status_ab, Status::kSuccess);
+  EXPECT_TRUE(pipe->b_to_a.empty());
+  EXPECT_EQ(dst_ba, src_ba);
+
+  Pump(sender, receiver, *pipe);
+  EXPECT_EQ(status_ba, Status::kSuccess);
+  EXPECT_EQ(dst_ab, src_ab);
+}
+
+TEST_F(TcpChannelSessionTest, DriveRxYieldsAtControlBudget) {
+  constexpr size_t kNumAcks = 140;
+  constexpr size_t kReqLen = 64;
+  std::vector<Byte> src(kNumAcks * kReqLen, 0x33);
+  std::vector<Byte> dst(src.size(), 0);
+
+  auto pipe = std::make_shared<Pipe>();
+  TcpChannelSession sender(std::make_unique<FakeStreamChannel>(pipe, true),
+                           peer_b_, queue_a_, tracker_a_, metrics_a_, tracer_a_,
+                           /*worker_id=*/0);
+
+  Status done_status = Status::kInProgress;
+  Handle handle = kInvalidHandle;
+  {
+    auto post =
+        RegisterMultiRequestPost(tracker_a_, src.data(), dst.data(), kNumAcks,
+                                 kReqLen, [&](Status s) { done_status = s; });
+    ASSERT_NE(post, nullptr);
+    handle = post->handle();
+  }
+
+  // Inject 140 serialized 64-byte ACK headers directly into the inbound pipe.
+  for (size_t i = 0; i < kNumAcks; ++i) {
+    DataHeader ack = {};
+    ack.opcode = Opcode::kData;
+    ack.handle = handle;
+    ack.len = 0;
+    ack.reqid = ReqId(static_cast<ReqId::ValueType>(i + 1));
+    ack.index = chunk_t(0);
+    ack.byte_offset = 0;
+    std::array<Byte, HeaderUtil::kSize> buf;
+    HeaderUtil::Serialize(ack, buf);
+    pipe->b_to_a.insert(pipe->b_to_a.end(), buf.begin(), buf.end());
+  }
+
+  // First DriveRx caps control frames at 128 and yields with 12 ACKs left.
+  bool has_more = false;
+  ASSERT_TRUE(sender.DriveRx(has_more));
+  EXPECT_TRUE(has_more);
+  EXPECT_EQ(done_status, Status::kInProgress);
+  EXPECT_EQ(pipe->b_to_a.size(), (kNumAcks - 128) * HeaderUtil::kSize);
+
+  // Second DriveRx finishes the remaining 12 ACKs and completes the post.
+  ASSERT_TRUE(sender.DriveRx(has_more));
+  EXPECT_FALSE(has_more);
+  EXPECT_TRUE(pipe->b_to_a.empty());
+  EXPECT_EQ(done_status, Status::kSuccess);
 }
 
 }  // namespace
