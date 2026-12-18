@@ -1,5 +1,6 @@
 """Reusable multi-node 4-phase barrier session coordinator."""
 
+import collections
 from collections.abc import Mapping, Sequence
 from concurrent import futures
 import dataclasses
@@ -68,7 +69,7 @@ class _ManagedNodeProcess:
     self.workload_done_payload: dict[str, Any] | None = None
     self.node_done_payload: dict[str, Any] | None = None
     self.samples: list[dict[str, Any]] = []
-    self.stderr_lines: list[str] = []
+    self.stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
     self.error: str | None = None
     self._stderr_thread = threading.Thread(
         target=self._read_stderr_loop, daemon=True
@@ -86,7 +87,7 @@ class _ManagedNodeProcess:
     try:
       for raw_line in self.proc.stderr:
         line = raw_line.rstrip()
-        if line and len(self.stderr_lines) < 200:
+        if line:
           self.stderr_lines.append(line)
     except OSError:
       pass
@@ -131,7 +132,7 @@ class _ManagedNodeProcess:
 
     rc = self.proc.poll()
     if not self.ready_event.is_set() or not self.node_done_event.is_set():
-      stderr_tail = "\n".join(self.stderr_lines[-20:])
+      stderr_tail = "\n".join(list(self.stderr_lines)[-20:])
       self.error = (
           f"Node {self.label} ({self.host}) exited prematurely (rc={rc}):"
           f" {stderr_tail}"
@@ -143,7 +144,7 @@ class _ManagedNodeProcess:
   def debug_summary(self) -> str:
     """Returns a diagnostic summary of recent samples and stderr lines."""
     last_sample = self.samples[-1] if self.samples else None
-    stderr_tail = "\n  ".join(self.stderr_lines[-10:])
+    stderr_tail = "\n  ".join(list(self.stderr_lines)[-10:])
     return (
         f"{self.label} ({self.host}): samples={len(self.samples)},"
         f" last_sample={last_sample}, stderr_tail=[\n  {stderr_tail}\n]"
@@ -252,7 +253,9 @@ def _wait_for_nodes_ready(
   target_entries: list[str] = []
   for p in procs:
     if not p.ready_event.wait(timeout=timeout_sec):
-      raise RuntimeError(f"Timed out waiting for {p.label} NODE_READY")
+      raise RuntimeError(
+          f"Timed out waiting for {p.label} NODE_READY: {p.debug_summary()}"
+      )
     if p.error or p.ready_payload is None:
       raise RuntimeError(p.error or f"{p.label} failed during init")
     targets = p.ready_payload["targets"]

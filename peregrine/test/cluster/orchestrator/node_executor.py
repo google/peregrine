@@ -281,7 +281,8 @@ class NodeExecutor:
     quoted_cmd = " ".join(shlex.quote(x) for x in [binary_path, *args])
     remote_cmd = (
         "echo $$ 2>/dev/null >/dev/cgroup/memory/cgroup.procs || true; "
-        f"ulimit -n {int(target_nofile)} 2>/dev/null || true; exec {quoted_cmd}"
+        f"ulimit -Sn {int(target_nofile)} 2>/dev/null || true; "
+        f"exec {quoted_cmd}"
     )
     return subprocess.Popen(
         self._build_ssh_cmd(host, remote_cmd),

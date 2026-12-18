@@ -242,6 +242,24 @@ class NodeExecutorTest(absltest.TestCase):
           cleanup_argv[4], "rm -rf /tmp/peregrine_traces_test1234"
       )
 
+  def test_spawn_node_remote_sets_soft_nofile_only(self):
+    executor = node_executor.NodeExecutor(
+        ssh_cmd="ssh -p 2222", remote_dir="/tmp", session_id="test1234"
+    )
+    fake_proc = mock.MagicMock()
+    with mock.patch.object(
+        node_executor.subprocess, "Popen", return_value=fake_proc
+    ) as mock_popen:
+      executor.spawn_node(
+          "remote-host-1",
+          "/tmp/peregrine_node_test1234",
+          ["--num_instances=1000"],
+          target_nofile=65536,
+      )
+      called_argv = mock_popen.call_args[0][0]
+      self.assertIn("ulimit -Sn 65536", called_argv[4])
+      self.assertNotIn("ulimit -n ", called_argv[4])
+
 
 if __name__ == "__main__":
   absltest.main()

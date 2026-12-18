@@ -81,9 +81,9 @@ def compute_requirements(
   tcp_max_syn_backlog = max(1024, c_in, min_somaxconn)
   netdev_max_backlog = max(1000, c_in)
   ephemeral_ports = 2 * p_node + c_out + 1024
-  vm_max_map_count = 20 * p_node + 4 * c_in
-  kernel_threads_max = 20 * p_node + 4 * c_in
-  ulimit_nofile = 16 * p_node + 4 * (c_in + c_out) + 1024
+  vm_max_map_count = 40 * p_node + 4 * c_in
+  kernel_threads_max = 40 * p_node + 4 * c_in
+  ulimit_nofile = 96 * p_node + 4 * (c_in + c_out) + 1024
 
   return NodeRequirements(
       somaxconn=somaxconn,

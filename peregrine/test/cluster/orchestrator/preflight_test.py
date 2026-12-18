@@ -20,6 +20,18 @@ class PreflightTest(absltest.TestCase):
     self.assertGreaterEqual(req.tcp_max_syn_backlog, 1000)
     self.assertGreaterEqual(req.ulimit_nofile, 20000)
 
+  def test_compute_requirements_fan_out_1000_covers_eager_workers(self):
+    req = preflight.compute_requirements(
+        num_client_nodes=1,
+        clients_per_node=1,
+        num_server_nodes=1,
+        servers_per_node=1000,
+        conn=8,
+        traffic_pattern="all_to_all",
+    )
+    self.assertGreaterEqual(req.ulimit_nofile, 96000)
+    self.assertGreaterEqual(req.kernel_threads_max, 40000)
+
   def test_parse_and_evaluate_node_passes_when_limits_sufficient(self):
     req = preflight.compute_requirements(
         num_client_nodes=1,
