@@ -17,6 +17,8 @@
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "peregrine/src/api/transport_types.h"
@@ -103,9 +105,10 @@ void InterleaveByRail(absl::InlinedVector<Worker*, 16>& workers) {
 }  // namespace
 
 std::unique_ptr<TransferManager> TransferManager::Create(
-    const Config& config, HostInfo& self, PostTracker& tracker,
-    EngineMetrics& metrics, TraceRecorder& tracer,
-    GetPeerHostInfoFn get_peer_host_info_fn,
+    const Config& config, HostInfo& self, EngineMetrics& metrics,
+    TraceRecorder& tracer, GetPeerHostInfoFn get_peer_host_info_fn,
+    RecvPostCallback recv_post_callback,
+    ResolveAddrCallback resolve_addr_callback,
     InvalidatePeerHostInfoFn invalidate_peer_host_info_fn) {
   std::unique_ptr<PeerConnector> peer_connector = PeerConnector::Create(
       config, self, metrics, tracer, std::move(get_peer_host_info_fn),
@@ -115,8 +118,9 @@ std::unique_ptr<TransferManager> TransferManager::Create(
     return nullptr;
   }
 
-  auto tm = absl::WrapUnique(new TransferManager(self, tracker, metrics, tracer,
-                                                 std::move(peer_connector)));
+  auto tm = absl::WrapUnique(new TransferManager(
+      self, metrics, tracer, std::move(recv_post_callback),
+      std::move(resolve_addr_callback), std::move(peer_connector)));
   if (ABSL_PREDICT_FALSE(!tm->initWorkers())) {
     LOG(ERROR) << "failed to initialize workers";
     return nullptr;
@@ -129,13 +133,16 @@ std::unique_ptr<TransferManager> TransferManager::Create(
   return tm;
 }
 
-TransferManager::TransferManager(const HostInfo& self, PostTracker& tracker,
-                                 EngineMetrics& metrics, TraceRecorder& tracer,
+TransferManager::TransferManager(const HostInfo& self, EngineMetrics& metrics,
+                                 TraceRecorder& tracer,
+                                 RecvPostCallback recv_cb,
+                                 ResolveAddrCallback resolve_cb,
                                  std::unique_ptr<PeerConnector> peer_connector)
     : self_(self),
-      tracker_(tracker),
       metrics_(metrics),
       tracer_(tracer),
+      recv_cb_(std::move(recv_cb)),
+      resolve_cb_(std::move(resolve_cb)),
       peer_connector_(std::move(peer_connector)) {}
 
 bool TransferManager::initWorkers() {
@@ -187,6 +194,20 @@ TransferManager::~TransferManager() {
   peer_connector_.reset();
 }
 
+absl::StatusOr<std::shared_ptr<ActivePost>> TransferManager::AddInitiator(
+    const PeerId& peer, const Handle handle,
+    const absl::Span<const Request> reqs,
+    const absl::Span<const RequestInfo> req_infos,
+    ActivePost::OnDone on_complete, const uint64_t start_mono_us,
+    const TraceContext& trace_ctx) {
+  if (ABSL_PREDICT_FALSE(!peer.HasNonzeroIpPort())) {
+    return absl::InvalidArgumentError("invalid peer endpoint");
+  }
+  return getOrCreatePeerState(peer).tracker.AddInitiator(
+      handle, reqs, req_infos, std::move(on_complete), start_mono_us,
+      trace_ctx);
+}
+
 void TransferManager::Submit(std::shared_ptr<ActivePost> post,
                              const Metadata& metadata,
                              const absl::Span<const RequestInfo> req_infos) {
@@ -195,30 +216,31 @@ void TransferManager::Submit(std::shared_ptr<ActivePost> post,
   // 1. Serialize the post header before enqueueing on the peer.
   const PeerId peer = post->peer();
   const Handle handle = post->handle();
+  PeerState& state = getOrCreatePeerState(peer);
   const std::optional<size_t> frame_size =
       HeaderUtil::PostInfoFrameSize(req_infos.size());
   if (ABSL_PREDICT_FALSE(!frame_size.has_value())) {
-    tracker_.Fail(peer, handle, post->is_initiator());
+    state.tracker.Fail(handle, post->is_initiator());
     return;
   }
   std::vector<Byte> post_info(*frame_size);
   if (ABSL_PREDICT_FALSE(!HeaderUtil::SerializePostInfo(
           handle, self_.control_plane_listener, metadata, req_infos,
           absl::MakeSpan(post_info)))) {
-    tracker_.Fail(peer, handle, post->is_initiator());
+    state.tracker.Fail(handle, post->is_initiator());
     return;
   }
   post->SetPostInfo(std::move(post_info));
 
   // 2. Enqueue on the peer's hot-path queue and wake active workers or request
   //    cold-start connection setup.
-  enqueuePost(getOrCreatePeerQueue(peer), peer, std::move(post));
+  enqueuePost(state, peer, std::move(post));
 }
 
 void TransferManager::Cancel(const PeerId& peer, const Handle handle,
                              const std::optional<bool> is_initiator) {
-  if (PeerQueue* pq = findPeerQueue(peer); pq != nullptr) {
-    pq->work_queue.Purge(handle, is_initiator);
+  if (PeerState* state = findPeerState(peer); state != nullptr) {
+    state->work_queue.Purge(handle, is_initiator);
   }
 }
 
@@ -227,24 +249,31 @@ size_t TransferManager::NumWorkersForRail(const int32_t rail_id) const {
   return it == rail_workers_.end() ? 0 : it->second.size();
 }
 
-TransferManager::PeerQueue& TransferManager::getOrCreatePeerQueue(
+TransferManager::PeerState& TransferManager::getOrCreatePeerState(
     const PeerId& peer) {
-  absl::MutexLock lock(peer_queues_mu_);
-  std::unique_ptr<PeerQueue>& pq = peer_queues_[peer];
-  if (pq == nullptr) {
-    pq = std::make_unique<PeerQueue>(
+  {
+    absl::ReaderMutexLock lock(peer_states_mu_);
+    if (const auto it = peer_states_.find(peer); it != peer_states_.end()) {
+      return *it->second;
+    }
+  }
+  absl::MutexLock lock(peer_states_mu_);
+  std::unique_ptr<PeerState>& state = peer_states_[peer];
+  if (state == nullptr) {
+    state = std::make_unique<PeerState>(
+        peer, metrics_, tracer_, &recv_cb_, &resolve_cb_,
         absl::HashOf(self_.control_plane_listener, peer));
   }
-  return *pq;
+  return *state;
 }
 
-TransferManager::PeerQueue* TransferManager::findPeerQueue(const PeerId& peer) {
-  absl::MutexLock lock(peer_queues_mu_);
-  const auto it = peer_queues_.find(peer);
-  return it == peer_queues_.end() ? nullptr : it->second.get();
+TransferManager::PeerState* TransferManager::findPeerState(const PeerId& peer) {
+  absl::ReaderMutexLock lock(peer_states_mu_);
+  const auto it = peer_states_.find(peer);
+  return it == peer_states_.end() ? nullptr : it->second.get();
 }
 
-void TransferManager::enqueuePost(PeerQueue& pq, const PeerId& peer,
+void TransferManager::enqueuePost(PeerState& state, const PeerId& peer,
                                   std::shared_ptr<ActivePost> post) {
   const Handle handle = post->handle();
   const TraceContext trace_ctx = post->trace_ctx();
@@ -252,16 +281,16 @@ void TransferManager::enqueuePost(PeerQueue& pq, const PeerId& peer,
   size_t wake_start = 0;
   bool need_connect = false;
   {
-    absl::MutexLock lock(pq.mu);
+    absl::MutexLock lock(state.mu);
     // Skip posts already failed by a concurrent teardown between registration
-    // and enqueue; `post` drops after `pq.mu` releases.
+    // and enqueue; `post` drops after `state.mu` releases.
     if (ABSL_PREDICT_FALSE(!post->IsInProgress())) return;
-    pq.work_queue.Enqueue(std::move(post));
-    to_wake.assign(pq.workers.begin(), pq.workers.end());
+    state.work_queue.Enqueue(std::move(post));
+    to_wake.assign(state.workers.begin(), state.workers.end());
     if (!to_wake.empty()) {
-      wake_start = pq.next_wake++ % to_wake.size();
-    } else if (!pq.connect_requested) {
-      pq.connect_requested = true;
+      wake_start = state.next_wake++ % to_wake.size();
+    } else if (!state.connect_requested) {
+      state.connect_requested = true;
       need_connect = true;
     }
   }
@@ -280,25 +309,25 @@ ChannelId TransferManager::onChannelReady(const PeerId& peer,
                                           std::unique_ptr<Channel> ch) {
   Worker* worker = pickWorker(peer, local_rail_id);
   DCHECK(worker != nullptr);
-  PeerQueue& pq = getOrCreatePeerQueue(peer);
+  PeerState& state = getOrCreatePeerState(peer);
 
   // Publish the worker on the hot-path wake list before handing off the
   // session so any concurrent submit either precedes `AddChannel()`'s initial
   // TX schedule or observes this worker and wakes it.
   {
-    absl::MutexLock lock(pq.mu);
-    if (std::find(pq.workers.begin(), pq.workers.end(), worker) ==
-        pq.workers.end()) {
-      pq.workers.push_back(worker);
-      if (rail_workers_.size() > 1) InterleaveByRail(pq.workers);
+    absl::MutexLock lock(state.mu);
+    if (std::find(state.workers.begin(), state.workers.end(), worker) ==
+        state.workers.end()) {
+      state.workers.push_back(worker);
+      if (rail_workers_.size() > 1) InterleaveByRail(state.workers);
     }
-    pq.connect_requested = false;
+    state.connect_requested = false;
   }
 
   auto session = std::make_unique<TcpChannelSession>(
-      std::move(ch), peer, pq.work_queue, tracker_, metrics_, tracer_,
-      worker->id(), [this, &pq, peer](std::shared_ptr<ActivePost> post) {
-        enqueuePost(pq, peer, std::move(post));
+      std::move(ch), peer, state.work_queue, state.tracker, metrics_, tracer_,
+      worker->id(), [this, &state, peer](std::shared_ptr<ActivePost> post) {
+        enqueuePost(state, peer, std::move(post));
       });
   const ChannelId id = worker->AddChannel(std::move(session));
   DCHECK_NE(id, kInvalidChannelId);
@@ -327,16 +356,16 @@ void TransferManager::onPeerDead(const PeerId& peer) {
     }
     peer_channels_.erase(it);
   }
-  if (PeerQueue* pq = findPeerQueue(peer); pq != nullptr) {
+  if (PeerState* state = findPeerState(peer); state != nullptr) {
     // Declared before the lock so `~ActivePost()` callbacks run unlocked.
     std::vector<std::shared_ptr<ActivePost>> to_drop;
     {
-      absl::MutexLock lock(pq->mu);
-      pq->workers.clear();
-      pq->connect_requested = false;
-      to_drop = pq->work_queue.Drain();
+      absl::MutexLock lock(state->mu);
+      state->workers.clear();
+      state->connect_requested = false;
+      to_drop = state->work_queue.Drain();
       std::vector<std::shared_ptr<ActivePost>> evicted =
-          tracker_.FailPeer(peer);
+          state->tracker.FailAll();
       to_drop.insert(to_drop.end(), std::make_move_iterator(evicted.begin()),
                      std::make_move_iterator(evicted.end()));
     }

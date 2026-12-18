@@ -33,7 +33,6 @@
 #include "peregrine/src/internal/engine/channel_manager.h"
 #include "peregrine/src/internal/engine/connection_planner.h"
 #include "peregrine/src/internal/engine/peer_discovery.h"
-#include "peregrine/src/internal/engine/post_tracker.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
 #include "peregrine/src/internal/trace/trace_context.h"
 #include "peregrine/src/internal/trace/trace_event.h"
@@ -50,15 +49,14 @@ constexpr absl::Duration kWaitTimeout = absl::Seconds(10);
 
 class TransferManagerTest : public ::testing::Test {
  protected:
-  TransferManagerTest()
-      : tracer_(TraceConfig{.sample_every_n = 0}), tracker_(metrics_, tracer_) {
+  TransferManagerTest() : tracer_(TraceConfig{.sample_every_n = 0}) {
     self_.control_plane_listener = Endpoint::Create("127.0.0.1:10000");
     self_.tcp_nics = {{.rail_id = 0, .if_name = "lo"}};
   }
 
   std::unique_ptr<TransferManager> CreateTransferManager(
       GetPeerHostInfoFn lookup) {
-    return TransferManager::Create(Config{}, self_, tracker_, metrics_, tracer_,
+    return TransferManager::Create(Config{}, self_, metrics_, tracer_,
                                    std::move(lookup));
   }
 
@@ -75,9 +73,9 @@ class TransferManagerTest : public ::testing::Test {
         .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
     }};
     const Handle handle(next_handle_++);
-    auto state = tracker_.AddInitiator(handle, peer, reqs, req_infos,
-                                       std::move(on_complete),
-                                       /*start_mono_us=*/0, trace_ctx);
+    auto state = tm.AddInitiator(peer, handle, reqs, req_infos,
+                                 std::move(on_complete),
+                                 /*start_mono_us=*/0, trace_ctx);
     EXPECT_TRUE(state.ok());
     if (!state.ok()) return kInvalidHandle;
     tm.Submit(std::move(*state), Metadata{}, req_infos);
@@ -89,7 +87,6 @@ class TransferManagerTest : public ::testing::Test {
   EngineMetrics metrics_;
   EngineMetrics peer_metrics_;
   TraceRecorder tracer_;
-  PostTracker tracker_;
   std::array<Byte, 64> buf_ = {};
 };
 
@@ -99,11 +96,11 @@ TEST_F(TransferManagerTest, CreateRejectsInvalidArguments) {
   };
   Config invalid_cfg;
   invalid_cfg.num_conns_per_peer = 0;
-  EXPECT_EQ(TransferManager::Create(invalid_cfg, self_, tracker_, metrics_,
-                                    tracer_, dummy),
-            nullptr);
-  EXPECT_EQ(TransferManager::Create(Config{}, self_, tracker_, metrics_,
-                                    tracer_, /*get_peer_host_info_fn=*/nullptr),
+  EXPECT_EQ(
+      TransferManager::Create(invalid_cfg, self_, metrics_, tracer_, dummy),
+      nullptr);
+  EXPECT_EQ(TransferManager::Create(Config{}, self_, metrics_, tracer_,
+                                    /*get_peer_host_info_fn=*/nullptr),
             nullptr);
 }
 
@@ -298,7 +295,7 @@ TEST_F(TransferManagerTest, SubmitConnectsUsingActiveListenerRails) {
   });
 
   auto tm = TransferManager::Create(
-      cfg, local_info, tracker_, metrics_, tracer_,
+      cfg, local_info, metrics_, tracer_,
       [&](const PeerId&) -> absl::StatusOr<HostInfo> { return peer_info; });
   ASSERT_THAT(tm, NotNull());
 
@@ -328,7 +325,7 @@ TEST_F(TransferManagerTest, ColdStartTracedSubmitRecordsConnSetupStages) {
       });
 
   auto tm = TransferManager::Create(
-      cfg, self_, tracker_, metrics_, tracer_,
+      cfg, self_, metrics_, tracer_,
       [&](const PeerId&) -> absl::StatusOr<HostInfo> { return peer_info; });
   ASSERT_THAT(tm, NotNull());
 
@@ -377,7 +374,7 @@ TEST_F(TransferManagerTest, TcpConnectFailureRecordsConnectAndWriteErrors) {
   ASSERT_FALSE(closed_peer.data_plane_listeners.empty());
 
   auto tm = TransferManager::Create(
-      cfg, self_, tracker_, metrics_, tracer_,
+      cfg, self_, metrics_, tracer_,
       [&](const PeerId&) -> absl::StatusOr<HostInfo> { return closed_peer; });
   ASSERT_THAT(tm, NotNull());
 
@@ -415,7 +412,7 @@ TEST_F(TransferManagerTest, ReconnectsAfterAllChannelsClose) {
   absl::Mutex lookup_mu;
   int lookup_count = 0;
   auto tm =
-      TransferManager::Create(cfg, self_, tracker_, metrics_, tracer_,
+      TransferManager::Create(cfg, self_, metrics_, tracer_,
                               [&](const PeerId&) -> absl::StatusOr<HostInfo> {
                                 absl::MutexLock lock(lookup_mu);
                                 ++lookup_count;
@@ -486,7 +483,7 @@ TEST_F(TransferManagerTest,
   absl::Notification write1_failed;
   Status write1_status = Status::kInProgress;
   auto tm =
-      TransferManager::Create(cfg, self_, tracker_, metrics_, tracer_,
+      TransferManager::Create(cfg, self_, metrics_, tracer_,
                               [&](const PeerId&) -> absl::StatusOr<HostInfo> {
                                 int call = 0;
                                 {
@@ -582,7 +579,7 @@ TEST_F(TransferManagerTest, InboundArrivalDuringBlockedLookupSkipsOutbound) {
   absl::Notification in_lookup;
   absl::Notification release_lookup;
   auto tm =
-      TransferManager::Create(cfg, self_, tracker_, metrics_, tracer_,
+      TransferManager::Create(cfg, self_, metrics_, tracer_,
                               [&](const PeerId&) -> absl::StatusOr<HostInfo> {
                                 in_lookup.Notify();
                                 release_lookup.WaitForNotification();
@@ -642,7 +639,7 @@ TEST_F(TransferManagerTest,
   absl::Notification write_failed;
   Status write_status = Status::kInProgress;
   auto tm =
-      TransferManager::Create(cfg, self_, tracker_, metrics_, tracer_,
+      TransferManager::Create(cfg, self_, metrics_, tracer_,
                               [&](const PeerId&) -> absl::StatusOr<HostInfo> {
                                 absl::MutexLock lock(lookup_mu);
                                 ++lookup_count;
@@ -759,7 +756,7 @@ TEST_F(TransferManagerTest, PartialConnectFailureKeepsPeerAlive) {
   peer_info.data_plane_listeners.push_back(std::move(dead_listener));
 
   auto tm = TransferManager::Create(
-      cfg, local_info, tracker_, metrics_, tracer_,
+      cfg, local_info, metrics_, tracer_,
       [&](const PeerId&) -> absl::StatusOr<HostInfo> { return peer_info; });
   ASSERT_THAT(tm, NotNull());
 
@@ -815,7 +812,7 @@ TEST_F(TransferManagerTest, FailsSentButUnackedPostWhenLastChannelCloses) {
       });
 
   auto tm = TransferManager::Create(
-      cfg, self_, tracker_, metrics_, tracer_,
+      cfg, self_, metrics_, tracer_,
       [&](const PeerId&) -> absl::StatusOr<HostInfo> { return peer_info; });
   ASSERT_THAT(tm, NotNull());
 
@@ -864,7 +861,7 @@ TEST_F(TransferManagerTest, LoopbackWorkerCountIsCappedIndependentlyOfConns) {
   cfg.num_conns_per_peer = 16;
   cfg.allowed_devices = {"lo"};
   auto tm =
-      TransferManager::Create(cfg, self_, tracker_, metrics_, tracer_,
+      TransferManager::Create(cfg, self_, metrics_, tracer_,
                               [](const PeerId&) -> absl::StatusOr<HostInfo> {
                                 return absl::UnavailableError("unused");
                               });
@@ -905,7 +902,7 @@ struct InboundPeer {
 
 // Probes which local worker owns a connected peer channel by registering a
 // traced 1-chunk write and sending its ACK directly over that channel.
-int ProbeChannelWorker(PostTracker& tracker, TraceRecorder& tracer,
+int ProbeChannelWorker(TransferManager& tm, TraceRecorder& tracer,
                        uint32_t& next_handle, std::array<Byte, 64>& buf,
                        Channel& peer_ch, const PeerId& peer) {
   const Handle handle(next_handle++);
@@ -920,8 +917,8 @@ int ProbeChannelWorker(PostTracker& tracker, TraceRecorder& tracer,
   }};
   absl::Notification done;
   {
-    auto state = tracker.AddInitiator(
-        handle, peer, reqs, req_infos, [&](Status) { done.Notify(); },
+    auto state = tm.AddInitiator(
+        peer, handle, reqs, req_infos, [&](Status) { done.Notify(); },
         /*start_mono_us=*/0, TraceContext(/*is_traced=*/true));
     EXPECT_TRUE(state.ok());
   }
@@ -951,7 +948,7 @@ TEST_F(TransferManagerTest,
   Config cfg;
   cfg.allowed_devices = {"lo"};
   auto tm =
-      TransferManager::Create(cfg, self_, tracker_, metrics_, tracer_,
+      TransferManager::Create(cfg, self_, metrics_, tracer_,
                               [](const PeerId&) -> absl::StatusOr<HostInfo> {
                                 return absl::UnavailableError("unused");
                               });
@@ -964,7 +961,7 @@ TEST_F(TransferManagerTest,
   ASSERT_NO_FATAL_FAILURE(peer_b.Init(cfg, "127.0.0.1:20020", peer_metrics_));
 
   auto probe = [&](InboundPeer& p) {
-    return ProbeChannelWorker(tracker_, tracer_, next_handle_, buf_,
+    return ProbeChannelWorker(*tm, tracer_, next_handle_, buf_,
                               *p.channels.back(),
                               p.info.control_plane_listener);
   };
@@ -1010,7 +1007,7 @@ TEST_F(TransferManagerTest, SingleChannelDisconnectReleasesWorkerLoad) {
   Config cfg;
   cfg.allowed_devices = {"lo"};
   auto tm =
-      TransferManager::Create(cfg, self_, tracker_, metrics_, tracer_,
+      TransferManager::Create(cfg, self_, metrics_, tracer_,
                               [](const PeerId&) -> absl::StatusOr<HostInfo> {
                                 return absl::UnavailableError("unused");
                               });
@@ -1025,7 +1022,7 @@ TEST_F(TransferManagerTest, SingleChannelDisconnectReleasesWorkerLoad) {
   ASSERT_NO_FATAL_FAILURE(peer_c.Init(cfg, "127.0.0.1:20023", peer_metrics_));
 
   auto probe = [&](InboundPeer& p) {
-    return ProbeChannelWorker(tracker_, tracer_, next_handle_, buf_,
+    return ProbeChannelWorker(*tm, tracer_, next_handle_, buf_,
                               *p.channels.back(),
                               p.info.control_plane_listener);
   };
@@ -1057,7 +1054,7 @@ TEST_F(TransferManagerTest, ConsecutiveSmallWritesRotateAcrossWorkers) {
   Config cfg;
   cfg.allowed_devices = {"lo"};
   auto tm =
-      TransferManager::Create(cfg, self_, tracker_, metrics_, tracer_,
+      TransferManager::Create(cfg, self_, metrics_, tracer_,
                               [](const PeerId&) -> absl::StatusOr<HostInfo> {
                                 return absl::UnavailableError("unused");
                               });
@@ -1068,12 +1065,12 @@ TEST_F(TransferManagerTest, ConsecutiveSmallWritesRotateAcrossWorkers) {
   ASSERT_NO_FATAL_FAILURE(peer.Init(cfg, "127.0.0.1:20024", peer_metrics_));
   ASSERT_NO_FATAL_FAILURE(peer.ConnectTo(cfg, self_));
   const int w0 =
-      ProbeChannelWorker(tracker_, tracer_, next_handle_, buf_,
-                         *peer.channels[0], peer.info.control_plane_listener);
+      ProbeChannelWorker(*tm, tracer_, next_handle_, buf_, *peer.channels[0],
+                         peer.info.control_plane_listener);
   ASSERT_NO_FATAL_FAILURE(peer.ConnectTo(cfg, self_));
   const int w1 =
-      ProbeChannelWorker(tracker_, tracer_, next_handle_, buf_,
-                         *peer.channels[1], peer.info.control_plane_listener);
+      ProbeChannelWorker(*tm, tracer_, next_handle_, buf_, *peer.channels[1],
+                         peer.info.control_plane_listener);
   ASSERT_GT(w0, 0);
   ASSERT_GT(w1, 0);
   ASSERT_NE(w0, w1);
@@ -1126,6 +1123,87 @@ TEST_F(TransferManagerTest, ConsecutiveSmallWritesRotateAcrossWorkers) {
   EXPECT_EQ(sent_on[0] + sent_on[1], kNumWrites);
   EXPECT_GE(sent_on[0], kNumWrites / 4);
   EXPECT_GE(sent_on[1], kNumWrites / 4);
+}
+
+TEST_F(TransferManagerTest, PerPeerTrackerIsolatesSameHandleAcrossPeers) {
+  Config cfg;
+  cfg.allowed_devices = {"lo"};
+  auto tm =
+      TransferManager::Create(cfg, self_, metrics_, tracer_,
+                              [](const PeerId&) -> absl::StatusOr<HostInfo> {
+                                return absl::UnavailableError("unused");
+                              });
+  ASSERT_THAT(tm, NotNull());
+
+  const std::vector<Request> reqs = {
+      {.op = Op::kWrite, .laddr = buf_.data(), .len = buf_.size()}};
+  const std::vector<RequestInfo> req_infos = {RequestInfo{
+      .reqid = ReqId(1),
+      .nchunks = 1,
+      .total_len = buf_.size(),
+      .op = Op::kWrite,
+      .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
+  }};
+  EXPECT_EQ(tm->AddInitiator(Endpoint(), Handle(1), reqs, req_infos, nullptr,
+                             /*start_mono_us=*/0, TraceContext{})
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+
+  InboundPeer peer_a;
+  InboundPeer peer_b;
+  ASSERT_NO_FATAL_FAILURE(peer_a.Init(cfg, "127.0.0.1:20025", peer_metrics_));
+  ASSERT_NO_FATAL_FAILURE(peer_b.Init(cfg, "127.0.0.1:20026", peer_metrics_));
+  ASSERT_NO_FATAL_FAILURE(peer_a.ConnectTo(cfg, self_));
+  ASSERT_NO_FATAL_FAILURE(peer_b.ConnectTo(cfg, self_));
+
+  // Register the same Handle independently under each peer's tracker and drop
+  // the local references so both posts await completion solely in their
+  // per-peer PostTrackers.
+  constexpr Handle kSharedHandle(77);
+  absl::Notification done_a;
+  absl::Notification done_b;
+  Status status_a = Status::kInProgress;
+  Status status_b = Status::kInProgress;
+  {
+    auto post_a = tm->AddInitiator(
+        peer_a.info.control_plane_listener, kSharedHandle, reqs, req_infos,
+        [&](Status s) {
+          status_a = s;
+          done_a.Notify();
+        },
+        /*start_mono_us=*/0, TraceContext{});
+    ASSERT_TRUE(post_a.ok());
+    auto post_b = tm->AddInitiator(
+        peer_b.info.control_plane_listener, kSharedHandle, reqs, req_infos,
+        [&](Status s) {
+          status_b = s;
+          done_b.Notify();
+        },
+        /*start_mono_us=*/0, TraceContext{});
+    ASSERT_TRUE(post_b.ok());
+  }
+
+  // Disconnecting peer_a fails only peer_a's tracker entry, leaving peer_b's
+  // identical Handle intact until peer_b ACKs it.
+  peer_a.channels.clear();
+  ASSERT_TRUE(done_a.WaitForNotificationWithTimeout(kWaitTimeout));
+  EXPECT_EQ(status_a, Status::kFailure);
+  EXPECT_FALSE(done_b.HasBeenNotified());
+
+  DataHeader ack{};
+  ack.opcode = Opcode::kData;
+  ack.handle = kSharedHandle;
+  ack.len = 0;
+  ack.reqid = ReqId(1);
+  ack.index = chunk_t(0);
+  std::array<Byte, HeaderUtil::kSize> wire = {};
+  HeaderUtil::Serialize(ack, wire);
+  ASSERT_EQ(::send(peer_b.channels[0]->GetFd().value(), wire.data(),
+                   wire.size(), 0),
+            static_cast<ssize_t>(wire.size()));
+  ASSERT_TRUE(done_b.WaitForNotificationWithTimeout(kWaitTimeout));
+  EXPECT_EQ(status_b, Status::kSuccess);
 }
 
 }  // namespace

@@ -114,13 +114,13 @@ TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
   EngineMetrics metrics;
   TraceRecorder tracer(TraceConfig{.sample_every_n = 0});
   std::vector<Byte> buf(64, 0x11);
-  PostTracker tracker(
-      metrics, tracer, /*recv_cb=*/nullptr,
-      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
-        return absl::MakeSpan(buf);
-      });
-
   const PeerId peer = Endpoint::Create("127.0.0.1:20001");
+  ResolveAddrCallback resolve_cb =
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+    return absl::MakeSpan(buf);
+  };
+  PostTracker tracker(peer, metrics, tracer, /*recv_cb=*/nullptr, &resolve_cb);
+
   const std::vector<Request> reqs = {
       {.op = Op::kWrite, .laddr = buf.data(), .len = buf.size()}};
   const std::vector<RequestInfo> write_infos = {RequestInfo{
@@ -131,8 +131,8 @@ TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
   const Handle h(1);
-  auto init_state = tracker.AddInitiator(h, peer, reqs, write_infos, nullptr, 0,
-                                         TraceContext{});
+  auto init_state =
+      tracker.AddInitiator(h, reqs, write_infos, nullptr, 0, TraceContext{});
   ASSERT_TRUE(init_state.ok());
 
   const std::vector<RequestInfo> read_infos = {RequestInfo{
@@ -142,7 +142,7 @@ TEST(PeerWorkQueueTest, PurgeRespectsRoleWhenStateAttached) {
       .op = Op::kRead,
       .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
   }};
-  auto resp_state = tracker.AddResponder(peer, h, read_infos, {}, 0);
+  auto resp_state = tracker.AddResponder(h, read_infos, {}, 0);
   ASSERT_TRUE(resp_state.ok());
 
   PeerWorkQueue queue;

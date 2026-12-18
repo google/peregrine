@@ -53,7 +53,7 @@ inline constexpr bool kChannelManagerCallbacksMayRunOnAnyThread = true;
 //
 // If host info lookup fails, returns a mismatched peer, or every connect for a
 // peer fails with no ready channels, the engine fails all active and queued
-// posts for that peer (via `PostTracker::FailPeer`) without retrying, and
+// posts for that peer (via `PostTracker::FailAll`) without retrying, and
 // resets the peer to idle so the next post triggers setup again.
 inline constexpr bool kSetupFailuresAbortQueuedPosts = true;
 

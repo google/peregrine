@@ -927,5 +927,338 @@ TEST(EngineEndToEndTest,
   EXPECT_EQ(dst, src);
 }
 
+TEST(EngineEndToEndTest, MultiPeerDisconnectIsolatesConcurrentPeerTransfers) {
+  Config cfg;
+  cfg.num_conns_per_peer = 2;
+  cfg.allowed_devices = {"lo"};
+
+  HostInfo host_r;
+  HostInfo host_a;
+  HostInfo host_b;
+  host_r.control_plane_listener = Endpoint::Create("127.0.0.1:30100");
+  host_a.control_plane_listener = Endpoint::Create("127.0.0.1:30101");
+  host_b.control_plane_listener = Endpoint::Create("127.0.0.1:30102");
+
+  const Metadata kMetaWarmA = {1};
+  const Metadata kMetaWarmB = {2};
+  const Metadata kMetaHoldB = {3};
+  const Metadata kMetaAfterA = {4};
+
+  std::vector<Byte> warm_src_a(256, 0x1A);
+  std::vector<Byte> warm_dst_a(256, 0);
+  std::vector<Byte> warm_src_b(256, 0x2B);
+  std::vector<Byte> warm_dst_b(256, 0);
+  std::vector<Byte> hold_src_b(kChunkSize + 128, 0x3C);
+  std::vector<Byte> hold_dst_b(hold_src_b.size(), 0);
+  std::vector<Byte> post_src_b(1024, 0x4D);
+  std::vector<Byte> post_dst_b(post_src_b.size(), 0);
+
+  absl::Notification b_entered_resolve;
+  absl::Notification b_release_resolve;
+  // Declare callback-captured sync/status locals before the engines so early
+  // `ASSERT_*` unwinds tear down engines (and join workers) first.
+  absl::Notification warm_a_done;
+  absl::Notification warm_b_done;
+  Status warm_a_status = Status::kInProgress;
+  Status warm_b_status = Status::kInProgress;
+  absl::Notification r_to_b_done;
+  Status r_to_b_status = Status::kInProgress;
+  absl::Notification r_to_a_done;
+  Status r_to_a_status = Status::kInProgress;
+  absl::Notification post_b_done;
+  Status post_b_status = Status::kInProgress;
+
+  auto lookup_r = [&](const PeerId& p) -> absl::StatusOr<HostInfo> {
+    if (p == host_a.control_plane_listener) return host_a;
+    if (p == host_b.control_plane_listener) return host_b;
+    return absl::NotFoundError("unknown peer");
+  };
+  auto lookup_to_r = [&](const PeerId& p) -> absl::StatusOr<HostInfo> {
+    if (p == host_r.control_plane_listener) return host_r;
+    return absl::NotFoundError("unknown peer");
+  };
+
+  auto engine_r = Engine::Create(
+      cfg, host_r, lookup_r, /*recv_post_callback=*/nullptr,
+      [&](const Metadata&, const Metadata& rm) -> absl::Span<Byte> {
+        if (rm == kMetaWarmA) return absl::MakeSpan(warm_dst_a);
+        if (rm == kMetaWarmB) return absl::MakeSpan(warm_dst_b);
+        if (rm == kMetaAfterA) return absl::MakeSpan(post_dst_b);
+        return {};
+      });
+  auto engine_a = Engine::Create(cfg, host_a, lookup_to_r);
+  auto engine_b = Engine::Create(
+      cfg, host_b, lookup_to_r, /*recv_post_callback=*/nullptr,
+      [&](const Metadata&, const Metadata& rm) -> absl::Span<Byte> {
+        if (rm == kMetaHoldB) {
+          b_entered_resolve.Notify();
+          b_release_resolve.WaitForNotification();
+          return absl::MakeSpan(hold_dst_b);
+        }
+        return {};
+      });
+  // Unblock engine_b's resolver before destroying engines on early exit.
+  struct NotifyGuard {
+    absl::Notification& n;
+    ~NotifyGuard() {
+      if (!n.HasBeenNotified()) n.Notify();
+    }
+  } release_guard{b_release_resolve};
+  ASSERT_THAT(engine_r, NotNull());
+  ASSERT_THAT(engine_a, NotNull());
+  ASSERT_THAT(engine_b, NotNull());
+
+  // Establish warm channels from both peers to engine_r. Both peers allocate
+  // Handle(1) independently, exercising per-peer responder isolation.
+  const std::vector<Request> warm_a_reqs = {{.op = Op::kWrite,
+                                             .laddr = warm_src_a.data(),
+                                             .len = warm_src_a.size(),
+                                             .metadata = kMetaWarmA}};
+  const std::vector<Request> warm_b_reqs = {{.op = Op::kWrite,
+                                             .laddr = warm_src_b.data(),
+                                             .len = warm_src_b.size(),
+                                             .metadata = kMetaWarmB}};
+  ASSERT_THAT(engine_a->Enqueue(host_r.control_plane_listener,
+                                Engine::Item{
+                                    .requests = warm_a_reqs,
+                                    .on_complete = [&](Status s) {
+                                      warm_a_status = s;
+                                      warm_a_done.Notify();
+                                    },
+                                }),
+              IsOk());
+  ASSERT_THAT(engine_b->Enqueue(host_r.control_plane_listener,
+                                Engine::Item{
+                                    .requests = warm_b_reqs,
+                                    .on_complete = [&](Status s) {
+                                      warm_b_status = s;
+                                      warm_b_done.Notify();
+                                    },
+                                }),
+              IsOk());
+  ASSERT_TRUE(warm_a_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  ASSERT_TRUE(warm_b_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(warm_a_status, Status::kSuccess);
+  EXPECT_EQ(warm_b_status, Status::kSuccess);
+  EXPECT_EQ(warm_dst_a, warm_src_a);
+  EXPECT_EQ(warm_dst_b, warm_src_b);
+
+  // Hold a write from engine_r to engine_b in-flight inside engine_b's
+  // resolver while tearing down engine_a.
+  const std::vector<Request> hold_b_reqs = {{.op = Op::kWrite,
+                                             .laddr = hold_src_b.data(),
+                                             .len = hold_src_b.size(),
+                                             .metadata = kMetaHoldB}};
+  ASSERT_THAT(engine_r->Enqueue(host_b.control_plane_listener,
+                                Engine::Item{
+                                    .requests = hold_b_reqs,
+                                    .on_complete = [&](Status s) {
+                                      r_to_b_status = s;
+                                      r_to_b_done.Notify();
+                                    },
+                                }),
+              IsOk());
+  ASSERT_TRUE(
+      b_entered_resolve.WaitForNotificationWithTimeout(absl::Seconds(10)));
+
+  // Tear down engine_a and confirm engine_r fails its transfer to engine_a
+  // without disturbing engine_b's in-flight transfer.
+  engine_a.reset();
+  const std::vector<Request> fail_a_reqs = {
+      {.op = Op::kWrite, .laddr = warm_src_a.data(), .len = warm_src_a.size()}};
+  ASSERT_THAT(engine_r->Enqueue(host_a.control_plane_listener,
+                                Engine::Item{
+                                    .requests = fail_a_reqs,
+                                    .on_complete = [&](Status s) {
+                                      r_to_a_status = s;
+                                      r_to_a_done.Notify();
+                                    },
+                                }),
+              IsOk());
+  ASSERT_TRUE(r_to_a_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(r_to_a_status, Status::kFailure);
+  EXPECT_FALSE(r_to_b_done.HasBeenNotified());
+
+  // Release engine_b's resolver and verify both the in-flight transfer and a
+  // follow-up transfer from engine_b succeed intact.
+  b_release_resolve.Notify();
+  ASSERT_TRUE(r_to_b_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(r_to_b_status, Status::kSuccess);
+  EXPECT_EQ(hold_dst_b, hold_src_b);
+
+  const std::vector<Request> post_b_reqs = {{.op = Op::kWrite,
+                                             .laddr = post_src_b.data(),
+                                             .len = post_src_b.size(),
+                                             .metadata = kMetaAfterA}};
+  ASSERT_THAT(engine_b->Enqueue(host_r.control_plane_listener,
+                                Engine::Item{
+                                    .requests = post_b_reqs,
+                                    .on_complete = [&](Status s) {
+                                      post_b_status = s;
+                                      post_b_done.Notify();
+                                    },
+                                }),
+              IsOk());
+  ASSERT_TRUE(post_b_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(post_b_status, Status::kSuccess);
+  EXPECT_EQ(post_dst_b, post_src_b);
+}
+
+TEST(EngineEndToEndTest, SlowResolveOnOnePeerDoesNotBlockAnotherPeer) {
+  Config cfg;
+  cfg.num_conns_per_peer = 1;
+  cfg.allowed_devices = {"lo"};
+
+  HostInfo host_r;
+  HostInfo host_a;
+  HostInfo host_b;
+  host_r.control_plane_listener = Endpoint::Create("127.0.0.1:30110");
+  host_a.control_plane_listener = Endpoint::Create("127.0.0.1:30111");
+  host_b.control_plane_listener = Endpoint::Create("127.0.0.1:30112");
+
+  const Metadata kMetaWarmA = {10};
+  const Metadata kMetaWarmB = {11};
+  const Metadata kMetaSlowA = {12};
+  const Metadata kMetaFastB = {13};
+
+  std::vector<Byte> warm_src_a(64, 0x11);
+  std::vector<Byte> warm_dst_a(64, 0);
+  std::vector<Byte> warm_src_b(64, 0x22);
+  std::vector<Byte> warm_dst_b(64, 0);
+  std::vector<Byte> slow_src_a(256, 0x33);
+  std::vector<Byte> slow_dst_a(256, 0);
+  std::vector<Byte> fast_src_b(256, 0x44);
+  std::vector<Byte> fast_dst_b(256, 0);
+
+  absl::Notification a_entered_resolve;
+  absl::Notification a_release_resolve;
+  // Declare callback-captured sync/status locals before the engines so early
+  // `ASSERT_*` unwinds tear down engines (and join workers) first.
+  absl::Notification done_a;
+  absl::Notification done_b;
+  absl::Notification slow_a_done;
+  Status slow_a_status = Status::kInProgress;
+  absl::Notification fast_b_done;
+  Status fast_b_status = Status::kInProgress;
+
+  auto lookup_r = [&](const PeerId& p) -> absl::StatusOr<HostInfo> {
+    if (p == host_a.control_plane_listener) return host_a;
+    if (p == host_b.control_plane_listener) return host_b;
+    return absl::NotFoundError("unknown peer");
+  };
+  auto lookup_to_r = [&](const PeerId& p) -> absl::StatusOr<HostInfo> {
+    if (p == host_r.control_plane_listener) return host_r;
+    return absl::NotFoundError("unknown peer");
+  };
+
+  auto engine_r = Engine::Create(
+      cfg, host_r, lookup_r, /*recv_post_callback=*/nullptr,
+      [&](const Metadata&, const Metadata& rm) -> absl::Span<Byte> {
+        if (rm == kMetaWarmA) return absl::MakeSpan(warm_dst_a);
+        if (rm == kMetaWarmB) return absl::MakeSpan(warm_dst_b);
+        if (rm == kMetaSlowA) {
+          a_entered_resolve.Notify();
+          a_release_resolve.WaitForNotification();
+          return absl::MakeSpan(slow_dst_a);
+        }
+        if (rm == kMetaFastB) return absl::MakeSpan(fast_dst_b);
+        return {};
+      });
+  auto engine_a = Engine::Create(cfg, host_a, lookup_to_r);
+  auto engine_b = Engine::Create(cfg, host_b, lookup_to_r);
+  // Unblock engine_r's resolver before destroying engines on early exit.
+  struct NotifyGuard {
+    absl::Notification& n;
+    ~NotifyGuard() {
+      if (!n.HasBeenNotified()) n.Notify();
+    }
+  } release_guard{a_release_resolve};
+  ASSERT_THAT(engine_r, NotNull());
+  ASSERT_THAT(engine_a, NotNull());
+  ASSERT_THAT(engine_b, NotNull());
+
+  // Connect A first, then B, so peer-spread places their single channels on
+  // distinct loopback workers on engine_r.
+  {
+    const std::vector<Request> reqs = {{.op = Op::kWrite,
+                                        .laddr = warm_src_a.data(),
+                                        .len = warm_src_a.size(),
+                                        .metadata = kMetaWarmA}};
+    ASSERT_THAT(engine_a->Enqueue(host_r.control_plane_listener,
+                                  Engine::Item{
+                                      .requests = reqs,
+                                      .on_complete =
+                                          [&](Status s) {
+                                            EXPECT_EQ(s, Status::kSuccess);
+                                            done_a.Notify();
+                                          },
+                                  }),
+                IsOk());
+    ASSERT_TRUE(done_a.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  }
+  {
+    const std::vector<Request> reqs = {{.op = Op::kWrite,
+                                        .laddr = warm_src_b.data(),
+                                        .len = warm_src_b.size(),
+                                        .metadata = kMetaWarmB}};
+    ASSERT_THAT(engine_b->Enqueue(host_r.control_plane_listener,
+                                  Engine::Item{
+                                      .requests = reqs,
+                                      .on_complete =
+                                          [&](Status s) {
+                                            EXPECT_EQ(s, Status::kSuccess);
+                                            done_b.Notify();
+                                          },
+                                  }),
+                IsOk());
+    ASSERT_TRUE(done_b.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  }
+
+  // Park A inside engine_r's resolve callback (holding A's responder mutex).
+  const std::vector<Request> slow_reqs = {{.op = Op::kWrite,
+                                           .laddr = slow_src_a.data(),
+                                           .len = slow_src_a.size(),
+                                           .metadata = kMetaSlowA}};
+  ASSERT_THAT(engine_a->Enqueue(host_r.control_plane_listener,
+                                Engine::Item{
+                                    .requests = slow_reqs,
+                                    .on_complete =
+                                        [&](Status s) {
+                                          slow_a_status = s;
+                                          slow_a_done.Notify();
+                                        },
+                                }),
+              IsOk());
+  ASSERT_TRUE(
+      a_entered_resolve.WaitForNotificationWithTimeout(absl::Seconds(10)));
+
+  // B's write must register, receive, and complete while A holds its own
+  // responder lock.
+  const std::vector<Request> fast_reqs = {{.op = Op::kWrite,
+                                           .laddr = fast_src_b.data(),
+                                           .len = fast_src_b.size(),
+                                           .metadata = kMetaFastB}};
+  ASSERT_THAT(engine_b->Enqueue(host_r.control_plane_listener,
+                                Engine::Item{
+                                    .requests = fast_reqs,
+                                    .on_complete =
+                                        [&](Status s) {
+                                          fast_b_status = s;
+                                          fast_b_done.Notify();
+                                        },
+                                }),
+              IsOk());
+  ASSERT_TRUE(fast_b_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(fast_b_status, Status::kSuccess);
+  EXPECT_EQ(fast_dst_b, fast_src_b);
+  EXPECT_FALSE(slow_a_done.HasBeenNotified());
+
+  // Unblock A and verify its write completes cleanly as well.
+  a_release_resolve.Notify();
+  ASSERT_TRUE(slow_a_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(slow_a_status, Status::kSuccess);
+  EXPECT_EQ(slow_dst_a, slow_src_a);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::testing

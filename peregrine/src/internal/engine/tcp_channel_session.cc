@@ -356,7 +356,7 @@ bool TcpChannelSession::onHeader(const RxState::ReadingHeader& hdr) {
   }
   if (FailureHeader failure; HeaderUtil::Deserialize(raw, failure)) {
     static_assert(assumptions::kFailureHeaderIsResponderToInitiatorOnly);
-    tracker_.Fail(remote_peer_, failure.handle, /*is_initiator=*/true);
+    tracker_.Fail(failure.handle, /*is_initiator=*/true);
     work_queue_.Purge(failure.handle, /*is_initiator=*/true);
     return true;
   }
@@ -371,7 +371,7 @@ bool TcpChannelSession::onDataHeader(const DataHeader& chunk) {
   // tracker map lookups on consecutive chunks and ACKs.
   if (chunk.IsAck()) {
     tracer_.RecordTxAckRcvd(chunk);
-    tracker_.AckTxChunk(remote_peer_, chunk, traceTxWorkerId());
+    tracker_.AckTxChunk(chunk, traceTxWorkerId());
     return true;
   }
 
@@ -390,8 +390,7 @@ bool TcpChannelSession::onDataHeader(const DataHeader& chunk) {
   const bool is_traced = chunk.trace.IsTraced();
   const uint64_t t_start_us = is_traced ? util::MonoNowUs() : 0;
 
-  PostTracker::AcquireRxResult acquired =
-      tracker_.AcquireRxChunk(remote_peer_, chunk);
+  PostTracker::AcquireRxResult acquired = tracker_.AcquireRxChunk(chunk);
   const uint64_t t_acquired_us = is_traced ? util::MonoNowUs() : 0;
   if (ABSL_PREDICT_TRUE(acquired.state == ChunkState::kEmpty)) {
     rx_.phase.emplace<RxState::ReadingData>(RxState::ReadingData{
@@ -426,7 +425,7 @@ bool TcpChannelSession::onPostInfoHeader(const PostInfoHeader& info) {
   // Drain duplicate PostInfo frames on sibling channels without allocating a
   // payload buffer or deserializing/validating RequestInfos.
   const PostTracker::ResponderStatus status =
-      tracker_.LookupResponder(remote_peer_, info.handle);
+      tracker_.LookupResponder(info.handle);
   if (status != PostTracker::ResponderStatus::kUnknown) {
     if (status == PostTracker::ResponderStatus::kFailed) {
       tx_.control.AppendFailure(info.handle);
@@ -449,7 +448,7 @@ void TcpChannelSession::onPayload() {
     // Re-check before deserializing in case a sibling channel registered or
     // failed this post while we were reading its payload.
     const PostTracker::ResponderStatus status =
-        tracker_.LookupResponder(remote_peer_, info->header.handle);
+        tracker_.LookupResponder(info->header.handle);
     if (status == PostTracker::ResponderStatus::kFailed) {
       tx_.control.AppendFailure(info->header.handle);
     } else if (status == PostTracker::ResponderStatus::kUnknown) {
@@ -461,16 +460,15 @@ void TcpChannelSession::onPayload() {
                      << " invalid post info payload";
         tx_.control.AppendFailure(info->header.handle);
       } else if (absl::StatusOr<std::shared_ptr<ActivePost>> post =
-                     tracker_.AddResponder(remote_peer_, info->header.handle,
-                                           reqs, info->header.metadata,
+                     tracker_.AddResponder(info->header.handle, reqs,
+                                           info->header.metadata,
                                            util::MonoNowUs());
                  post.ok()) {
         if ((*post)->op() == Op::kRead) {
           if (on_read_reply_ != nullptr) {
             on_read_reply_(std::move(*post));
           } else {
-            tracker_.Fail(remote_peer_, info->header.handle,
-                          /*is_initiator=*/false);
+            tracker_.Fail(info->header.handle, /*is_initiator=*/false);
             tx_.control.AppendFailure(info->header.handle);
           }
         }

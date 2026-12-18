@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
@@ -24,11 +23,11 @@
 
 namespace peregrine::internal {
 
-// Tracks active posts for an engine, partitioned by transfer role (initiator
-// vs. responder):
+// Tracks active posts for a single remote peer, partitioned by transfer role
+// (initiator vs. responder):
 //   - Initiator posts (locally enqueued writes and reads) are keyed by handle.
-//   - Responder posts (peer-initiated writes and reads) are keyed by
-//     (peer, handle) so peers cannot collide or shadow local handles.
+//   - Responder posts (peer-initiated writes and reads) live in a separate
+//     handle map so remote handles never collide with or shadow local handles.
 //
 // Invariants:
 // - `std::shared_ptr<ActivePost>` acts as the buffer pin: completion/failure is
@@ -45,7 +44,7 @@ class PostTracker final {
  public:
   enum class ResponderStatus : uint8_t {
     kUnknown = 0,  // Not registered and not recorded as failed.
-    kRegistered,   // Active responder post exists for `(peer, handle)`.
+    kRegistered,   // Active responder post exists for the handle.
     kFailed,       // Previously failed responder registration.
   };
 
@@ -60,45 +59,51 @@ class PostTracker final {
   };
 
  public:
-  PostTracker(EngineMetrics& metrics, TraceRecorder& tracer,
-              RecvPostCallback recv_cb = nullptr,
-              ResolveAddrCallback resolve_cb = nullptr);
+  // Creates a post tracker bound to one remote peer. The metrics, tracer, and
+  // any non-null receiver callbacks are non-owning and must outlive this
+  // tracker and every active post it creates.
+  PostTracker(PeerId peer, EngineMetrics& metrics, TraceRecorder& tracer,
+              const RecvPostCallback* recv_cb = nullptr,
+              const ResolveAddrCallback* resolve_cb = nullptr);
 
   DISALLOW_COPY(PostTracker);
   DISALLOW_MOVE(PostTracker);
 
   ~PostTracker() = default;
 
-  // Registers an initiator post under `handle` bound to `peer` (op inferred
-  // from the first request). Holding the returned `shared_ptr` defers
-  // completion/failure delivery until TX finishes. Returns `AlreadyExists` if
-  // `handle` is already active.
+  // Returns the remote peer whose active posts are tracked by this instance.
+  const PeerId& peer() const { return peer_; }
+
+  // Registers an initiator post for this peer (op inferred from the first
+  // request). Holding the returned `shared_ptr` defers completion/failure
+  // delivery until TX finishes. Returns `AlreadyExists` if the handle is
+  // already active for this peer.
   absl::StatusOr<std::shared_ptr<ActivePost>> AddInitiator(
-      Handle handle, const PeerId& peer, absl::Span<const Request> reqs,
+      Handle handle, absl::Span<const Request> reqs,
       absl::Span<const RequestInfo> req_infos, ActivePost::OnDone on_complete,
       uint64_t start_mono_us, const TraceContext& trace_ctx)
       ABSL_LOCKS_EXCLUDED(initiator_mu_);
 
-  // Returns whether `(peer, handle)` already has a registered or failed
-  // responder entry, allowing duplicate `PostInfo` frames on sibling channels
-  // to skip payload allocation, deserialization, and validation.
-  ResponderStatus LookupResponder(const PeerId& peer, Handle handle) const
+  // Returns whether a handle already has a registered or failed responder entry
+  // for this peer, allowing duplicate `PostInfo` frames on sibling channels to
+  // skip payload allocation, deserialization, and validation.
+  ResponderStatus LookupResponder(Handle handle) const
       ABSL_LOCKS_EXCLUDED(responder_mu_);
 
-  // Validates and registers a responder post from an incoming PostInfo frame.
+  // Validates and registers a responder post from an incoming `PostInfo` frame.
   // Returns the newly created post on success (holding the returned pointer
-  // defers completion until dropped), `AlreadyExists` if `(peer, handle)` is
-  // already registered, or another error on validation/resolution failure
-  // (notifying the receive callback once outside locks on resolution failure).
+  // defers completion until dropped), `AlreadyExists` if already registered, or
+  // another error on validation/resolution failure (notifying the receive
+  // callback once outside locks on resolution failure).
   absl::StatusOr<std::shared_ptr<ActivePost>> AddResponder(
-      const PeerId& peer, Handle handle, absl::Span<const RequestInfo> reqs,
+      Handle handle, absl::Span<const RequestInfo> reqs,
       const Metadata& metadata, uint64_t start_us)
       ABSL_LOCKS_EXCLUDED(responder_mu_);
 
   // Claims an incoming chunk and destination buffer for a data header, routing
   // directly by opcode (`kReadData` -> initiator read; `kData` -> responder
   // write).
-  AcquireRxResult AcquireRxChunk(const PeerId& peer, const DataHeader& chunk)
+  AcquireRxResult AcquireRxChunk(const DataHeader& chunk)
       ABSL_LOCKS_EXCLUDED(initiator_mu_, responder_mu_);
 
   // Marks a previously claimed incoming chunk as received, records latency and
@@ -112,57 +117,57 @@ class PostTracker final {
   void AbortRxChunk(const DataHeader& chunk, std::shared_ptr<ActivePost> post);
 
   // Records an incoming TX chunk ACK, routing directly by opcode (`kReadData`
-  // -> responder read; `kData` -> peer-bound initiator write), and handles
-  // tracing, latency, eviction, and callbacks.
-  bool AckTxChunk(const PeerId& peer, const DataHeader& chunk, int worker_id)
+  // -> responder read; `kData` -> initiator write), and handles tracing,
+  // latency, eviction, and callbacks.
+  bool AckTxChunk(const DataHeader& chunk, int worker_id)
       ABSL_LOCKS_EXCLUDED(initiator_mu_, responder_mu_);
 
-  // Fails a post in the initiator table (`is_initiator == true`, verifying peer
-  // binding) or the responder table (`is_initiator == false`).
-  bool Fail(const PeerId& peer, Handle handle, bool is_initiator)
+  // Fails an active post in the initiator or responder table for this peer.
+  bool Fail(Handle handle, bool is_initiator)
       ABSL_LOCKS_EXCLUDED(initiator_mu_, responder_mu_);
 
-  // Evicts and marks failed every active initiator and responder post for the
-  // peer, recording initiator error metrics and clearing responder failure
-  // dedup entries for that peer. Returns the evicted posts so callers holding
-  // outer locks can drop them after releasing those locks.
-  std::vector<std::shared_ptr<ActivePost>> FailPeer(const PeerId& peer)
+  // Evicts and marks failed every active initiator and responder post,
+  // recording initiator error metrics and clearing responder failure dedup
+  // entries. Returns the evicted posts so callers holding outer locks can drop
+  // them after releasing those locks.
+  std::vector<std::shared_ptr<ActivePost>> FailAll()
       ABSL_LOCKS_EXCLUDED(initiator_mu_, responder_mu_);
 
  private:
-  using ResponderKey = std::pair<PeerId, Handle>;
-
- private:
+  bool hasRecvCb() const { return recv_cb_ != nullptr && *recv_cb_ != nullptr; }
+  bool hasResolveCb() const {
+    return resolve_cb_ != nullptr && *resolve_cb_ != nullptr;
+  }
   std::optional<std::vector<Byte*>> resolveResponderBuffers(
       const Metadata& metadata, absl::Span<const RequestInfo> reqs) const;
-  std::shared_ptr<ActivePost> findInitiator(const PeerId& peer, Handle handle,
-                                            Op op)
+  std::shared_ptr<ActivePost> findInitiator(Handle handle, Op op)
       ABSL_LOCKS_EXCLUDED(initiator_mu_);
-  std::shared_ptr<ActivePost> findResponder(const PeerId& peer, Handle handle,
-                                            Op op)
+  std::shared_ptr<ActivePost> findResponder(Handle handle, Op op)
       ABSL_LOCKS_EXCLUDED(responder_mu_);
-  // Evicts `post` from its role table if the slot still references `post`.
+  // Evicts the post from its role table if the slot still references it.
   void evictIfMatch(const std::shared_ptr<ActivePost>& post)
       ABSL_LOCKS_EXCLUDED(initiator_mu_, responder_mu_);
 
  private:
-  // Non-owning engine sinks and callbacks (must outlive the tracker).
+  const PeerId peer_;
+  // Non-owning engine sinks and callbacks (must outlive this tracker).
   EngineMetrics& metrics_;
   TraceRecorder& tracer_;
-  const RecvPostCallback recv_cb_;
-  const ResolveAddrCallback resolve_cb_;
+  const RecvPostCallback* const recv_cb_;
+  const ResolveAddrCallback* const resolve_cb_;
 
-  // Active locally initiated posts keyed by handle.
+  // Active locally initiated posts for this peer, keyed by handle.
   mutable absl::Mutex initiator_mu_;
   absl::flat_hash_map<Handle, std::shared_ptr<ActivePost>> initiator_posts_
       ABSL_GUARDED_BY(initiator_mu_);
 
-  // Peer-initiated posts keyed by (peer, handle).
+  // Peer-initiated posts for this peer, keyed by handle.
   mutable absl::Mutex responder_mu_;
-  absl::flat_hash_map<ResponderKey, std::shared_ptr<ActivePost>>
-      responder_posts_ ABSL_GUARDED_BY(responder_mu_);
-  // Bounded set deduplicating concurrent PostInfo frames after resolve failure.
-  absl::flat_hash_set<ResponderKey> failed_responders_
+  absl::flat_hash_map<Handle, std::shared_ptr<ActivePost>> responder_posts_
+      ABSL_GUARDED_BY(responder_mu_);
+  // Bounded set deduplicating concurrent `PostInfo` frames after resolve
+  // failure.
+  absl::flat_hash_set<Handle> failed_responders_
       ABSL_GUARDED_BY(responder_mu_);
 };
 

@@ -28,7 +28,6 @@
 #include "peregrine/src/internal/engine/peer_discovery.h"
 #include "peregrine/src/internal/engine/poll_table.h"
 #include "peregrine/src/internal/engine/post.h"
-#include "peregrine/src/internal/engine/post_tracker.h"
 #include "peregrine/src/internal/engine/transfer_manager.h"
 #include "peregrine/src/internal/trace/chrome_trace_exporter.h"
 #include "peregrine/src/internal/trace/trace_context.h"
@@ -99,13 +98,12 @@ std::unique_ptr<Engine> Engine::Create(
 
   self.PopulateNicInventory(config.allowed_devices);
 
-  auto engine =
-      absl::WrapUnique(new Engine(config, self, std::move(recv_post_callback),
-                                  std::move(resolve_addr_callback)));
-  engine->transfer_manager_ =
-      TransferManager::Create(config, self, engine->tracker_, engine->metrics_,
-                              engine->tracer_, std::move(get_peer_host_info_fn),
-                              std::move(invalidate_peer_host_info_fn));
+  auto engine = absl::WrapUnique(new Engine(config, self));
+  engine->transfer_manager_ = TransferManager::Create(
+      config, self, engine->metrics_, engine->tracer_,
+      std::move(get_peer_host_info_fn), std::move(recv_post_callback),
+      std::move(resolve_addr_callback),
+      std::move(invalidate_peer_host_info_fn));
   if (ABSL_PREDICT_FALSE(engine->transfer_manager_ == nullptr)) {
     LOG(ERROR) << "failed to create transfer manager";
     return nullptr;
@@ -113,16 +111,12 @@ std::unique_ptr<Engine> Engine::Create(
   return engine;
 }
 
-Engine::Engine(const Config& config, const HostInfo& self,
-               RecvPostCallback recv_post_callback,
-               ResolveAddrCallback resolve_addr_callback)
+Engine::Engine(const Config& config, const HostInfo& self)
     : config_(config),
       self_(self),
       next_handle_(RandomStartHandle()),
       tracer_(TraceConfig{.sample_every_n = 0}),
-      poll_table_(tracer_),
-      tracker_(metrics_, tracer_, std::move(recv_post_callback),
-               std::move(resolve_addr_callback)) {}
+      poll_table_(tracer_) {}
 
 absl::StatusOr<Handle> Engine::Enqueue(const PeerId& peer, Item item) {
   if (ABSL_PREDICT_FALSE(!peer.HasNonzeroIpPort())) {
@@ -193,9 +187,10 @@ Engine::registerPost(const PeerId& peer, Item& item,
         ABSL_PREDICT_FALSE(!poll_table_.Register(handle, item.trace_ctx))) {
       continue;
     }
-    absl::StatusOr<std::shared_ptr<ActivePost>> state = tracker_.AddInitiator(
-        handle, peer, item.requests, req_infos,
-        /*on_complete=*/nullptr, start_mono_us, item.trace_ctx);
+    absl::StatusOr<std::shared_ptr<ActivePost>> state =
+        transfer_manager_->AddInitiator(
+            peer, handle, item.requests, req_infos, /*on_complete=*/nullptr,
+            start_mono_us, item.trace_ctx);
     if (ABSL_PREDICT_TRUE(state.ok())) {
       // Attach completion callback while `state` keeps ~ActivePost() deferred.
       if (is_polled) {

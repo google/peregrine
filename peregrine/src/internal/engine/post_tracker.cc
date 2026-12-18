@@ -29,7 +29,9 @@
 namespace peregrine::internal {
 namespace {
 
-constexpr size_t kMaxFailedResponders = 256;
+// Maximum failed responder handles cached to deduplicate concurrent `PostInfo`
+// frames.
+constexpr size_t kMaxFailedResponders = 32;
 
 bool IsValidBufferRange(const Byte* const buf, const uint64_t len) {
   const uintptr_t base = reinterpret_cast<uintptr_t>(buf);
@@ -103,24 +105,24 @@ std::vector<Metadata> CollectReqMetadata(
 
 }  // namespace
 
-PostTracker::PostTracker(EngineMetrics& metrics, TraceRecorder& tracer,
-                         RecvPostCallback recv_cb,
-                         ResolveAddrCallback resolve_cb)
-    : metrics_(metrics),
+PostTracker::PostTracker(PeerId peer, EngineMetrics& metrics,
+                         TraceRecorder& tracer, const RecvPostCallback* recv_cb,
+                         const ResolveAddrCallback* resolve_cb)
+    : peer_(std::move(peer)),
+      metrics_(metrics),
       tracer_(tracer),
-      recv_cb_(std::move(recv_cb)),
-      resolve_cb_(std::move(resolve_cb)) {}
+      recv_cb_(recv_cb),
+      resolve_cb_(resolve_cb) {}
 
 absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddInitiator(
-    const Handle handle, const PeerId& peer,
-    const absl::Span<const Request> reqs,
+    const Handle handle, const absl::Span<const Request> reqs,
     const absl::Span<const RequestInfo> req_infos,
     ActivePost::OnDone on_complete, const uint64_t start_mono_us,
     const TraceContext& trace_ctx) {
   if (ABSL_PREDICT_FALSE(handle == kInvalidHandle)) {
     return absl::InvalidArgumentError("invalid handle");
   }
-  if (ABSL_PREDICT_FALSE(!peer.HasNonzeroIpPort())) {
+  if (ABSL_PREDICT_FALSE(!peer_.HasNonzeroIpPort())) {
     return absl::InvalidArgumentError("invalid peer endpoint");
   }
   if (ABSL_PREDICT_FALSE(reqs.empty() || reqs.size() != req_infos.size())) {
@@ -137,7 +139,7 @@ absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddInitiator(
 
   const ActivePost::Info info{
       .handle = handle,
-      .peer = peer,
+      .peer = peer_,
       .op = op,
       .is_initiator = true,
       .start_mono_us = start_mono_us,
@@ -163,24 +165,22 @@ absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddInitiator(
 }
 
 PostTracker::ResponderStatus PostTracker::LookupResponder(
-    const PeerId& peer, const Handle handle) const {
-  if (ABSL_PREDICT_FALSE(!peer.HasNonzeroIpPort() ||
+    const Handle handle) const {
+  if (ABSL_PREDICT_FALSE(!peer_.HasNonzeroIpPort() ||
                          handle == kInvalidHandle)) {
     return ResponderStatus::kUnknown;
   }
-  const ResponderKey key{peer, handle};
   absl::ReaderMutexLock lock(responder_mu_);
-  if (responder_posts_.contains(key)) return ResponderStatus::kRegistered;
-  if (failed_responders_.contains(key)) return ResponderStatus::kFailed;
+  if (responder_posts_.contains(handle)) return ResponderStatus::kRegistered;
+  if (failed_responders_.contains(handle)) return ResponderStatus::kFailed;
   return ResponderStatus::kUnknown;
 }
 
 absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddResponder(
-    const PeerId& peer, const Handle handle,
-    const absl::Span<const RequestInfo> reqs, const Metadata& metadata,
-    const uint64_t start_us) {
-  if (ABSL_PREDICT_FALSE(!peer.HasNonzeroIpPort() || handle == kInvalidHandle ||
-                         reqs.empty())) {
+    const Handle handle, const absl::Span<const RequestInfo> reqs,
+    const Metadata& metadata, const uint64_t start_us) {
+  if (ABSL_PREDICT_FALSE(!peer_.HasNonzeroIpPort() ||
+                         handle == kInvalidHandle || reqs.empty())) {
     return absl::InvalidArgumentError("invalid responder post header");
   }
   const std::optional<Op> op = ValidateResponderReqs(reqs);
@@ -188,15 +188,14 @@ absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddResponder(
     return absl::InvalidArgumentError("invalid responder request descriptors");
   }
 
-  const ResponderKey key{peer, handle};
   std::shared_ptr<ActivePost> post;
   bool notify_failure = false;
   {
     absl::MutexLock lock(responder_mu_);
-    if (responder_posts_.contains(key)) {
+    if (responder_posts_.contains(handle)) {
       return absl::AlreadyExistsError("responder handle already active");
     }
-    if (failed_responders_.contains(key)) {
+    if (failed_responders_.contains(handle)) {
       return absl::FailedPreconditionError(
           "responder registration previously failed");
     }
@@ -206,15 +205,17 @@ absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddResponder(
         ABSL_PREDICT_TRUE(bufs.has_value())) {
       const ActivePost::Info info{
           .handle = handle,
-          .peer = peer,
+          .peer = peer_,
           .op = *op,
           .is_initiator = false,
           .start_mono_us = *op == Op::kWrite ? start_us : 0,
       };
       ActivePost::OnDone on_done;
-      if (recv_cb_ != nullptr) {
-        on_done = [this, metadata, req_metas = CollectReqMetadata(reqs)](
-                      Status s) { recv_cb_(s, metadata, req_metas); };
+      if (hasRecvCb()) {
+        on_done = [recv_cb = recv_cb_, metadata,
+                   req_metas = CollectReqMetadata(reqs)](Status s) {
+          (*recv_cb)(s, metadata, req_metas);
+        };
       }
       post = *op == Op::kWrite
                  ? ActivePost::CreateRx(info, reqs, *bufs, std::move(on_done))
@@ -222,19 +223,19 @@ absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddResponder(
       if (ABSL_PREDICT_FALSE(post == nullptr)) {
         return absl::InvalidArgumentError("invalid responder post descriptors");
       }
-      responder_posts_.emplace(key, post);
+      responder_posts_.emplace(handle, post);
     } else {
       if (failed_responders_.size() >= kMaxFailedResponders) {
         failed_responders_.clear();
       }
-      failed_responders_.insert(key);
+      failed_responders_.insert(handle);
       notify_failure = true;
     }
   }
 
   if (notify_failure) {
-    if (recv_cb_ != nullptr) {
-      recv_cb_(Status::kFailure, metadata, CollectReqMetadata(reqs));
+    if (hasRecvCb()) {
+      (*recv_cb_)(Status::kFailure, metadata, CollectReqMetadata(reqs));
     }
     return absl::FailedPreconditionError("failed to resolve responder buffers");
   }
@@ -242,12 +243,12 @@ absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddResponder(
 }
 
 PostTracker::AcquireRxResult PostTracker::AcquireRxChunk(
-    const PeerId& peer, const DataHeader& chunk) {
+    const DataHeader& chunk) {
   if (ABSL_PREDICT_FALSE(chunk.len == 0)) return {};
 
   std::shared_ptr<ActivePost> post =
-      chunk.IsReadData() ? findInitiator(peer, chunk.handle, Op::kRead)
-                         : findResponder(peer, chunk.handle, Op::kWrite);
+      chunk.IsReadData() ? findInitiator(chunk.handle, Op::kRead)
+                         : findResponder(chunk.handle, Op::kWrite);
   if (post == nullptr) return {};
 
   const ActivePost::AcquireResult res = post->AcquireRx(chunk);
@@ -280,11 +281,10 @@ void PostTracker::AbortRxChunk(const DataHeader& chunk,
   post->AbortRx(chunk);
 }
 
-bool PostTracker::AckTxChunk(const PeerId& peer, const DataHeader& chunk,
-                             const int worker_id) {
+bool PostTracker::AckTxChunk(const DataHeader& chunk, const int worker_id) {
   std::shared_ptr<ActivePost> post =
-      chunk.IsReadData() ? findResponder(peer, chunk.handle, Op::kRead)
-                         : findInitiator(peer, chunk.handle, Op::kWrite);
+      chunk.IsReadData() ? findResponder(chunk.handle, Op::kRead)
+                         : findInitiator(chunk.handle, Op::kWrite);
   if (post == nullptr) return false;
 
   const ActivePost::AckResult ack = post->AckTx(chunk);
@@ -308,21 +308,18 @@ bool PostTracker::AckTxChunk(const PeerId& peer, const DataHeader& chunk,
   return ack.post_done;
 }
 
-bool PostTracker::Fail(const PeerId& peer, const Handle handle,
-                       const bool is_initiator) {
+bool PostTracker::Fail(const Handle handle, const bool is_initiator) {
   // Declared before locks so ~ActivePost() always runs after mutexes release.
   std::shared_ptr<ActivePost> post;
   if (is_initiator) {
     absl::MutexLock lock(initiator_mu_);
     const auto it = initiator_posts_.find(handle);
-    if (it == initiator_posts_.end() || it->second->peer() != peer) {
-      return false;
-    }
+    if (it == initiator_posts_.end()) return false;
     post = std::move(it->second);
     initiator_posts_.erase(it);
   } else {
     absl::MutexLock lock(responder_mu_);
-    const auto it = responder_posts_.find({peer, handle});
+    const auto it = responder_posts_.find(handle);
     if (it == responder_posts_.end()) return false;
     post = std::move(it->second);
     responder_posts_.erase(it);
@@ -337,26 +334,24 @@ bool PostTracker::Fail(const PeerId& peer, const Handle handle,
   return true;
 }
 
-std::vector<std::shared_ptr<ActivePost>> PostTracker::FailPeer(
-    const PeerId& peer) {
+std::vector<std::shared_ptr<ActivePost>> PostTracker::FailAll() {
   std::vector<std::shared_ptr<ActivePost>> evicted;
   {
     absl::MutexLock lock(initiator_mu_);
-    absl::erase_if(initiator_posts_, [&](auto& kv) {
-      if (kv.second->peer() != peer) return false;
-      evicted.push_back(std::move(kv.second));
-      return true;
-    });
+    evicted.reserve(initiator_posts_.size());
+    for (auto& [handle, post] : initiator_posts_) {
+      evicted.push_back(std::move(post));
+    }
+    initiator_posts_.clear();
   }
   {
     absl::MutexLock lock(responder_mu_);
-    absl::erase_if(responder_posts_, [&](auto& kv) {
-      if (kv.first.first != peer) return false;
-      evicted.push_back(std::move(kv.second));
-      return true;
-    });
-    absl::erase_if(failed_responders_,
-                   [&](const ResponderKey& key) { return key.first == peer; });
+    evicted.reserve(evicted.size() + responder_posts_.size());
+    for (auto& [handle, post] : responder_posts_) {
+      evicted.push_back(std::move(post));
+    }
+    responder_posts_.clear();
+    failed_responders_.clear();
   }
   for (const std::shared_ptr<ActivePost>& post : evicted) {
     if (post->TryFail() && post->is_initiator()) {
@@ -370,11 +365,11 @@ std::vector<std::shared_ptr<ActivePost>> PostTracker::FailPeer(
 
 std::optional<std::vector<Byte*>> PostTracker::resolveResponderBuffers(
     const Metadata& metadata, const absl::Span<const RequestInfo> reqs) const {
-  if (ABSL_PREDICT_FALSE(resolve_cb_ == nullptr)) return std::nullopt;
+  if (ABSL_PREDICT_FALSE(!hasResolveCb())) return std::nullopt;
   std::vector<Byte*> bufs;
   bufs.reserve(reqs.size());
   for (const RequestInfo& req : reqs) {
-    const absl::Span<Byte> buf = resolve_cb_(metadata, req.metadata);
+    const absl::Span<Byte> buf = (*resolve_cb_)(metadata, req.metadata);
     const uint64_t extent = req.recipe.BufferExtent(req.total_len);
     if (ABSL_PREDICT_FALSE(extent == 0 || extent > buf.size() ||
                            !IsValidBufferRange(buf.data(), buf.size()))) {
@@ -385,23 +380,20 @@ std::optional<std::vector<Byte*>> PostTracker::resolveResponderBuffers(
   return bufs;
 }
 
-std::shared_ptr<ActivePost> PostTracker::findInitiator(const PeerId& peer,
-                                                       const Handle handle,
+std::shared_ptr<ActivePost> PostTracker::findInitiator(const Handle handle,
                                                        const Op op) {
   absl::ReaderMutexLock lock(initiator_mu_);
   const auto it = initiator_posts_.find(handle);
-  if (it != initiator_posts_.end() && it->second->peer() == peer &&
-      it->second->op() == op) {
+  if (it != initiator_posts_.end() && it->second->op() == op) {
     return it->second;
   }
   return nullptr;
 }
 
-std::shared_ptr<ActivePost> PostTracker::findResponder(const PeerId& peer,
-                                                       const Handle handle,
+std::shared_ptr<ActivePost> PostTracker::findResponder(const Handle handle,
                                                        const Op op) {
   absl::ReaderMutexLock lock(responder_mu_);
-  const auto it = responder_posts_.find({peer, handle});
+  const auto it = responder_posts_.find(handle);
   if (it != responder_posts_.end() && it->second->op() == op) {
     return it->second;
   }
@@ -417,7 +409,7 @@ void PostTracker::evictIfMatch(const std::shared_ptr<ActivePost>& post) {
     }
   } else {
     absl::MutexLock lock(responder_mu_);
-    if (const auto it = responder_posts_.find({post->peer(), post->handle()});
+    if (const auto it = responder_posts_.find(post->handle());
         it != responder_posts_.end() && it->second == post) {
       responder_posts_.erase(it);
     }

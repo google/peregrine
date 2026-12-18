@@ -22,7 +22,6 @@
 #include "peregrine/src/internal/engine/active_post.h"
 #include "peregrine/src/internal/engine/peer_discovery.h"
 #include "peregrine/src/internal/engine/poll_table.h"
-#include "peregrine/src/internal/engine/post_tracker.h"
 #include "peregrine/src/internal/engine/transfer_manager.h"
 #include "peregrine/src/internal/metrics/engine_metrics.h"
 #include "peregrine/src/internal/trace/trace_context.h"
@@ -62,7 +61,7 @@ class Engine final {
   DISALLOW_COPY(Engine);
   DISALLOW_MOVE(Engine);
 
-  // Destroys the transfer manager before the tracker, metrics, and tracer.
+  // Destroys the transfer manager before the poll table, metrics, and tracer.
   ~Engine() = default;
 
   // Submits `item` for transfer to `peer` and returns its handle without
@@ -94,9 +93,7 @@ class Engine final {
   std::string ExportChromeTraceJson() const;
 
  private:
-  Engine(const Config& config, const HostInfo& self,
-         RecvPostCallback recv_post_callback,
-         ResolveAddrCallback resolve_addr_callback);
+  Engine(const Config& config, const HostInfo& self);
 
   absl::StatusOr<std::pair<Handle, std::shared_ptr<ActivePost>>> registerPost(
       const PeerId& peer, Item& item, absl::Span<const RequestInfo> req_infos,
@@ -110,12 +107,11 @@ class Engine final {
 
   EngineMetrics metrics_;
   TraceRecorder tracer_;
-  // Declared before `tracker_` so `poll_table_` outlives active posts during
-  // destruction.
+  // Declared before `transfer_manager_` so `poll_table_` outlives active posts
+  // during destruction.
   PollTable poll_table_;
-  PostTracker tracker_;
 
-  // Declared last so it is destroyed before `tracker_`, `tracer_`, and
+  // Declared last so it is destroyed before `poll_table_`, `tracer_`, and
   // `metrics_`.
   std::unique_ptr<TransferManager> transfer_manager_;
 };

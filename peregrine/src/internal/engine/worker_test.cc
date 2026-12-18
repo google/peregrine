@@ -124,14 +124,15 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   EngineMetrics metrics_b;
   TraceRecorder tracer_a(TraceConfig{.sample_every_n = 0});
   TraceRecorder tracer_b(TraceConfig{.sample_every_n = 0});
-  PostTracker tracker_a(metrics_a, tracer_a);
-  PostTracker tracker_b(
-      metrics_b, tracer_b, /*recv_cb=*/nullptr,
-      [&](const Metadata&, const Metadata& req_meta) -> absl::Span<Byte> {
-        if (req_meta[0] == 1) return absl::MakeSpan(dst);
-        if (req_meta[0] == 2) return absl::MakeSpan(dst2);
-        return {};
-      });
+  ResolveAddrCallback resolve_b = [&](const Metadata&,
+                                      const Metadata& req_meta) -> absl::Span<Byte> {
+    if (req_meta[0] == 1) return absl::MakeSpan(dst);
+    if (req_meta[0] == 2) return absl::MakeSpan(dst2);
+    return {};
+  };
+  PostTracker tracker_a(host_b.control_plane_listener, metrics_a, tracer_a);
+  PostTracker tracker_b(host_a.control_plane_listener, metrics_b, tracer_b,
+                        /*recv_cb=*/nullptr, &resolve_b);
   PeerWorkQueue queue_a;
   PeerWorkQueue queue_b;
 
@@ -172,7 +173,7 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   absl::Notification done;
   Status final_status = Status::kInProgress;
   auto state1 = tracker_a.AddInitiator(
-      Handle(1), host_b.control_plane_listener, reqs, req_infos,
+      Handle(1), reqs, req_infos,
       [&](Status s) {
         final_status = s;
         done.Notify();
@@ -216,7 +217,7 @@ TEST(WorkerTest, TransfersMultiChunkPostOverSocketPair) {
   absl::Notification done2;
   Status final_status2 = Status::kInProgress;
   auto state2 = tracker_a.AddInitiator(
-      Handle(2), host_b.control_plane_listener, reqs2, req_infos2,
+      Handle(2), reqs2, req_infos2,
       [&](Status s) {
         final_status2 = s;
         done2.Notify();
@@ -269,12 +270,13 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpuSet) {
   EngineMetrics metrics_b;
   TraceRecorder tracer_a(TraceConfig{.sample_every_n = 0});
   TraceRecorder tracer_b(TraceConfig{.sample_every_n = 0});
-  PostTracker tracker_a(metrics_a, tracer_a);
-  PostTracker tracker_b(
-      metrics_b, tracer_b, /*recv_cb=*/nullptr,
+  ResolveAddrCallback resolve_b =
       [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
-        return absl::MakeSpan(dst);
-      });
+    return absl::MakeSpan(dst);
+  };
+  PostTracker tracker_a(host_b.control_plane_listener, metrics_a, tracer_a);
+  PostTracker tracker_b(host_a.control_plane_listener, metrics_b, tracer_b,
+                        /*recv_cb=*/nullptr, &resolve_b);
   PeerWorkQueue queue_a;
   PeerWorkQueue queue_b;
 
@@ -313,7 +315,7 @@ TEST(WorkerTest, PinsWorkerThreadToConfiguredCpuSet) {
   int running_cpu = -1;
   std::vector<int> worker_cpus;
   auto state = tracker_a.AddInitiator(
-      Handle(1), host_b.control_plane_listener, reqs, req_infos,
+      Handle(1), reqs, req_infos,
       [&](Status) {
         // Completion callback runs on the sender worker's epoll thread on ACK.
         running_cpu = ::sched_getcpu();
@@ -348,7 +350,7 @@ TEST(WorkerTest, InvokesOnChannelClosedWhenPeerDisconnects) {
   const PeerId peer = Endpoint::Create("127.0.0.1:10021");
   EngineMetrics metrics;
   TraceRecorder tracer(TraceConfig{.sample_every_n = 0});
-  PostTracker tracker(metrics, tracer);
+  PostTracker tracker(peer, metrics, tracer);
   PeerWorkQueue queue;
 
   absl::Notification closed;
@@ -381,7 +383,7 @@ TEST(WorkerTest, DestructorDoesNotInvokeOnChannelClosed) {
   const PeerId peer = Endpoint::Create("127.0.0.1:10022");
   EngineMetrics metrics;
   TraceRecorder tracer(TraceConfig{.sample_every_n = 0});
-  PostTracker tracker(metrics, tracer);
+  PostTracker tracker(peer, metrics, tracer);
   PeerWorkQueue queue;
 
   std::atomic<int> close_count{0};
@@ -432,7 +434,7 @@ TEST(WorkerTest, CloseChannelClosesOnlyTargetAndInvokesCallbackOnce) {
   const PeerId peer = Endpoint::Create("127.0.0.1:10023");
   EngineMetrics metrics;
   TraceRecorder tracer(TraceConfig{.sample_every_n = 0});
-  PostTracker tracker(metrics, tracer);
+  PostTracker tracker(peer, metrics, tracer);
   PeerWorkQueue queue;
 
   absl::Mutex mu;
@@ -506,11 +508,11 @@ TEST(WorkerTest, InlineControlFlushClosesChannelOnWriteFailure) {
   std::vector<Byte> dst(64, 0);
   EngineMetrics metrics;
   TraceRecorder tracer(TraceConfig{.sample_every_n = 0});
-  PostTracker tracker(
-      metrics, tracer, /*recv_cb=*/nullptr,
+  ResolveAddrCallback resolve_cb =
       [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
-        return absl::MakeSpan(dst);
-      });
+    return absl::MakeSpan(dst);
+  };
+  PostTracker tracker(peer, metrics, tracer, /*recv_cb=*/nullptr, &resolve_cb);
   PeerWorkQueue queue;
 
   absl::Notification closed;
@@ -604,16 +606,18 @@ TEST(WorkerTest,
   EngineMetrics metrics_b;
   TraceRecorder tracer_a(TraceConfig{.sample_every_n = 0});
   TraceRecorder tracer_b(TraceConfig{.sample_every_n = 0});
-  PostTracker tracker_a(
-      metrics_a, tracer_a, /*recv_cb=*/nullptr,
+  ResolveAddrCallback resolve_a =
       [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
-        return absl::MakeSpan(dst_ba);
-      });
-  PostTracker tracker_b(
-      metrics_b, tracer_b, /*recv_cb=*/nullptr,
+    return absl::MakeSpan(dst_ba);
+  };
+  ResolveAddrCallback resolve_b =
       [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
-        return absl::MakeSpan(dst_ab);
-      });
+    return absl::MakeSpan(dst_ab);
+  };
+  PostTracker tracker_a(peer_b, metrics_a, tracer_a, /*recv_cb=*/nullptr,
+                        &resolve_a);
+  PostTracker tracker_b(peer_a, metrics_b, tracer_b, /*recv_cb=*/nullptr,
+                        &resolve_b);
   PeerWorkQueue queue_a;
   PeerWorkQueue queue_b;
 
@@ -645,7 +649,7 @@ TEST(WorkerTest,
         .recipe = Recipe{.type = RecipeType::kContiguous, .params = {}},
     }};
     auto state = tracker.AddInitiator(
-        handle, remote, reqs, req_infos,
+        handle, reqs, req_infos,
         [&](Status s) {
           out_status = s;
           done.Notify();
