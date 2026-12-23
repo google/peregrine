@@ -6,7 +6,6 @@
 #include <memory>
 #include <optional>
 #include <variant>
-#include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
@@ -149,9 +148,6 @@ class PeerConnector final {
     uint64_t epoch = 0;
     int pending_connects = 0;
     absl::flat_hash_set<ChannelId> channels;
-    // Inbound channels arriving while old channels finish closing; replayed
-    // immediately after teardown so fast-reconnecting peers are not dropped.
-    std::vector<InboundChannelEvent> pending_inbound;
     std::optional<SetupTrace> setup_trace;
   };
 

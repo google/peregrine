@@ -272,7 +272,7 @@ TEST_F(PeerConnectorTest, InboundArrivalDuringBlockedLookupSkipsOutbound) {
 }
 
 TEST_F(PeerConnectorTest,
-       ChannelDisconnectWaitsForAllClosesReplaysInboundAndAllowsReconnect) {
+       ChannelDisconnectWaitsForAllClosesDropsInboundAndAllowsReconnect) {
   Config cfg;
   cfg.num_conns_per_peer = 4;
   cfg.allowed_devices = {"lo"};
@@ -296,7 +296,6 @@ TEST_F(PeerConnectorTest,
   int lookups = 0;
   int close_requests = 0;
   int dead_count = 0;
-  bool dead_before_replayed_inbound = false;
   std::vector<ChannelId> channel_ids;
   std::vector<std::unique_ptr<Channel>> local_channels;
   std::atomic<uint64_t> next_id{1};
@@ -313,9 +312,6 @@ TEST_F(PeerConnectorTest,
       [&](const PeerId&, int32_t, std::unique_ptr<Channel> ch) -> ChannelId {
         const ChannelId id(next_id.fetch_add(1));
         absl::MutexLock lock(mu);
-        if (channel_ids.size() == 4) {
-          dead_before_replayed_inbound = (dead_count == 1);
-        }
         channel_ids.push_back(id);
         local_channels.push_back(std::move(ch));
         return id;
@@ -356,20 +352,35 @@ TEST_F(PeerConnectorTest,
     EXPECT_EQ(dead_count, 0);
   }
 
-  // An inbound channel arriving during kClosing is buffered (not attached until
-  // teardown finishes), and RequestConnect during kClosing is ignored.
+  // An inbound channel arriving during kClosing is dropped immediately (closing
+  // the socket), and RequestConnect during kClosing is ignored.
   absl::Notification inbound_done;
+  std::unique_ptr<Channel> closing_inbound_peer_ch;
   const std::vector<ConnectionSpec> inbound_specs =
       PlanConnections(cfg, peer_info, self_);
   ASSERT_FALSE(inbound_specs.empty());
   peer_cm->Connect(inbound_specs[0],
                    [&](absl::StatusOr<std::unique_ptr<Channel>> ch) {
                      ASSERT_TRUE(ch.ok()) << ch.status();
-                     absl::MutexLock lock(peer_mu);
-                     peer_channels.push_back(std::move(*ch));
+                     closing_inbound_peer_ch = std::move(*ch);
                      inbound_done.Notify();
                    });
   ASSERT_TRUE(inbound_done.WaitForNotificationWithTimeout(kWaitTimeout));
+  pollfd pfd = {
+      .fd = closing_inbound_peer_ch->GetFd().value(),
+      .events = POLLIN | POLLHUP,
+      .revents = 0,
+  };
+  bool inbound_dropped = false;
+  const absl::Time drop_deadline = absl::Now() + kWaitTimeout;
+  while (!inbound_dropped && absl::Now() < drop_deadline) {
+    const int ret = ::poll(&pfd, 1, /*timeout=*/1000);
+    if (ret < 0 && errno == EINTR) continue;
+    ASSERT_GE(ret, 0);
+    if ((pfd.revents & (POLLIN | POLLHUP)) != 0) inbound_dropped = true;
+  }
+  ASSERT_TRUE(inbound_dropped);
+
   connector->RequestConnect(peer);
   connector->OnChannelClosed(peer, gen1_ids[1]);
   connector->OnChannelClosed(peer, gen1_ids[2]);
@@ -382,44 +393,31 @@ TEST_F(PeerConnectorTest,
     EXPECT_EQ(lookups, 1);
   }
 
-  // Closing the final sibling completes teardown (firing OnPeerDead) and then
-  // replays the buffered inbound channel onto the clean post-teardown peer.
+  // Closing the final sibling completes teardown (firing OnPeerDead) without
+  // replaying the dropped inbound channel.
   connector->OnChannelClosed(peer, gen1_ids[3]);
-  ChannelId replayed_id = kInvalidChannelId;
   {
     absl::MutexLock lock(mu);
-    const auto replayed = [&]() {
+    const auto dead_once = [&]() {
       mu.AssertHeld();
-      return dead_count >= 1 && channel_ids.size() >= 5;
+      return dead_count >= 1;
     };
-    ASSERT_TRUE(mu.AwaitWithTimeout(absl::Condition(&replayed), kWaitTimeout));
-    EXPECT_TRUE(dead_before_replayed_inbound);
-    replayed_id = channel_ids[4];
+    ASSERT_TRUE(mu.AwaitWithTimeout(absl::Condition(&dead_once), kWaitTimeout));
+    EXPECT_EQ(channel_ids.size(), 4);
   }
 
-  // Closing the replayed channel resets the peer to idle; the next
-  // RequestConnect runs a fresh lookup and establishes 4 fresh channels.
-  connector->OnChannelClosed(peer, replayed_id);
-  {
-    absl::MutexLock lock(mu);
-    const auto dead_twice = [&]() {
-      mu.AssertHeld();
-      return dead_count >= 2;
-    };
-    ASSERT_TRUE(
-        mu.AwaitWithTimeout(absl::Condition(&dead_twice), kWaitTimeout));
-  }
-
+  // After teardown, the next RequestConnect runs a fresh lookup and establishes
+  // 4 fresh channels.
   connector->RequestConnect(peer);
   std::vector<ChannelId> gen2_ids;
   {
     absl::MutexLock lock(mu);
-    const auto has_nine = [&]() {
+    const auto has_eight = [&]() {
       mu.AssertHeld();
-      return channel_ids.size() >= 9;
+      return channel_ids.size() >= 8;
     };
-    ASSERT_TRUE(mu.AwaitWithTimeout(absl::Condition(&has_nine), kWaitTimeout));
-    gen2_ids.assign(channel_ids.begin() + 5, channel_ids.end());
+    ASSERT_TRUE(mu.AwaitWithTimeout(absl::Condition(&has_eight), kWaitTimeout));
+    gen2_ids.assign(channel_ids.begin() + 4, channel_ids.end());
   }
 
   // A late close from generation 1 must leave generation 2 ready (so
@@ -432,19 +430,19 @@ TEST_F(PeerConnectorTest,
   }
   {
     absl::MutexLock lock(mu);
-    const auto dead_thrice = [&]() {
+    const auto dead_twice = [&]() {
       mu.AssertHeld();
-      return dead_count >= 3;
+      return dead_count >= 2;
     };
     ASSERT_TRUE(
-        mu.AwaitWithTimeout(absl::Condition(&dead_thrice), kWaitTimeout));
+        mu.AwaitWithTimeout(absl::Condition(&dead_twice), kWaitTimeout));
   }
 
   connector->Stop();
   absl::MutexLock lock(mu);
   EXPECT_EQ(lookups, 2);
   EXPECT_EQ(close_requests, 2);
-  EXPECT_EQ(dead_count, 3);
+  EXPECT_EQ(dead_count, 2);
 }
 
 TEST_F(PeerConnectorTest, PartialConnectFailureKeepsPeerAlive) {
@@ -652,7 +650,7 @@ TEST_F(PeerConnectorTest, RequestConnectBeforeStartSucceeds) {
   connector->Stop();
 }
 
-TEST_F(PeerConnectorTest, CapsPendingInboundChannelsWhileClosing) {
+TEST_F(PeerConnectorTest, DropsAllInboundChannelsWhileClosing) {
   Config cfg;
   cfg.num_conns_per_peer = 1;
   cfg.allowed_devices = {"lo"};
@@ -735,10 +733,8 @@ TEST_F(PeerConnectorTest, CapsPendingInboundChannelsWhileClosing) {
     ASSERT_TRUE(mu.AwaitWithTimeout(absl::Condition(&closing), kWaitTimeout));
   }
 
-  // Send 4 inbound channels while closing; cap is 2 * num_conns_per_peer = 2.
-  // The excess 2 channels are dropped immediately on the control thread, so
-  // waiting for EOF on their peer-side sockets guarantees all 4 inbound events
-  // have been processed before finishing teardown.
+  // All 4 inbound channels arriving during kClosing are dropped immediately on
+  // the control thread and none are replayed after teardown.
   for (int i = 0; i < 4; ++i) {
     absl::Notification done;
     peer_cm->Connect(inbound_specs[0],
@@ -759,8 +755,8 @@ TEST_F(PeerConnectorTest, CapsPendingInboundChannelsWhileClosing) {
     }
   }
   int dropped = 0;
-  const absl::Time cap_deadline = absl::Now() + kWaitTimeout;
-  while (dropped < 2 && absl::Now() < cap_deadline) {
+  const absl::Time drop_deadline = absl::Now() + kWaitTimeout;
+  while (dropped < 4 && absl::Now() < drop_deadline) {
     const int ret = ::poll(pfds.data(), pfds.size(), /*timeout=*/1000);
     if (ret < 0 && errno == EINTR) continue;
     ASSERT_GE(ret, 0);
@@ -771,22 +767,22 @@ TEST_F(PeerConnectorTest, CapsPendingInboundChannelsWhileClosing) {
       }
     }
   }
-  ASSERT_EQ(dropped, 2);
+  ASSERT_EQ(dropped, 4);
 
   connector->OnChannelClosed(peer, initial_ids[1]);
   {
     absl::MutexLock lock(mu);
-    const auto replayed = [&]() {
+    const auto dead = [&]() {
       mu.AssertHeld();
-      return dead_count >= 1 && channel_ids.size() >= 4;
+      return dead_count >= 1;
     };
-    ASSERT_TRUE(mu.AwaitWithTimeout(absl::Condition(&replayed), kWaitTimeout));
+    ASSERT_TRUE(mu.AwaitWithTimeout(absl::Condition(&dead), kWaitTimeout));
   }
 
   connector->Stop();
   absl::MutexLock lock(mu);
   EXPECT_EQ(dead_count, 1);
-  EXPECT_EQ(channel_ids.size(), 4);
+  EXPECT_EQ(channel_ids.size(), 2);
 }
 
 TEST_F(PeerConnectorTest, InvalidatesHostInfoBeforeOnPeerDead) {

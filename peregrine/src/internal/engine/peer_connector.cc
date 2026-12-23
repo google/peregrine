@@ -1,6 +1,5 @@
 #include "peregrine/src/internal/engine/peer_connector.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -301,14 +300,10 @@ void PeerConnector::handleEvent(InboundChannelEvent event) {
   PeerConn& conn = it->second;
   if (inserted) conn.epoch = next_epoch_++;
   if (conn.state == PeerConn::State::kClosing) {
-    const size_t max_pending_inbound =
-        static_cast<size_t>(config_.num_conns_per_peer) * 2;
-    if (conn.pending_inbound.size() >= max_pending_inbound) {
-      LOG_EVERY_N_SEC(WARNING, 1)
-          << "dropping excess inbound channel for closing peer " << event.peer;
-      return;
-    }
-    conn.pending_inbound.push_back(std::move(event));
+    // Drop inbound channels while old channels finish closing so late
+    // stragglers from the dying burst cannot be replayed after teardown.
+    LOG_EVERY_N_SEC(INFO, 1)
+        << "dropping inbound channel for closing peer " << event.peer;
     return;
   }
   onChannelReady(event.peer, conn, event.local_rail_id,
@@ -322,12 +317,7 @@ void PeerConnector::handleEvent(ChannelClosedEvent event) {
   if (conn.channels.erase(event.id) == 0) return;
 
   if (conn.channels.empty()) {
-    std::vector<InboundChannelEvent> pending_inbound =
-        std::move(conn.pending_inbound);
     teardownPeer(event.peer);
-    for (InboundChannelEvent& inbound : pending_inbound) {
-      handleEvent(std::move(inbound));
-    }
     return;
   }
 
