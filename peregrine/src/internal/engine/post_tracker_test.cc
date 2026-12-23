@@ -876,5 +876,65 @@ TEST_F(PostTrackerTest, FlatStorageMultiWordTxBitsetAndMultiReqRxOffsets) {
   EXPECT_EQ(rx_status, Status::kSuccess);
 }
 
+TEST_F(PostTrackerTest, FailAndFailAllMarkTerminalBeforeEvicting) {
+  std::vector<Byte> buf(256, 0x11);
+  ResolveAddrCallback resolve_cb =
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+    return absl::MakeSpan(buf);
+  };
+  PostTracker tracker(peer_a_, metrics_, tracer_, /*recv_cb=*/nullptr,
+                      &resolve_cb);
+
+  const std::vector<Request> reqs = {
+      {.op = Op::kWrite, .laddr = buf.data(), .len = buf.size()}};
+  const std::vector<RequestInfo> infos = {
+      MakeReqInfo(ReqId(1), Op::kWrite, buf.size(), 1)};
+  constexpr Handle kHandle(1);
+
+  for (int iter = 0; iter < 64; ++iter) {
+    auto init_post =
+        tracker.AddInitiator(kHandle, reqs, infos, nullptr, 0, {});
+    ASSERT_THAT(init_post, IsOk());
+    auto resp_post = tracker.AddResponder(kHandle, infos, {}, 0);
+    ASSERT_THAT(resp_post, IsOk());
+
+    std::thread failer([&]() {
+      if (iter % 2 == 0) {
+        EXPECT_TRUE(tracker.Fail(kHandle, /*is_initiator=*/true));
+        EXPECT_TRUE(tracker.Fail(kHandle, /*is_initiator=*/false));
+      } else {
+        (void)tracker.FailAll();
+      }
+    });
+
+    // Spin until the handle is evicted and can be re-inserted; by then, the
+    // evicted posts must already be terminal.
+    std::shared_ptr<ActivePost> next_init;
+    while (next_init == nullptr) {
+      auto res = tracker.AddInitiator(kHandle, reqs, infos, nullptr, 0, {});
+      if (res.ok()) {
+        EXPECT_FALSE((*init_post)->IsInProgress());
+        next_init = std::move(*res);
+      } else {
+        ASSERT_THAT(res, StatusIs(absl::StatusCode::kAlreadyExists));
+      }
+    }
+    std::shared_ptr<ActivePost> next_resp;
+    while (next_resp == nullptr) {
+      auto res = tracker.AddResponder(kHandle, infos, {}, 0);
+      if (res.ok()) {
+        EXPECT_FALSE((*resp_post)->IsInProgress());
+        next_resp = std::move(*res);
+      } else {
+        ASSERT_THAT(res, StatusIs(absl::StatusCode::kAlreadyExists));
+      }
+    }
+    failer.join();
+
+    // Clean up the re-inserted posts for the next iteration.
+    (void)tracker.FailAll();
+  }
+}
+
 }  // namespace
 }  // namespace peregrine::internal::testing

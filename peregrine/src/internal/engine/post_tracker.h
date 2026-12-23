@@ -33,6 +33,8 @@ namespace peregrine::internal {
 // - `std::shared_ptr<ActivePost>` acts as the buffer pin: completion/failure is
 //   delivered from `~ActivePost()` once the tracker has evicted the post and
 //   every TX/RX worker has dropped its reference.
+// - No post is evicted from `initiator_posts_` or `responder_posts_` while
+//   still in progress.
 // - Initiator and responder table locks are never nested; per-chunk updates run
 //   inside `ActivePost` outside table locks; completion callbacks
 //   (`on_complete`, `recv_cb`) always run with no locks held (`resolve_cb` runs

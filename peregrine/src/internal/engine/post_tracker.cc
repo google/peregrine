@@ -11,6 +11,7 @@
 #include "absl/base/optimization.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
@@ -311,21 +312,26 @@ bool PostTracker::AckTxChunk(const DataHeader& chunk, const int worker_id) {
 bool PostTracker::Fail(const Handle handle, const bool is_initiator) {
   // Declared before locks so ~ActivePost() always runs after mutexes release.
   std::shared_ptr<ActivePost> post;
+  bool failed = false;
   if (is_initiator) {
     absl::MutexLock lock(initiator_mu_);
     const auto it = initiator_posts_.find(handle);
     if (it == initiator_posts_.end()) return false;
     post = std::move(it->second);
+    failed = post->TryFail();
+    DCHECK(!post->IsInProgress());
     initiator_posts_.erase(it);
   } else {
     absl::MutexLock lock(responder_mu_);
     const auto it = responder_posts_.find(handle);
     if (it == responder_posts_.end()) return false;
     post = std::move(it->second);
+    failed = post->TryFail();
+    DCHECK(!post->IsInProgress());
     responder_posts_.erase(it);
   }
 
-  if (!post->TryFail()) return false;
+  if (!failed) return false;
   if (post->is_initiator()) {
     auto& op_metrics =
         post->op() == Op::kWrite ? metrics_.write : metrics_.read;
@@ -336,10 +342,20 @@ bool PostTracker::Fail(const Handle handle, const bool is_initiator) {
 
 std::vector<std::shared_ptr<ActivePost>> PostTracker::FailAll() {
   std::vector<std::shared_ptr<ActivePost>> evicted;
+  uint64_t write_errors = 0;
+  uint64_t read_errors = 0;
   {
     absl::MutexLock lock(initiator_mu_);
     evicted.reserve(initiator_posts_.size());
     for (auto& [handle, post] : initiator_posts_) {
+      if (post->TryFail()) {
+        if (post->op() == Op::kWrite) {
+          ++write_errors;
+        } else {
+          ++read_errors;
+        }
+      }
+      DCHECK(!post->IsInProgress());
       evicted.push_back(std::move(post));
     }
     initiator_posts_.clear();
@@ -348,18 +364,15 @@ std::vector<std::shared_ptr<ActivePost>> PostTracker::FailAll() {
     absl::MutexLock lock(responder_mu_);
     evicted.reserve(evicted.size() + responder_posts_.size());
     for (auto& [handle, post] : responder_posts_) {
+      post->TryFail();
+      DCHECK(!post->IsInProgress());
       evicted.push_back(std::move(post));
     }
     responder_posts_.clear();
     failed_responders_.clear();
   }
-  for (const std::shared_ptr<ActivePost>& post : evicted) {
-    if (post->TryFail() && post->is_initiator()) {
-      auto& op_metrics =
-          post->op() == Op::kWrite ? metrics_.write : metrics_.read;
-      op_metrics.errors.Add(1);
-    }
-  }
+  if (write_errors > 0) metrics_.write.errors.Add(write_errors);
+  if (read_errors > 0) metrics_.read.errors.Add(read_errors);
   return evicted;
 }
 
@@ -401,6 +414,7 @@ std::shared_ptr<ActivePost> PostTracker::findResponder(const Handle handle,
 }
 
 void PostTracker::evictIfMatch(const std::shared_ptr<ActivePost>& post) {
+  DCHECK(!post->IsInProgress());
   if (post->is_initiator()) {
     absl::MutexLock lock(initiator_mu_);
     if (const auto it = initiator_posts_.find(post->handle());
