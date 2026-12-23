@@ -30,9 +30,9 @@
 namespace peregrine::internal {
 namespace {
 
-// Maximum failed responder handles cached to deduplicate concurrent `PostInfo`
-// frames.
-constexpr size_t kMaxFailedResponders = 32;
+// Maximum number of failed responder handles retained to ignore duplicate post
+// requests arriving on sibling channels.
+constexpr size_t kMaxFailedResponders = 256;
 
 bool IsValidBufferRange(const Byte* const buf, const uint64_t len) {
   const uintptr_t base = reinterpret_cast<uintptr_t>(buf);
@@ -173,7 +173,7 @@ PostTracker::ResponderStatus PostTracker::LookupResponder(
   }
   absl::ReaderMutexLock lock(responder_mu_);
   if (responder_posts_.contains(handle)) return ResponderStatus::kRegistered;
-  if (failed_responders_.contains(handle)) return ResponderStatus::kFailed;
+  if (failed_responders_.Contains(handle)) return ResponderStatus::kFailed;
   return ResponderStatus::kUnknown;
 }
 
@@ -196,7 +196,7 @@ absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddResponder(
     if (responder_posts_.contains(handle)) {
       return absl::AlreadyExistsError("responder handle already active");
     }
-    if (failed_responders_.contains(handle)) {
+    if (failed_responders_.Contains(handle)) {
       return absl::FailedPreconditionError(
           "responder registration previously failed");
     }
@@ -226,10 +226,7 @@ absl::StatusOr<std::shared_ptr<ActivePost>> PostTracker::AddResponder(
       }
       responder_posts_.emplace(handle, post);
     } else {
-      if (failed_responders_.size() >= kMaxFailedResponders) {
-        failed_responders_.clear();
-      }
-      failed_responders_.insert(handle);
+      failed_responders_.Insert(handle);
       notify_failure = true;
     }
   }
@@ -369,7 +366,7 @@ std::vector<std::shared_ptr<ActivePost>> PostTracker::FailAll() {
       evicted.push_back(std::move(post));
     }
     responder_posts_.clear();
-    failed_responders_.clear();
+    failed_responders_.Clear();
   }
   if (write_errors > 0) metrics_.write.errors.Add(write_errors);
   if (read_errors > 0) metrics_.read.errors.Add(read_errors);
@@ -428,6 +425,32 @@ void PostTracker::evictIfMatch(const std::shared_ptr<ActivePost>& post) {
       responder_posts_.erase(it);
     }
   }
+}
+
+bool PostTracker::FailedResponderCache::Contains(const Handle handle) const {
+  return !handles_.empty() && handles_.contains(handle);
+}
+
+void PostTracker::FailedResponderCache::Insert(const Handle handle) {
+  if (handles_.contains(handle)) return;
+  if (ring_.empty()) {
+    ring_.reserve(kMaxFailedResponders);
+    handles_.reserve(kMaxFailedResponders);
+  }
+  if (ring_.size() < kMaxFailedResponders) {
+    ring_.push_back(handle);
+  } else {
+    handles_.erase(ring_[next_]);
+    ring_[next_] = handle;
+    next_ = (next_ + 1) % kMaxFailedResponders;
+  }
+  handles_.insert(handle);
+}
+
+void PostTracker::FailedResponderCache::Clear() {
+  handles_.clear();
+  ring_.clear();
+  next_ = 0;
 }
 
 }  // namespace peregrine::internal
