@@ -7,6 +7,9 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
+#include "grpc/grpc_security_constants.h"
 #include "grpcpp/security/credentials.h"
 #include "grpcpp/security/server_credentials.h"
 #include "peregrine/src/internal/base/endpoint.h"
@@ -97,6 +100,44 @@ TEST(GrpcTest, NullHandlerReturnsInvalidArgument) {
   EXPECT_FALSE(null_handler_or.ok());
   EXPECT_EQ(null_handler_or.status().code(),
             absl::StatusCode::kInvalidArgument);
+}
+
+TEST(GrpcTest, DeadlineExceededWhenServerStalls) {
+  absl::Notification release_server;
+  auto handler = [&](const proto::ReqMsg&, proto::RespMsg*) {
+    release_server.WaitForNotification();
+    return absl::OkStatus();
+  };
+
+  const Endpoint self = Endpoint::Create(kAddr);
+  auto server_or = GrpcServer::Create(
+      self, grpc::experimental::LocalServerCredentials(LOCAL_TCP),
+      std::move(handler));
+  ASSERT_TRUE(server_or.ok()) << server_or.status();
+  std::unique_ptr<GrpcServer> server = std::move(*server_or);
+  // Declared after `server` so the blocked handler unblocks before shutdown.
+  struct ReleaseGuard {
+    absl::Notification& n;
+    ~ReleaseGuard() {
+      if (!n.HasBeenNotified()) n.Notify();
+    }
+  } release_guard{release_server};
+
+  const Endpoint peer =
+      Endpoint::Create(absl::StrCat(kAddrPrefix, server->Port()));
+  const GrpcClient client(peer,
+                          grpc::experimental::LocalCredentials(LOCAL_TCP));
+
+  const proto::ReqMsg req;
+  EXPECT_EQ(client.SendUnary(req, absl::ZeroDuration()).status().code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(client.SendUnary(req, absl::InfiniteDuration()).status().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  const absl::StatusOr<proto::RespMsg> resp_or =
+      client.SendUnary(req, absl::Milliseconds(100));
+  ASSERT_FALSE(resp_or.ok());
+  EXPECT_EQ(resp_or.status().code(), absl::StatusCode::kDeadlineExceeded);
 }
 
 }  // namespace

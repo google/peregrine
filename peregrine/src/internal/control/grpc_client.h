@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "absl/status/statusor.h"
+#include "absl/time/time.h"
 #include "grpcpp/security/credentials.h"
 #include "peregrine/src/internal/assumptions.h"
 #include "peregrine/src/internal/base/endpoint.h"
@@ -19,6 +20,10 @@ class GrpcClient final {
   static_assert(assumptions::kThereIsOnlyOnePairOfWrapperControlMessages);
 
  public:
+  // Default per-RPC timeout so unreachable peers cannot stall callers
+  // indefinitely.
+  static constexpr absl::Duration kDefaultTimeout = absl::Seconds(5);
+
   // Constructor binding to a peer endpoint (e.g. "127.0.0.1:50051")
   // using explicit gRPC channel credentials.
   GrpcClient(const Endpoint& peer,
@@ -31,9 +36,11 @@ class GrpcClient final {
   // Destructor.
   ~GrpcClient() = default;
 
-  // Synchronously sends a request to the peer and awaits a response.
-  // Returns the response on success, or an error status on failure.
-  absl::StatusOr<proto::RespMsg> SendUnary(const proto::ReqMsg& request) const;
+  // Synchronously sends a unary request to the peer, failing with
+  // `DeadlineExceeded` if no response arrives within the timeout.
+  absl::StatusOr<proto::RespMsg> SendUnary(
+      const proto::ReqMsg& request,
+      absl::Duration timeout = kDefaultTimeout) const;
 
  private:
   // Returns true if the invariant holds.
