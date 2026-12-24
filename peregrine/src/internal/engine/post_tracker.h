@@ -1,6 +1,7 @@
 #ifndef PEREGRINE_SRC_INTERNAL_ENGINE_POST_TRACKER_H_
 #define PEREGRINE_SRC_INTERNAL_ENGINE_POST_TRACKER_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -136,6 +137,20 @@ class PostTracker final {
       ABSL_LOCKS_EXCLUDED(initiator_mu_, responder_mu_);
 
  private:
+  // Bounded FIFO cache of handles for failed posts, used to ignore duplicate
+  // post requests instead of treating them as new entries.
+  class FailedResponderCache {
+   public:
+    bool Contains(Handle handle) const;
+    void Insert(Handle handle);
+    void Clear();
+
+   private:
+    absl::flat_hash_set<Handle> handles_;
+    std::vector<Handle> ring_;
+    size_t next_ = 0;
+  };
+
   bool hasRecvCb() const { return recv_cb_ != nullptr && *recv_cb_ != nullptr; }
   bool hasResolveCb() const {
     return resolve_cb_ != nullptr && *resolve_cb_ != nullptr;
@@ -167,10 +182,7 @@ class PostTracker final {
   mutable absl::Mutex responder_mu_;
   absl::flat_hash_map<Handle, std::shared_ptr<ActivePost>> responder_posts_
       ABSL_GUARDED_BY(responder_mu_);
-  // Bounded set deduplicating concurrent `PostInfo` frames after resolve
-  // failure.
-  absl::flat_hash_set<Handle> failed_responders_
-      ABSL_GUARDED_BY(responder_mu_);
+  FailedResponderCache failed_responders_ ABSL_GUARDED_BY(responder_mu_);
 };
 
 }  // namespace peregrine::internal
