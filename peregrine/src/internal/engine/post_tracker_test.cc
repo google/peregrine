@@ -936,5 +936,66 @@ TEST_F(PostTrackerTest, FailAndFailAllMarkTerminalBeforeEvicting) {
   }
 }
 
+TEST_F(PostTrackerTest, FailedRespondersRingEvictsFifoWithoutDroppingRecent) {
+  int resolve_calls = 0;
+  int failure_callbacks = 0;
+  RecvPostCallback recv_cb =
+      [&](Status s, const Metadata&, absl::Span<const Metadata>) {
+        if (s == Status::kFailure) ++failure_callbacks;
+      };
+  ResolveAddrCallback resolve_cb =
+      [&](const Metadata&, const Metadata&) -> absl::Span<Byte> {
+    ++resolve_calls;
+    return {};
+  };
+  PostTracker tracker(peer_a_, metrics_, tracer_, &recv_cb, &resolve_cb);
+
+  const std::vector<RequestInfo> infos = {
+      MakeReqInfo(ReqId(1), Op::kWrite, 256, 1)};
+
+  // Exceed the 256-entry ring by 10 handles: only the oldest 10 handles evict,
+  // while the most recent 256 (including handles straddling the wrap boundary)
+  // remain deduplicated.
+  constexpr uint32_t kCap = 256;
+  constexpr uint32_t kOverflow = 10;
+  for (uint32_t i = 1; i <= kCap + kOverflow; ++i) {
+    EXPECT_THAT(tracker.AddResponder(Handle(i), infos, {}, 0),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+  }
+  EXPECT_EQ(resolve_calls, static_cast<int>(kCap + kOverflow));
+  EXPECT_EQ(failure_callbacks, static_cast<int>(kCap + kOverflow));
+
+  for (uint32_t i = 1; i <= kOverflow; ++i) {
+    EXPECT_EQ(tracker.LookupResponder(Handle(i)),
+              PostTracker::ResponderStatus::kUnknown);
+  }
+  for (uint32_t i = kOverflow + 1; i <= kCap + kOverflow; ++i) {
+    EXPECT_EQ(tracker.LookupResponder(Handle(i)),
+              PostTracker::ResponderStatus::kFailed);
+  }
+
+  // A duplicate PostInfo for Handle(256) arriving after the wrap must not
+  // re-run resolve_cb or double-fire recv_cb.
+  EXPECT_THAT(tracker.AddResponder(Handle(kCap), infos, {}, 0),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_EQ(resolve_calls, static_cast<int>(kCap + kOverflow));
+  EXPECT_EQ(failure_callbacks, static_cast<int>(kCap + kOverflow));
+
+  // FailAll() resets the cache cleanly so subsequent bursts still evict FIFO.
+  EXPECT_TRUE(tracker.FailAll().empty());
+  EXPECT_EQ(tracker.LookupResponder(Handle(kCap + kOverflow)),
+            PostTracker::ResponderStatus::kUnknown);
+  for (uint32_t i = 1; i <= kCap + 1; ++i) {
+    EXPECT_THAT(tracker.AddResponder(Handle(i), infos, {}, 0),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+  }
+  EXPECT_EQ(tracker.LookupResponder(Handle(1)),
+            PostTracker::ResponderStatus::kUnknown);
+  EXPECT_EQ(tracker.LookupResponder(Handle(2)),
+            PostTracker::ResponderStatus::kFailed);
+  EXPECT_EQ(tracker.LookupResponder(Handle(kCap + 1)),
+            PostTracker::ResponderStatus::kFailed);
+}
+
 }  // namespace
 }  // namespace peregrine::internal::testing
